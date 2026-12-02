@@ -292,6 +292,10 @@ pub struct Config {
     /// Slim live spectrum strip on the Now Playing page.
     #[serde(default)]
     pub show_spectrum: bool,
+    /// Keep the library in step with its folders without manual rescans: scan at startup
+    /// and whenever files change in a watched folder.
+    #[serde(default = "default_true")]
+    pub auto_sync_library: bool,
     /// External command that adds per-character timing to an `.lrc` (e.g. `lrc-align`); the
     /// audio and `.lrc` paths are appended. Empty = feature off.
     #[serde(default)]
@@ -404,6 +408,7 @@ impl Default for Config {
             karaoke: true,
             estimate_karaoke: true,
             show_spectrum: false,
+            auto_sync_library: true,
             align_command: String::new(),
             fetch_lyrics_online: false,
             normalization_mode: NormalizationModeSetting::default(),

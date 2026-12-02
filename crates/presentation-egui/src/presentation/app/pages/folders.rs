@@ -16,7 +16,7 @@ use crate::presentation::ui::{
         settings::{middle_ellipsis, page_column, SECTION_MAX_WIDTH},
         settings_row, settings_section,
     },
-    widgets::{button, empty_state, ButtonKind},
+    widgets::{button, empty_state, toggle_switch, ButtonKind},
     UiAction,
 };
 
@@ -181,6 +181,14 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
                 ui.allocate_space(vec2(r.width(), 10.0));
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
             }
+            settings_row(ui, false, tr.t("folders.auto_sync"), Some(tr.t("folders.auto_sync_hint")), |ui| {
+                if toggle_switch(ui, &mut app.config.auto_sync_library).changed() {
+                    app.save_config();
+                    if app.config.auto_sync_library {
+                        app.sync_after_folder_change();
+                    }
+                }
+            });
             let (scanned, parsed, registered) = app.scan_counts;
             if scanned.is_some() || parsed.is_some() || registered.is_some() {
                 let fmt = |v: Option<u64>| v.map(|v| format_count(v as usize)).unwrap_or_else(|| "—".into());
@@ -250,8 +258,7 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
                 }
             }
             if let Some(i) = remove {
-                app.scan_excludes.remove(i);
-                app.save_state();
+                app.remove_exclude(i);
             }
             ui.horizontal(|ui| {
                 ui.set_min_height(44.0);
@@ -274,9 +281,8 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
                 });
                 let value = app.ui.exclude_input.trim().to_string();
                 if (enter || add) && !value.is_empty() && !app.scan_excludes.contains(&value) {
-                    app.scan_excludes.push(value);
                     app.ui.exclude_input.clear();
-                    app.save_state();
+                    app.add_exclude(value);
                 }
             });
         });

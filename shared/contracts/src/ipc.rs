@@ -17,6 +17,11 @@ mod unix_ipc {
         pub lrc_paths: Vec<String>,
         pub excludes: Vec<String>,
         pub cancel: bool,
+        /// `paths` + `lrc_paths` are all of the library's folders: the scan also removes
+        /// tracks outside them (folders removed from the library). Partial scans (e.g. the
+        /// command line) leave it off.
+        #[serde(default)]
+        pub full_library: bool,
     }
 
     /// Try to bind to the socket path. If successful, start server later.
@@ -105,6 +110,11 @@ mod fallback {
         pub lrc_paths: Vec<String>,
         pub excludes: Vec<String>,
         pub cancel: bool,
+        /// `paths` + `lrc_paths` are all of the library's folders: the scan also removes
+        /// tracks outside them (folders removed from the library). Partial scans (e.g. the
+        /// command line) leave it off.
+        #[serde(default)]
+        pub full_library: bool,
     }
 
     pub async fn try_bind_socket(_path: &Path) -> Result<bool> {

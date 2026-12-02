@@ -1,4 +1,5 @@
 pub mod json_store;
+pub mod library_sync;
 pub mod meta_cache;
 pub mod playlists_file;
 pub mod sqlite_store;
@@ -6,6 +7,7 @@ pub mod state_saver;
 pub mod state_file;
 
 pub use json_store::JsonStore;
+pub use library_sync::{FileStamp, ScanSync, SyncStats};
 pub use meta_cache::{MetaCache, SharedMetaCache, TrackMetadataRow};
 pub use playlists_file::PlaylistsFile;
 pub use sqlite_store::SqliteStore;

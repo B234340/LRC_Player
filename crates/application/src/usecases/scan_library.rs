@@ -10,7 +10,7 @@ pub async fn scan_paths<G: ScanGateway>(
     fast: bool,
 ) -> Result<ScanHandle> {
     gateway
-        .start_scan(paths, ScanOptions { fast, excludes: Vec::new() })
+        .start_scan(paths, ScanOptions { fast, ..Default::default() })
         .await
 }
 
