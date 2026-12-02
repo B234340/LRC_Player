@@ -380,7 +380,7 @@ impl GuiApp {
 
             // ----- folders / scan -----
             UiAction::AddFolder => self.pick_folder(ctx, false),
-            UiAction::RemoveFolder(path) => self.remove_folder(&path.to_string_lossy()),
+            UiAction::RemoveFolder { path, lyrics } => self.remove_folder(&path.to_string_lossy(), lyrics),
             UiAction::Rescan => self.request_scan(),
             UiAction::DropFiles(paths) => self.handle_dropped_files(ctx, paths),
 

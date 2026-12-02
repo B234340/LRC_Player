@@ -212,7 +212,8 @@ pub enum UiAction {
 
     // ----- folders / scan -----
     AddFolder,
-    RemoveFolder(PathBuf),
+    /// Remove a folder from the music (`lyrics: false`) or the lyrics list.
+    RemoveFolder { path: PathBuf, lyrics: bool },
     Rescan,
     DropFiles(Vec<PathBuf>),
 
