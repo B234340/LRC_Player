@@ -548,7 +548,7 @@ fn table_body(
         state.scroll_to_cursor = false;
     }
 
-    let mut drop: Option<(usize, usize)> = None;
+    let mut drop: Option<(Vec<usize>, usize)> = None;
     let dragging = egui::DragAndDrop::has_any_payload(ui.ctx());
     let out = scroll.show_rows(ui, ROW_H, view.len(), |ui, range| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -692,12 +692,10 @@ fn table_body(
                     }
                 }
                 if let Some(p) = resp.dnd_release_payload::<TrackDragPayload>() {
-                    if p.source == table_id {
-                        if let Some(&from) = p.rows.first() {
-                            let below = ui.input(|i| i.pointer.hover_pos()).is_some_and(|h| h.y > rect.center().y);
-                            let to = row_idx + usize::from(below);
-                            drop = Some((from, to));
-                        }
+                    if p.source == table_id && !p.rows.is_empty() {
+                        let below = ui.input(|i| i.pointer.hover_pos()).is_some_and(|h| h.y > rect.center().y);
+                        let to = row_idx + usize::from(below);
+                        drop = Some((p.rows.clone(), to));
                     }
                 }
             }
@@ -705,9 +703,14 @@ fn table_body(
     });
     state.last_offset = out.state.offset.y;
     state.last_viewport_h = out.inner_rect.height();
-    if let Some((from, to)) = drop {
-        if from != to && from + 1 != to {
-            actions.push(UiAction::Reorder { from, to });
+    if let Some((mut rows, to)) = drop {
+        rows.sort_unstable();
+        rows.dedup();
+        // Dropping a contiguous block onto or against itself changes nothing.
+        let contiguous = rows.windows(2).all(|w| w[1] == w[0] + 1);
+        let (first, last) = (rows[0], rows[rows.len() - 1]);
+        if !(contiguous && (first..=last + 1).contains(&to)) {
+            actions.push(UiAction::ReorderRows { rows, to });
         }
     }
 

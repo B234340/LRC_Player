@@ -194,7 +194,7 @@ fn detail(app: &mut GuiApp, ui: &mut Ui, tr: Tr, id: &str) -> Vec<UiAction> {
     }
     for a in table_actions {
         match a {
-            UiAction::Reorder { from, to } => app.reorder_playlist(id, from, to),
+            UiAction::ReorderRows { rows, to } => app.reorder_playlist(id, &rows, to),
             UiAction::RemoveRows(rows) => app.remove_from_playlist(id, rows),
             other => actions.push(other),
         }
