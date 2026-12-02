@@ -1249,26 +1249,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "directories"
-version = "4.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f51c5d4ddabd36886dd3e1438cb358cdcb0d7c499cb99cb4ac2e38e18b5cb210"
-dependencies = [
- "dirs-sys",
-]
-
-[[package]]
-name = "dirs-sys"
-version = "0.3.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b1d1d91c932ef41c0f2663aa8b0ca0342d444d842c06914aa0a7e352d0bada6"
-dependencies = [
- "libc",
- "redox_users",
- "winapi",
-]
-
-[[package]]
 name = "dispatch"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2662,11 +2642,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
- "clap 4.6.0",
- "cpal",
  "criterion",
  "crossbeam-channel",
- "directories",
  "eframe",
  "egui_kittest",
  "encoding_rs",
@@ -2681,7 +2658,6 @@ dependencies = [
  "rand",
  "raw-window-handle",
  "rfd",
- "ringbuf",
  "rusqlite",
  "rustfft",
  "serde",
@@ -2690,10 +2666,8 @@ dependencies = [
  "souvlaki",
  "symphonia",
  "tempfile",
- "thiserror 1.0.69",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "winapi",
  "winit",
 ]
@@ -2764,8 +2738,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
- "cpal",
- "crossbeam-channel",
  "hex",
  "image 0.24.9",
  "lrc_player_adapters_audio",
@@ -2776,7 +2748,6 @@ dependencies = [
  "lrc_player_ports",
  "lrc_player_shared",
  "rand",
- "ringbuf",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2791,7 +2762,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap 4.6.0",
- "crossbeam-channel",
  "lrc_player",
  "lrc_player_adapters_audio",
  "tokio",
@@ -2815,9 +2785,7 @@ name = "lrc_player_gui"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "clap 4.6.0",
  "eframe",
- "fontdb",
  "lrc_player",
  "tokio",
  "tracing",
@@ -4014,17 +3982,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f450ad9c3b1da563fb6948a8e0fb0fb9269711c9c73d9ea1de5058c79c8d643a"
 dependencies = [
  "bitflags 2.13.2",
-]
-
-[[package]]
-name = "redox_users"
-version = "0.4.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba009ff324d1fc1b900bd1fdb31564febe58a8ccc8a6fdbb93b543d33b13ca43"
-dependencies = [
- "getrandom 0.2.17",
- "libredox",
- "thiserror 1.0.69",
 ]
 
 [[package]]
