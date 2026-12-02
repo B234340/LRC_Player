@@ -337,6 +337,13 @@ impl TrackSource {
                 self.eof = true;
                 Ok(())
             }
+            // The MP3 / ADTS readers report a seek past the end as a read hitting EOF. Treated
+            // as "unseekable" it would re-open the file and decode all of it (seconds of work on
+            // the engine thread for a long file) just to find that there is nothing left.
+            Err(SymError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                self.eof = true;
+                Ok(())
+            }
             Err(e) => {
                 // Unseekable stream: reopen and skip by decoding (slow fallback, rare).
                 tracing::warn!(
@@ -515,6 +522,36 @@ mod tests {
         assert!(probe_track(&bad).is_err());
         // The thread is still usable afterwards.
         assert!(TrackSource::open(&good).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ID3-less MP3 of `frames` silent MPEG-1 Layer III frames (128 kbps, 44.1 kHz).
+    fn silent_mp3(frames: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for _ in 0..frames {
+            let mut f = vec![0xFF, 0xFB, 0x90, 0x00];
+            f.resize(417, 0);
+            out.extend(f);
+        }
+        out
+    }
+
+    #[test]
+    fn seeking_past_the_end_of_an_mp3_ends_the_track_without_decoding_it() {
+        let dir = std::env::temp_dir().join(format!("lrc_seek_end_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("short.mp3");
+        std::fs::write(&path, silent_mp3(60)).unwrap();
+
+        let mut src = TrackSource::open(&path).unwrap();
+        // Ten minutes into a file that lasts about a second and a half.
+        src.seek_ms(600_000).unwrap();
+        assert!(src.eof, "a seek past the end is the end of the track, not a reason to decode");
+        assert!(src.decode_next().unwrap().is_none());
+
+        // A seek inside the file still works afterwards.
+        src.seek_ms(0).unwrap();
+        assert!(!src.eof);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
