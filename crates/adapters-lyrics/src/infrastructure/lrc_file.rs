@@ -171,7 +171,12 @@ fn parse_strict_timestamp(tag: &str) -> Option<(u64, usize)> {
         }
         Some(_) => return None,
     };
-    Some((minutes.parse::<u64>().ok()? * 60_000 + seconds * 1_000 + millis, digits))
+    let total = minutes
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(60_000)?
+        .checked_add(seconds * 1_000 + millis)?;
+    (total <= super::lrc_timeline::MAX_TIMESTAMP_MS).then_some((total, digits))
 }
 
 /// Format with the original number of fractional digits when that is exact,
