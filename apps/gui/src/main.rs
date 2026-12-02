@@ -29,6 +29,8 @@ fn update_scan_status(
     scan_status::publish(status, scanned, parsed, registered);
 }
 
+mod logging;
+
 /// Log level: `RUST_LOG` (a plain level such as `debug`) wins, otherwise the configured one.
 fn init_logging() {
     let configured = Config::load().log_level.as_filter_str().to_string();
@@ -41,7 +43,7 @@ fn init_logging() {
         "off" => LevelFilter::OFF,
         _ => LevelFilter::INFO,
     };
-    tracing_subscriber::fmt().with_max_level(level).init();
+    logging::init(level);
 }
 
 /// Takes the "one instance per data folder" lock, or exits when another instance owns it.
