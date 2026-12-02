@@ -10,7 +10,7 @@ use lrc_player_application::dto::PlaylistDto;
 use lrc_player_application::infrastructure::persistence::PlaylistsFile;
 
 use crate::presentation::app::GuiApp;
-use crate::presentation::ui::{views::apply_reorder, Tr};
+use crate::presentation::ui::{views::apply_block_reorder, Tr};
 
 pub(crate) const FAVORITE_NAME: &str = "favorite";
 
@@ -219,9 +219,9 @@ impl GuiApp {
         self.save_playlists();
     }
 
-    pub(crate) fn reorder_playlist(&mut self, id: &str, from: usize, to: usize) {
+    pub(crate) fn reorder_playlist(&mut self, id: &str, rows: &[usize], to: usize) {
         let Some(i) = self.playlist_index(id) else { return };
-        apply_reorder(&mut self.playlists[i].tracks, from, to);
+        apply_block_reorder(&mut self.playlists[i].tracks, rows, to);
         self.save_playlists();
     }
 

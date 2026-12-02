@@ -207,7 +207,7 @@ fn actions_edit_queue_playlists_and_lyrics() {
     assert_eq!(tracks.len(), 2);
     let id = app.create_playlist(&name, tracks).unwrap();
     app.add_to_playlist(&id, vec![c.clone()]);
-    app.reorder_playlist(&id, 2, 0);
+    app.reorder_playlist(&id, &[2], 0);
     let list = &app.playlists[app.playlist_index(&id).unwrap()];
     assert_eq!(list.tracks, vec![c.clone(), a.clone(), b.clone()]);
     app.remove_from_playlist(&id, vec![0, 2]);

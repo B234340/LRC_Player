@@ -281,9 +281,57 @@ pub fn apply_reorder<T>(items: &mut Vec<T>, from: usize, to: usize) {
     items.insert(to.min(items.len()), item);
 }
 
+/// Moves the items at `rows` together, keeping their order, to the insertion index `to`
+/// (an index into `items` before the move, like [`apply_reorder`]'s). Out-of-range and
+/// repeated rows are ignored.
+pub fn apply_block_reorder<T>(items: &mut Vec<T>, rows: &[usize], to: usize) {
+    let mut rows: Vec<usize> = rows.iter().copied().filter(|&r| r < items.len()).collect();
+    rows.sort_unstable();
+    rows.dedup();
+    if rows.is_empty() {
+        return;
+    }
+    // Rows before the insertion point leave a gap in front of it.
+    let to = to.min(items.len()) - rows.iter().filter(|&&r| r < to).count();
+    let mut moved = Vec::with_capacity(rows.len());
+    for &r in rows.iter().rev() {
+        moved.push(items.remove(r));
+    }
+    moved.reverse();
+    let tail = items.split_off(to.min(items.len()));
+    items.extend(moved);
+    items.extend(tail);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_block_of_rows_moves_together() {
+        let list = || -> Vec<char> { "abcdefg".chars().collect() };
+        let run = |rows: &[usize], to: usize| {
+            let mut v = list();
+            apply_block_reorder(&mut v, rows, to);
+            v.into_iter().collect::<String>()
+        };
+        assert_eq!(run(&[4, 5, 6], 1), "aefgbcd", "up");
+        assert_eq!(run(&[0, 1], 5), "cdeabfg", "down");
+        assert_eq!(run(&[1, 3], 0), "bdacefg", "scattered rows gather in order");
+        assert_eq!(run(&[1, 3], 7), "acefgbd", "to the very end");
+        assert_eq!(run(&[2], 5), "abdecfg", "a single row behaves like apply_reorder");
+        assert_eq!(run(&[2, 99, 2], 0), "cabdefg", "out-of-range and repeated rows are ignored");
+        assert_eq!(run(&[], 3), "abcdefg");
+        // The single-row case agrees with apply_reorder everywhere.
+        for from in 0..7 {
+            for to in 0..=7 {
+                let (mut a, mut b) = (list(), list());
+                apply_reorder(&mut a, from, to);
+                apply_block_reorder(&mut b, &[from], to);
+                assert_eq!(a, b, "from={from} to={to}");
+            }
+        }
+    }
 
     /// Hovering a row only changes paint: row rects stay identical, and the slots (art,
     /// text width, trailing area) do not depend on hover.

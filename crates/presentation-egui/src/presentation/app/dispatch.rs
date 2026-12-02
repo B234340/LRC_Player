@@ -310,7 +310,7 @@ impl GuiApp {
             }
             UiAction::Sort(_) | UiAction::Search(_) => {}
             // Page-local (handled by the page that owns the table).
-            UiAction::Reorder { .. } | UiAction::RemoveRows(_) => {}
+            UiAction::ReorderRows { .. } | UiAction::RemoveRows(_) => {}
 
             // ----- queue -----
             UiAction::QueuePlayIndex(i) => self.play_queue_index(i),
