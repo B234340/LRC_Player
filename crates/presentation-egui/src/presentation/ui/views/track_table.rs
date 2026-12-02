@@ -801,6 +801,24 @@ fn click_select(state: &mut TrackTableState, view: &[usize], pos: usize, mods: M
 }
 
 fn handle_keys(ui: &Ui, props: &TrackTableProps<'_>, state: &mut TrackTableState, view: &[usize], actions: &mut Vec<UiAction>) {
+    // The global shortcuts stand back while any widget has focus, and clicking a row focuses
+    // the table: play / pause and seeking must keep working from there.
+    let (space, left, right) = ui.input_mut(|i| {
+        (
+            i.consume_key(Modifiers::NONE, Key::Space),
+            i.consume_key(Modifiers::NONE, Key::ArrowLeft),
+            i.consume_key(Modifiers::NONE, Key::ArrowRight),
+        )
+    });
+    if space {
+        actions.push(UiAction::PlayPause);
+    }
+    if left {
+        actions.push(UiAction::SeekRelative(-crate::presentation::ui::shortcuts::SEEK_STEP_MS));
+    }
+    if right {
+        actions.push(UiAction::SeekRelative(crate::presentation::ui::shortcuts::SEEK_STEP_MS));
+    }
     let n = view.len();
     if n == 0 {
         return;
@@ -1048,6 +1066,38 @@ mod tests {
         assert!(TableLinks::ALL.enabled(Column::Album));
         assert!(!TableLinks::ALL.enabled(Column::Duration));
         assert!(!TableLinks::NONE.enabled(Column::Title));
+    }
+
+    #[test]
+    fn space_and_horizontal_arrows_work_while_the_table_has_focus() {
+        use eframe::egui::{Event, RawInput};
+        let key = |k| Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let rows = vec![TrackRow::default()];
+        let props = TrackTableProps {
+            id_salt: "t",
+            rows: &rows,
+            rows_revision: 1,
+            query: "",
+            columns: &Column::DEFAULT,
+            now_playing: None,
+            playing: false,
+            index_mode: IndexMode::default(),
+            reorderable: false,
+            playlists: &[],
+            removable: false,
+            optional_columns: &[],
+            links: TableLinks::NONE,
+            favorites: None,
+            tr: Tr::JA,
+        };
+        let ctx = eframe::egui::Context::default();
+        let mut state = TrackTableState::default();
+        let input = RawInput { events: vec![key(Key::Space), key(Key::ArrowRight), key(Key::ArrowLeft)], ..Default::default() };
+        let mut actions = Vec::new();
+        let _ = ctx.run_ui(input, |ui| handle_keys(ui, &props, &mut state, &[0], &mut actions));
+        assert!(actions.contains(&UiAction::PlayPause));
+        assert!(actions.contains(&UiAction::SeekRelative(crate::presentation::ui::shortcuts::SEEK_STEP_MS)));
+        assert!(actions.contains(&UiAction::SeekRelative(-crate::presentation::ui::shortcuts::SEEK_STEP_MS)));
     }
 
     #[test]
