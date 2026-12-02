@@ -14,3 +14,4 @@ lrc_player_domain = { path = "../domain" }
 
 [dev-dependencies]
 tempfile = "3"
+encoding_rs = "0.8"

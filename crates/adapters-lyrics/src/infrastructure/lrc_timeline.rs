@@ -316,7 +316,7 @@ pub struct LyricsTimeline {
 impl LyricsTimeline {
     /// Read and parse an `.lrc` file.
     pub fn from_lrc<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let contents = std::fs::read_to_string(&path)
+        let contents = super::lrc_text::read_lrc_text(&path)
             .with_context(|| format!("reading lyrics file {}", path.as_ref().display()))?;
         Ok(Self::parse(&contents))
     }

@@ -259,3 +259,26 @@ async fn a_file_that_crashes_the_tag_reader_does_not_stop_the_scan() {
     assert_eq!(tags_of(&db, &music.join("good.mp3")).0.as_deref(), Some("Good"));
     assert_eq!(tags_of(&db, &music.join("bad.wav")), (None, None, None));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shift_jis_and_utf16_lyrics_files_are_registered() {
+    let dir = tempfile::tempdir().unwrap();
+    let music = dir.path().join("music/album");
+    let db = dir.path().join("meta.db");
+    std::fs::create_dir_all(&music).unwrap();
+    for name in ["a", "b"] {
+        std::fs::write(music.join(format!("{name}.mp3")), tagged_mp3(name, "Artist", "Album")).unwrap();
+    }
+    let text = "[00:01.00]あいう\n[00:02.00]夜の駅\n";
+    let (sjis, _, bad) = encoding_rs::SHIFT_JIS.encode(text);
+    assert!(!bad);
+    std::fs::write(music.join("a.lrc"), &sjis).unwrap();
+    let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+    std::fs::write(music.join("b.lrc"), utf16).unwrap();
+
+    scan(&[dir.path().join("music").as_path()], &db, true).await;
+    assert_eq!(lyrics_rows(&db), 2, "both files are recognised as lyrics");
+    let cache = MetaCache::new(&db).unwrap();
+    assert_eq!(cache.lyrics_for_track_path(&music.join("a.mp3")).unwrap().len(), 1);
+    assert_eq!(cache.lyrics_for_track_path(&music.join("b.mp3")).unwrap().len(), 1);
+}

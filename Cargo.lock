@@ -2724,6 +2724,7 @@ name = "lrc_player_adapters_lyrics"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "encoding_rs",
  "lrc_player_adapters_persistence",
  "serde_json",
  "tempfile",
@@ -2747,6 +2748,7 @@ name = "lrc_player_adapters_scan"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "encoding_rs",
  "lrc_player_adapters_lyrics",
  "lrc_player_adapters_persistence",
  "lrc_player_domain",
