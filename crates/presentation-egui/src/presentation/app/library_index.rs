@@ -567,6 +567,12 @@ impl LibraryIndex {
         self.album_rows.get(key).map(Vec::as_slice).unwrap_or(&[])
     }
 
+    /// Track files of the album `key` (in album order), at most `limit`: where its cover is
+    /// looked for.
+    pub(crate) fn album_paths(&self, key: &str, limit: usize) -> Vec<String> {
+        self.album_rows(key).iter().take(limit).map(|&i| self.rows[i].path.to_string_lossy().into_owned()).collect()
+    }
+
     /// Key of the album `path` belongs to.
     pub(crate) fn album_key_of(&self, path: &Path) -> Option<String> {
         let i = self.row_index(path)?;

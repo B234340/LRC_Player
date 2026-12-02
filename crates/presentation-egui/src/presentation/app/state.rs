@@ -280,7 +280,7 @@ impl GuiApp {
             library.reload(meta.path());
         }
 
-        let artwork = ArtworkLoader::new(ctx.clone(), meta.as_ref().map(|m| m.path().to_path_buf()));
+        let artwork = ArtworkLoader::new(ctx.clone());
         let mut gui = GuiApp {
             engine,
             engine_snapshot: None,

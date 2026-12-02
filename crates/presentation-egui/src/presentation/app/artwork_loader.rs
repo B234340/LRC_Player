@@ -29,7 +29,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use crossbeam_channel::{Receiver, Sender};
 use eframe::egui;
 use image::{imageops::FilterType, DynamicImage, GenericImageView};
-use lrc_player_application::infrastructure::persistence::MetaCache;
 
 use crate::presentation::ui::views::make_backdrop;
 use symphonia::core::formats::FormatOptions;
@@ -68,11 +67,15 @@ pub enum ArtworkMode {
     EmbeddedFirst,
 }
 
+/// How many track files of an album are searched for its cover.
+pub(crate) const ALBUM_COVER_CANDIDATES: usize = 32;
+
 type TrackKey = (String, ArtworkMode);
 
 enum Job {
     Track { key: TrackKey },
-    Album { title: String },
+    /// Cover of the album `key` (title + owner), searched in these track files.
+    Album { key: String, tracks: Vec<String> },
     Play { track: String },
     PlayHires { track: String, side: u32 },
     ClearCaches,
@@ -84,8 +87,8 @@ enum Done {
     TrackDecoded { key: TrackKey, source: String, image: egui::ColorImage },
     TrackMissing { key: TrackKey },
     TrackDropped { key: TrackKey },
-    Album { title: String, image: Option<egui::ColorImage> },
-    AlbumDropped { title: String },
+    Album { key: String, image: Option<egui::ColorImage> },
+    AlbumDropped { key: String },
     Play {
         track: String,
         regular: Option<egui::ColorImage>,
@@ -159,8 +162,7 @@ pub(crate) struct ArtworkLoader {
 }
 
 impl ArtworkLoader {
-    /// `db_path`: library database used to find album covers (default: the shared one).
-    pub(crate) fn new(ctx: egui::Context, db_path: Option<PathBuf>) -> Self {
+    pub(crate) fn new(ctx: egui::Context) -> Self {
         let queue: Arc<(Mutex<Queue>, Condvar)> = Arc::default();
         let known_sources: Arc<Mutex<HashSet<String>>> = Arc::default();
         let (tx, rx) = crossbeam_channel::unbounded();
@@ -169,7 +171,7 @@ impl ArtworkLoader {
             let known = Arc::clone(&known_sources);
             std::thread::Builder::new()
                 .name("artwork-loader".into())
-                .spawn(move || Worker::new(queue, known, tx, ctx, db_path).run())
+                .spawn(move || Worker::new(queue, known, tx, ctx).run())
                 .ok()
         };
         Self {
@@ -220,18 +222,18 @@ impl ArtworkLoader {
     }
 
     /// Cover for an album card; `None` while loading or when the album has no artwork.
-    pub(crate) fn album_cover(&mut self, title: &str) -> Option<egui::TextureHandle> {
-        match self.albums.get_mut(title) {
+    /// `key` identifies the album (title + owner: two albums may share a title); `tracks`
+    /// lists its track files, only called when the cover has to be requested.
+    pub(crate) fn album_cover(&mut self, key: &str, tracks: impl FnOnce() -> Vec<String>) -> Option<egui::TextureHandle> {
+        match self.albums.get_mut(key) {
             Some(AlbumSlot::Ready(texture, last_used)) => {
                 *last_used = self.frame;
                 Some(texture.clone())
             }
             Some(_) => None,
             None => {
-                self.albums.insert(title.to_string(), AlbumSlot::Pending);
-                self.push(Job::Album {
-                    title: title.to_string(),
-                });
+                self.albums.insert(key.to_string(), AlbumSlot::Pending);
+                self.push(Job::Album { key: key.to_string(), tracks: tracks() });
                 None
             }
         }
@@ -319,18 +321,18 @@ impl ArtworkLoader {
                 Done::TrackDropped { key } => {
                     self.tracks.remove(&key);
                 }
-                Done::Album { title, image } => {
+                Done::Album { key, image } => {
                     let slot = match image {
                         Some(image) => AlbumSlot::Ready(
-                            ctx.load_texture(format!("album:{title}"), image, egui::TextureOptions::LINEAR),
+                            ctx.load_texture(format!("album:{key}"), image, egui::TextureOptions::LINEAR),
                             self.frame,
                         ),
                         None => AlbumSlot::Missing,
                     };
-                    self.albums.insert(title, slot);
+                    self.albums.insert(key, slot);
                 }
-                Done::AlbumDropped { title } => {
-                    self.albums.remove(&title);
+                Done::AlbumDropped { key } => {
+                    self.albums.remove(&key);
                 }
                 Done::Play { track, regular, blur } => {
                     let regular = regular.map(|img| {
@@ -461,9 +463,6 @@ struct Worker {
     ctx: egui::Context,
     dirs: HashMap<PathBuf, Arc<Vec<DirEntryInfo>>>,
     dir_order: VecDeque<PathBuf>,
-    db: Option<MetaCache>,
-    db_path: Option<PathBuf>,
-    db_failed: bool,
 }
 
 impl Worker {
@@ -472,7 +471,6 @@ impl Worker {
         known_sources: Arc<Mutex<HashSet<String>>>,
         tx: Sender<Done>,
         ctx: egui::Context,
-        db_path: Option<PathBuf>,
     ) -> Self {
         Self {
             queue,
@@ -481,9 +479,6 @@ impl Worker {
             ctx,
             dirs: HashMap::new(),
             dir_order: VecDeque::new(),
-            db: None,
-            db_path,
-            db_failed: false,
         }
     }
 
@@ -499,7 +494,7 @@ impl Worker {
                 if let Some(job) = q.jobs.pop_front() {
                     let dropped = match job {
                         Job::Track { key } => Some(Done::TrackDropped { key }),
-                        Job::Album { title } => Some(Done::AlbumDropped { title }),
+                        Job::Album { key, .. } => Some(Done::AlbumDropped { key }),
                         Job::PlayHires { track, side } => Some(Done::PlayHiresDropped { track, side }),
                         Job::Play { .. } | Job::ClearCaches => None,
                     };
@@ -526,10 +521,7 @@ impl Worker {
         while let Some(job) = self.next_job() {
             let done = match job {
                 Job::Track { key } => self.load_track(key),
-                Job::Album { title } => Done::Album {
-                    image: self.load_album(&title),
-                    title,
-                },
+                Job::Album { key, tracks } => Done::Album { image: self.load_album(&tracks), key },
                 Job::Play { track } => self.load_play(track),
                 Job::PlayHires { track, side } => {
                     let image = self.load_play_hires(&track, side);
@@ -653,23 +645,8 @@ impl Worker {
         Done::TrackMissing { key }
     }
 
-    fn load_album(&mut self, title: &str) -> Option<egui::ColorImage> {
-        if self.db.is_none() && !self.db_failed {
-            // Own connection: never contends with the UI's shared handle.
-            let opened = match &self.db_path {
-                Some(path) => MetaCache::new(path),
-                None => MetaCache::open_default(),
-            };
-            match opened {
-                Ok(db) => self.db = Some(db),
-                Err(err) => {
-                    tracing::warn!("artwork worker cannot open the library database: {err:#}");
-                    self.db_failed = true;
-                }
-            }
-        }
-        let candidates = self.db.as_ref()?.album_location_paths(title, 32).ok()?;
-        for location in &candidates {
+    fn load_album(&mut self, candidates: &[String]) -> Option<egui::ColorImage> {
+        for location in candidates {
             if let Some(cover) = self.cover_file(Path::new(location)) {
                 if let Some(img) = decode_file(&cover) {
                     return Some(to_color_image(square_thumbnail(img, ALBUM_THUMB_SIDE)));
@@ -800,6 +777,25 @@ mod tests {
         assert_eq!(hires_side(1536.0), Some(1536));
         assert_eq!(hires_side(1537.0), Some(2048));
         assert_eq!(hires_side(5000.0), Some(2048));
+    }
+
+    #[test]
+    fn albums_with_the_same_title_get_their_own_covers() {
+        let root = std::env::temp_dir().join(format!("lrc_covers_{}", std::process::id()));
+        let mut tracks = Vec::new();
+        for (artist, color) in [("queen", [255u8, 0, 0, 255]), ("abba", [0, 0, 255, 255])] {
+            let dir = root.join(artist).join("Greatest Hits");
+            std::fs::create_dir_all(&dir).unwrap();
+            image::RgbaImage::from_pixel(8, 8, image::Rgba(color)).save(dir.join("cover.png")).unwrap();
+            tracks.push(vec![dir.join("01.flac").to_string_lossy().into_owned()]);
+        }
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut worker = Worker::new(Arc::default(), Arc::default(), tx, egui::Context::default());
+        let queen = worker.load_album(&tracks[0]).expect("cover of the first album");
+        let abba = worker.load_album(&tracks[1]).expect("cover of the second album");
+        assert_ne!(queen.pixels[0], abba.pixels[0], "same title, different albums: different covers");
+        assert_eq!(queen.pixels[0], egui::Color32::from_rgb(255, 0, 0));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
