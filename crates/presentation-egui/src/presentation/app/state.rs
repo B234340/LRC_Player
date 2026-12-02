@@ -414,6 +414,14 @@ impl GuiApp {
         }
         // Auto-EQ curves named in the config (small text files; missing ones are skipped).
         gui.reload_auto_eq_curves();
+        // A read-only data folder (exe in Program Files, a zip, a read-only disk) silently
+        // loses every setting, playlist and the library: say so.
+        if opts.persist {
+            if let Some(dir) = data_dir_if_unwritable() {
+                let tr = gui.tr();
+                gui.toast_error(tr.f("toast.data_dir_readonly", &[&dir.to_string_lossy().into_owned()]));
+            }
+        }
         // Settings / state / playlists files that could not be read were moved aside: say so.
         if opts.persist {
             let tr = gui.tr();
@@ -567,4 +575,13 @@ impl GuiApp {
             self.save_state();
         }
     }
+}
+
+/// The `data` folder next to the executable when files cannot be created in it.
+fn data_dir_if_unwritable() -> Option<std::path::PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.join("data");
+    let probe = dir.join(format!(".write-test-{}", std::process::id()));
+    let writable = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&probe, b"")).is_ok();
+    let _ = std::fs::remove_file(&probe);
+    (!writable).then_some(dir)
 }
