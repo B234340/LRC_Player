@@ -22,11 +22,15 @@ def read_text(path: str) -> str:
 
 
 def write_with_backup(path: str, text: str) -> str | None:
-    """Writes `text` to `path` (atomic replace); an existing file is kept as `path.bak`."""
+    """Writes `text` to `path` (atomic replace); an existing file is kept as `path.bak`.
+
+    The first backup is the user's original and is never overwritten: a second run would
+    otherwise replace it with the already re-timed copy."""
     backup = None
     if os.path.exists(path):
         backup = path + ".bak"
-        shutil.copy2(path, backup)
+        if not os.path.exists(backup):
+            shutil.copy2(path, backup)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
