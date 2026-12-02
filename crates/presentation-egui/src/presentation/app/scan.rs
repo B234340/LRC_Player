@@ -1,7 +1,13 @@
 //! Library folders and scanning: scan / cancel requests to the in-process scan server (IPC),
 //! the native folder picker (run off the UI thread), and scan status updates.
+//!
+//! Every scan covers all library folders and removes what is no longer there (see
+//! `MetaCache::sync_after_scan`). Besides the manual rescan, the app syncs on its own:
+//! shortly after startup, when files change in a watched folder, and when a folder or an
+//! exclude is added or removed. Scans are incremental, so these are cheap.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use lrc_player_shared::ipc as ipc_mod;
 
@@ -20,6 +26,10 @@ fn send_request(request: ipc_mod::ScanRequest) {
     });
 }
 
+/// Delay before the startup scan: lets the scan server come up and keeps the scan out of
+/// the way of the first frames.
+pub(crate) const STARTUP_SYNC_DELAY: Duration = Duration::from_secs(3);
+
 /// Kind of a scan status line (the server publishes English strings).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScanPhase {
@@ -37,7 +47,7 @@ pub(crate) fn scan_phase(status: &str) -> ScanPhase {
         ScanPhase::Progress
     } else if status == "Scan started" {
         ScanPhase::Started
-    } else if status == "Scan completed" {
+    } else if status.starts_with("Scan completed") {
         ScanPhase::Completed
     } else if status.starts_with("Requested scan cancel") || status.starts_with("Scan cancellation") {
         ScanPhase::Cancelled
@@ -50,6 +60,12 @@ pub(crate) fn scan_phase(status: &str) -> ScanPhase {
     }
 }
 
+/// How many library rows the finished scan changed (`None` for status lines from older
+/// builds, which did not say).
+pub(crate) fn scan_changed(status: &str) -> Option<u64> {
+    status.strip_prefix("Scan completed: changed=")?.trim().parse().ok()
+}
+
 impl GuiApp {
     /// Asks the scan server to (re)scan all library and lyrics folders.
     pub(crate) fn request_scan(&mut self) {
@@ -58,6 +74,19 @@ impl GuiApp {
             self.toast_warning(tr.t("toast.no_folders").to_string());
             return;
         }
+        self.send_library_scan(false);
+    }
+
+    /// Brings the library in line with the folders without announcing it: scans all folders
+    /// (an empty list just removes everything) and reports only failures.
+    pub(crate) fn sync_library(&mut self) {
+        self.send_library_scan(true);
+    }
+
+    fn send_library_scan(&mut self, quiet: bool) {
+        // A newer request replaces a running scan (the scan server cancels it first).
+        self.startup_sync_at = None;
+        self.scan_quiet = quiet;
         self.last_scan_status = Some("Requested scan".to_string());
         self.scanning = true;
         self.save_state();
@@ -66,7 +95,31 @@ impl GuiApp {
             lrc_paths: self.scan_lrc_targets.clone(),
             excludes: self.scan_excludes.clone(),
             cancel: false,
+            full_library: true,
         });
+    }
+
+    /// Startup scan and folder watching (when the "keep the library in sync" setting is on).
+    pub(crate) fn poll_library_sync(&mut self, ctx: &eframe::egui::Context) {
+        let now = Instant::now();
+        let enabled = self.persist && self.config.auto_sync_library;
+        let roots: Vec<String> = if enabled {
+            self.scan_targets.iter().chain(&self.scan_lrc_targets).cloned().collect()
+        } else {
+            Vec::new()
+        };
+        self.library_watch.set_roots(&roots, ctx);
+        let changed_on_disk = self.library_watch.poll(now);
+        if !enabled {
+            self.startup_sync_at = None;
+            return;
+        }
+        match self.startup_sync_at {
+            Some(at) if now >= at => self.sync_library(),
+            Some(at) => ctx.request_repaint_after(at - now),
+            None if changed_on_disk => self.sync_library(),
+            None => {}
+        }
     }
 
     pub(crate) fn request_scan_cancel(&mut self) {
@@ -77,6 +130,7 @@ impl GuiApp {
             lrc_paths: Vec::new(),
             excludes: self.scan_excludes.clone(),
             cancel: true,
+            full_library: false,
         });
     }
 
@@ -134,6 +188,7 @@ impl GuiApp {
         self.request_scan();
     }
 
+    /// Removes a library or lyrics folder; its tracks leave the library right away.
     pub(crate) fn remove_folder(&mut self, dir: &str) {
         let before = self.scan_targets.len() + self.scan_lrc_targets.len();
         self.scan_targets.retain(|p| p != dir);
@@ -142,12 +197,39 @@ impl GuiApp {
             self.save_state();
             let tr = self.tr();
             self.toast_info(tr.f("toast.folder_removed", &[&dir]));
+            self.sync_library();
+        }
+    }
+
+    /// Adds an exclude pattern; tracks it matches leave the library.
+    pub(crate) fn add_exclude(&mut self, value: String) {
+        if value.is_empty() || self.scan_excludes.contains(&value) {
+            return;
+        }
+        self.scan_excludes.push(value);
+        self.save_state();
+        self.sync_after_folder_change();
+    }
+
+    /// Removes an exclude pattern; the files it hid come back.
+    pub(crate) fn remove_exclude(&mut self, index: usize) {
+        if index < self.scan_excludes.len() {
+            self.scan_excludes.remove(index);
+            self.save_state();
+            self.sync_after_folder_change();
+        }
+    }
+
+    pub(crate) fn sync_after_folder_change(&mut self) {
+        if !(self.scan_targets.is_empty() && self.scan_lrc_targets.is_empty()) {
+            self.sync_library();
         }
     }
 
     /// Applies scan status updates published in-process by the scan server.
     pub(crate) fn poll_scan_status(&mut self) {
         let mut completed = false;
+        let mut library_changed = false;
         while let Some(update) = scan_status::try_recv() {
             let phase = scan_phase(&update.status);
             let tr = self.tr();
@@ -156,6 +238,7 @@ impl GuiApp {
                 ScanPhase::Completed => {
                     self.scanning = false;
                     completed = true;
+                    library_changed = scan_changed(&update.status) != Some(0);
                 }
                 ScanPhase::Failed => {
                     self.scanning = false;
@@ -175,11 +258,17 @@ impl GuiApp {
             self.save_state();
         }
         if completed {
-            let tr = self.tr();
-            let n = self.scan_counts.2.or(self.scan_counts.0).unwrap_or(0);
-            self.toast_success(tr.f("toast.scan_completed", &[&n]));
-            self.on_library_changed();
-            self.request_track_info();
+            if !self.scan_quiet {
+                let tr = self.tr();
+                let n = self.scan_counts.2.or(self.scan_counts.0).unwrap_or(0);
+                self.toast_success(tr.f("toast.scan_completed", &[&n]));
+            }
+            // An automatic scan that found nothing new must not reload the library (and
+            // flash the album art) every time.
+            if library_changed {
+                self.on_library_changed();
+                self.request_track_info();
+            }
         }
     }
 
@@ -229,9 +318,18 @@ mod tests {
         assert_eq!(scan_phase("Scan progress: scanned=1 parsed=0 registered=0"), ScanPhase::Progress);
         assert_eq!(scan_phase("Scan started"), ScanPhase::Started);
         assert_eq!(scan_phase("Scan completed"), ScanPhase::Completed);
+        assert_eq!(scan_phase("Scan completed: changed=3"), ScanPhase::Completed);
         assert_eq!(scan_phase("Requested scan"), ScanPhase::Requested);
         assert_eq!(scan_phase("Requested scan cancel"), ScanPhase::Cancelled);
         assert_eq!(scan_phase("Scan failed: boom"), ScanPhase::Failed);
         assert_eq!(scan_phase("whatever"), ScanPhase::Other);
+    }
+
+    #[test]
+    fn completed_status_carries_the_change_count() {
+        assert_eq!(scan_changed("Scan completed: changed=0"), Some(0));
+        assert_eq!(scan_changed("Scan completed: changed=12"), Some(12));
+        assert_eq!(scan_changed("Scan completed"), None, "older status lines count as changed");
+        assert_eq!(scan_changed("Scan started"), None);
     }
 }

@@ -105,10 +105,7 @@ async fn main() -> anyhow::Result<()> {
             if !cli.scan.is_empty() {
                 let paths = cli.scan.clone();
                 let pb: Vec<_> = paths.into_iter().collect();
-                let opts = ScanOptions {
-                    fast: false,
-                    excludes: Vec::new(),
-                };
+                let opts = ScanOptions::default();
                 let handle = coordinator.start_scan(pb, opts).await?;
                 tracing::info!("started initial scan: id={}", handle.id);
             }
@@ -161,8 +158,9 @@ async fn main() -> anyhow::Result<()> {
                 paths.extend(req.lrc_paths.into_iter().map(PathBuf::from));
                 let excludes = req.excludes.into_iter().map(PathBuf::from).collect();
                 let opts = ScanOptions {
-                    fast: false,
                     excludes,
+                    prune_outside_roots: req.full_library,
+                    ..Default::default()
                 };
                 let handle = coordinator.start_scan(paths, opts).await?;
                 tracing::info!("started scan from IPC: id={}", handle.id);
@@ -181,6 +179,7 @@ async fn main() -> anyhow::Result<()> {
                     lrc_paths: Vec::new(),
                     excludes: Vec::new(),
                     cancel: false,
+                    full_library: false,
                 };
                 ipc_mod::send_scan_request(&socket, &req).await?;
                 tracing::info!("scan request sent");
