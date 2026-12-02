@@ -40,7 +40,14 @@ async fn main() -> anyhow::Result<()> {
 
     // load persisted config; CLI flags override saved settings when provided
     let mut cfg = lrc_player::config::Config::load();
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    // Absolute paths: they are database keys, and a scan request goes to another process
+    // whose working directory is not ours.
+    for p in &mut cli.scan {
+        if let Ok(abs) = std::path::absolute(&*p) {
+            *p = abs;
+        }
+    }
 
     // If user requested to set preferred device, perform case-insensitive substring
     // matching against available output device names. If exactly one match is found,
