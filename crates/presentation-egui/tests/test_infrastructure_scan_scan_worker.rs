@@ -19,6 +19,7 @@ mod tests {
                 ScanOptions {
                     fast: true,
                     excludes: Vec::new(),
+                    ..Default::default()
                 },
             )
             .await

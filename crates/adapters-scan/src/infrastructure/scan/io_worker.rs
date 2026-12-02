@@ -1,9 +1,9 @@
 use lrc_player_domain::services::compute_partial_hash;
 use lrc_player_adapters_lyrics::infrastructure::lyrics::Lyrics;
-use lrc_player_adapters_persistence::persistence::MetaCache;
+use lrc_player_adapters_persistence::persistence::{FileStamp, MetaCache, ScanSync};
 use crate::infrastructure::scan::file_scanner::FileScanner;
 use anyhow::Result;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -26,10 +26,14 @@ type AudioTagMeta = (
     Option<String>,
 );
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ScanOptions {
     pub fast: bool,
     pub excludes: Vec<std::path::PathBuf>,
+    /// The scanned paths are the whole library: when the scan completes, remove every
+    /// track and lyrics file outside them (folders removed from the library). Without it
+    /// only files missing under the scanned paths are removed.
+    pub prune_outside_roots: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -39,7 +43,7 @@ pub struct ScanHandle {
 
 /// Cumulative counts for one scan job. The progress channel closes when the job has
 /// finished (or was cancelled) and everything it found has been committed to the database.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Progress {
     /// Supported files (audio + lyrics) found so far.
     pub scanned: u64,
@@ -47,6 +51,9 @@ pub struct Progress {
     pub parsed: u64,
     /// Audio tracks and lyrics files written to the database.
     pub registered: u64,
+    /// Library rows added, updated, removed or hidden (0 = the library did not change;
+    /// unchanged files are skipped without being rewritten).
+    pub changed: u64,
 }
 
 enum WorkerCommand {
@@ -231,11 +238,7 @@ impl IoWorkerHandle {
             // The job already finished: hand out a closed channel holding one empty update,
             // so the subscriber sees the end of the scan right away.
             let (tx, rx) = broadcast::channel(1);
-            let _ = tx.send(Progress {
-                scanned: 0,
-                parsed: 0,
-                registered: 0,
-            });
+            let _ = tx.send(Progress::default());
             rx
         }
     }
@@ -397,6 +400,9 @@ pub fn spawn_io_worker(db_path: Option<std::path::PathBuf>) -> IoWorkerHandle {
                         id,
                         paths,
                         excludes: options.excludes,
+                        prune_outside_roots: options.prune_outside_roots,
+                        known_audio: HashMap::new(),
+                        known_lyrics: HashMap::new(),
                         cancel_rx,
                         cancelled: false,
                         sender,
@@ -456,11 +462,49 @@ fn size_and_mtime(path: &Path) -> Option<(i64, i64)> {
     Some((meta.len() as i64, mtime))
 }
 
+/// Key matching a lyrics file to its track: file stem and parent folder name.
+type StemKey = (String, String);
+
+fn stem_key(path: &Path) -> StemKey {
+    let parent = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("");
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    (stem.to_string(), parent.to_string())
+}
+
+/// Every track in the library by [`stem_key`] (first location wins, as in
+/// `MetaCache::find_track_content_id_by_file_stem_and_parent`), built once per scan instead
+/// of walking all locations for each lyrics file.
+fn track_index(db: &MetaCache) -> HashMap<StemKey, String> {
+    let mut index = HashMap::new();
+    let Ok(mut stmt) = db.connection().prepare(
+        "SELECT l.content_id, l.path FROM locations l JOIN tracks t ON t.content_id = l.content_id ORDER BY l.id",
+    ) else {
+        return index;
+    };
+    let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) else {
+        return index;
+    };
+    for (content_id, path) in rows.flatten() {
+        index.entry(stem_key(Path::new(&path))).or_insert(content_id);
+    }
+    index
+}
+
+/// The track a lyrics file belongs to: an audio file with the same stem in the same folder.
+fn find_track_for_lyrics(file: &Path, tracks: &HashMap<StemKey, String>) -> Option<String> {
+    tracks.get(&stem_key(file)).cloned()
+}
+
 /// One scan job, run on a blocking thread.
 struct ScanJob {
     id: u64,
     paths: Vec<PathBuf>,
     excludes: Vec<PathBuf>,
+    prune_outside_roots: bool,
+    /// Size + mtime of the files already in the library; matching files are not re-read.
+    known_audio: HashMap<String, FileStamp>,
+    /// Lyrics: stamp and whether the file is associated with a track.
+    known_lyrics: HashMap<String, (FileStamp, bool)>,
     cancel_rx: oneshot::Receiver<()>,
     cancelled: bool,
     sender: broadcast::Sender<Progress>,
@@ -492,7 +536,7 @@ impl ScanJob {
 
     fn run(mut self) {
         let scanner = FileScanner::new();
-        let mut counts = Progress { scanned: 0, parsed: 0, registered: 0 };
+        let mut counts = Progress::default();
         let mut last_emit: Option<Instant> = None;
         let emit = |counts: &Progress, last: &mut Option<Instant>, sender: &broadcast::Sender<Progress>, force: bool| {
             if force || last.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
@@ -501,23 +545,34 @@ impl ScanJob {
             }
         };
 
+        if let Some(db) = self.db_path.as_ref().and_then(|p| MetaCache::new(p).ok()) {
+            self.known_audio = db.known_audio_stamps().unwrap_or_default();
+            self.known_lyrics = db.known_lyrics_stamps().unwrap_or_default();
+        }
+
         // 1. Find every supported file under every root.
         let mut audio = Vec::new();
         let mut lyrics = Vec::new();
+        let mut unreadable = Vec::new();
         for root in self.paths.clone() {
             if self.is_cancelled() {
                 break;
             }
-            for file in scanner.enumerate_paths(&root, &self.excludes) {
+            let found = scanner.enumerate_checked(&root, &self.excludes);
+            for file in found.files {
                 if scanner.is_audio_file(&file) {
                     audio.push(file);
                 } else if scanner.is_lyrics_file(&file) {
                     lyrics.push(file);
                 }
             }
+            unreadable.extend(found.unreadable);
             counts.scanned = (audio.len() + lyrics.len()) as u64;
             emit(&counts, &mut last_emit, &self.sender, false);
         }
+
+        // Files that exist keep their library entry even when they cannot be read this time.
+        let mut seen: HashSet<String> = audio.iter().map(|f| f.to_string_lossy().into_owned()).collect();
 
         // 2. Audio files: stable key + tags, staged into the database.
         for file in &audio {
@@ -531,18 +586,36 @@ impl ScanJob {
         // 3. Lyrics files, after the tracks are committed so they can be associated.
         if !lyrics.is_empty() && !self.is_cancelled() {
             self.flush();
-            let lookup = self.db_path.as_ref().and_then(|p| MetaCache::new(p).ok());
+            let tracks = self.db_path.as_ref().and_then(|p| MetaCache::new(p).ok()).map(|db| track_index(&db)).unwrap_or_default();
             for file in &lyrics {
                 if self.is_cancelled() {
                     break;
                 }
-                self.register_lyrics(file, lookup.as_ref(), &mut counts);
+                if self.register_lyrics(file, &tracks, &mut counts) {
+                    seen.insert(file.to_string_lossy().into_owned());
+                }
                 emit(&counts, &mut last_emit, &self.sender, false);
             }
         }
 
-        // 4. Commit, report the final counts, then close the channel (= scan finished).
+        // 4. Commit; then, if the whole walk finished, drop what is no longer on disk.
         self.flush();
+        if !self.is_cancelled() {
+            if let Some(db) = self.db_path.as_ref().and_then(|p| MetaCache::new(p).ok()) {
+                let sync = ScanSync {
+                    roots: &self.paths,
+                    unreachable: &unreadable,
+                    seen: &seen,
+                    prune_outside_roots: self.prune_outside_roots,
+                };
+                match db.sync_after_scan(&sync) {
+                    Ok(stats) => counts.changed += stats.changed() as u64,
+                    Err(err) => log_warn(&format!("removing missing files from the library failed: {err:#}")),
+                }
+            }
+        }
+
+        // 5. Report the final counts, then close the channel (= scan finished).
         emit(&counts, &mut last_emit, &self.sender, true);
         lock(&self.progress_senders).remove(&self.id);
         lock(&self.jobs).remove(&self.id);
@@ -551,6 +624,11 @@ impl ScanJob {
     fn register_audio(&self, file: &Path, counts: &mut Progress) {
         let Some((size, mtime)) = size_and_mtime(file) else { return };
         let path = file.to_string_lossy().to_string();
+        if self.known_audio.get(&path) == Some(&(size, mtime)) {
+            counts.parsed += 1;
+            counts.registered += 1;
+            return;
+        }
         let stable_key = compute_partial_hash(file, 16).ok();
         self.db(DBCommand::UpsertFile {
             path: path.clone(),
@@ -576,6 +654,7 @@ impl ScanJob {
             canonical_location_id: None,
             created_at: now,
         });
+        counts.changed += 1;
         self.db(DBCommand::UpsertLocation {
             content_id: path.clone(),
             path: path.clone(),
@@ -597,31 +676,36 @@ impl ScanJob {
         counts.registered += 1;
     }
 
-    fn register_lyrics(&self, file: &Path, lookup: Option<&MetaCache>, counts: &mut Progress) {
+    /// Returns whether the file is (still) a lyrics entry of the library.
+    fn register_lyrics(&self, file: &Path, tracks: &HashMap<StemKey, String>, counts: &mut Progress) -> bool {
+        let Some((size, mtime)) = size_and_mtime(file) else { return false };
+        let path = file.to_string_lossy().to_string();
+        let unchanged = self.known_lyrics.get(&path).filter(|(stamp, _)| *stamp == (size, mtime));
+        if let Some(&(_, associated)) = unchanged {
+            // Unchanged; an unassociated file is only rewritten once a matching track exists.
+            if associated || find_track_for_lyrics(file, tracks).is_none() {
+                counts.parsed += 1;
+                counts.registered += 1;
+                return true;
+            }
+        }
         let has_timestamps = Lyrics::from_lrc(file)
             .map(|lyrics| !lyrics.lines.is_empty())
             .unwrap_or(false);
         if !has_timestamps {
-            return;
+            return false;
         }
         counts.parsed += 1;
-        let Some((size, mtime)) = size_and_mtime(file) else { return };
-        let parent_name = file
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .unwrap_or("");
-        let file_stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        let content_id = lookup
-            .and_then(|cache| cache.find_track_content_id_by_file_stem_and_parent(file_stem, parent_name).ok())
-            .flatten();
+        let content_id = find_track_for_lyrics(file, tracks);
         self.db(DBCommand::UpsertLyricsLocation {
             content_id,
-            path: file.to_string_lossy().to_string(),
+            path,
             size,
             mtime,
             last_seen: unix_now(),
         });
         counts.registered += 1;
+        counts.changed += 1;
+        true
     }
 }

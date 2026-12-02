@@ -37,6 +37,9 @@ rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 # pure-Rust D-Bus backend, so Linux builds need no libdbus-1 development package.
 souvlaki = { version = "0.9.3", default-features = false, features = ["use_zbus"] }
 raw-window-handle = "0.6"
+# Watches the library folders so files added / removed outside the app reach the library
+# without a manual rescan (ReadDirectoryChangesW / FSEvents / inotify).
+notify = "8.2"
 lrc_player_domain = { path = "../domain" }
 lrc_player_ports = { path = "../ports" }
 lrc_player_application = { path = "../application" }

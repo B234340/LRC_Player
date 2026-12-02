@@ -22,6 +22,7 @@
                     lrc_paths: Vec::new(),
                     excludes: Vec::new(),
                     cancel: false,
+                    full_library: false,
                 };
                 send_scan_request(&path, &request).await.unwrap();
 
