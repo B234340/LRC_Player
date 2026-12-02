@@ -560,7 +560,9 @@ impl GuiApp {
         if paths.is_empty() {
             return;
         }
+        let (at, count) = (self.queue.len(), paths.len());
         self.queue.extend(paths);
+        self.navigator.inserted(at, count, self.current_queue_index, false);
         self.on_queue_changed();
     }
 

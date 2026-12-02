@@ -23,13 +23,10 @@ pub(crate) fn remap_after_move(current: usize, from: usize, to: usize) -> usize 
 }
 
 impl GuiApp {
-    /// Call after any queue edit.
+    /// Call after any queue edit. The shuffle order was already adjusted by the edit itself
+    /// (`navigator.inserted` / `removed` / `remap`): rebuilding it here would reshuffle the
+    /// whole cycle and replay what was already heard.
     pub(crate) fn on_queue_changed(&mut self) {
-        self.navigator.invalidate();
-        if self.navigator.shuffle() {
-            let len = self.queue.len();
-            self.navigator.set_shuffle(true, self.current_queue_index, len);
-        }
         self.update_gapless_next();
         self.save_state();
     }
@@ -66,6 +63,7 @@ impl GuiApp {
                 self.current_queue_index = Some(cur + count);
             }
         }
+        self.navigator.inserted(at, count, self.current_queue_index, true);
         self.on_queue_changed();
         let tr = self.tr();
         self.toast_with_action(ToastKind::Success, tr.f("toast.play_next", &[&count]), tr.t("toast.show_queue"), UiAction::Navigate(Page::Queue));
@@ -101,6 +99,7 @@ impl GuiApp {
                 self.current_queue_index = Some(cur + count);
             }
         }
+        self.navigator.inserted(at, count, self.current_queue_index, false);
         self.on_queue_changed();
     }
 
@@ -110,6 +109,7 @@ impl GuiApp {
         }
         crate::presentation::ui::views::apply_reorder(&mut self.queue, from, to);
         self.current_queue_index = self.current_queue_index.map(|c| remap_after_move(c, from, to));
+        self.navigator.remap(|i| remap_after_move(i, from, to));
         self.on_queue_changed();
     }
 
@@ -119,6 +119,7 @@ impl GuiApp {
         }
         let was_current = self.current_queue_index == Some(index);
         self.queue.remove(index);
+        self.navigator.removed(index);
         if was_current {
             if self.queue.is_empty() {
                 self.current_queue_index = None;
@@ -151,6 +152,7 @@ impl GuiApp {
     pub(crate) fn queue_clear(&mut self) {
         self.queue.clear();
         self.current_queue_index = None;
+        self.navigator.invalidate();
         self.on_queue_changed();
     }
 }
@@ -159,6 +161,35 @@ impl GuiApp {
 mod tests {
     use super::*;
     use crate::presentation::ui::views::apply_reorder;
+
+    #[test]
+    fn queue_edits_do_not_reshuffle_a_shuffled_queue() {
+        use crate::presentation::app::tests::test_app;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = eframe::egui::Context::default();
+        let mut app = test_app(&ctx, dir.path(), false);
+        app.queue = (0..8).map(|i| format!("t{i}.flac")).collect();
+        app.current_queue_index = Some(0);
+        app.navigator.set_shuffle(true, Some(0), 8);
+        let before = app.navigator.order().to_vec();
+        assert_eq!(before[0], 0);
+
+        app.enqueue(vec!["new.flac".into()]);
+        let after = app.navigator.order().to_vec();
+        assert_eq!(after.len(), 9);
+        assert_eq!(after[0], 0, "the playing track is still first");
+        let rest: Vec<usize> = after.iter().copied().filter(|&i| i != 8).collect();
+        assert_eq!(rest, before, "the existing tracks keep their shuffled order");
+
+        // Removing a queued (not playing) track keeps the rest in order too.
+        app.queue_remove(5);
+        let order = app.navigator.order().to_vec();
+        assert_eq!(order.len(), 8);
+        assert_eq!(app.current_queue_index, Some(0));
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..8).collect::<Vec<_>>());
+    }
 
     #[test]
     fn current_index_follows_reorder() {
