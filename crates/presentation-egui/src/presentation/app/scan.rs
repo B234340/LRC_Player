@@ -84,6 +84,11 @@ impl GuiApp {
     }
 
     fn send_library_scan(&mut self, quiet: bool) {
+        // Without persistence (tests, screenshots) there is no scan server of this app, and
+        // the socket belongs to whichever player is running: never talk to it.
+        if !self.persist {
+            return;
+        }
         // A newer request replaces a running scan (the scan server cancels it first).
         self.startup_sync_at = None;
         self.scan_quiet = quiet;
@@ -190,12 +195,14 @@ impl GuiApp {
         self.request_scan();
     }
 
-    /// Removes a library or lyrics folder; its tracks leave the library right away.
-    pub(crate) fn remove_folder(&mut self, dir: &str) {
-        let before = self.scan_targets.len() + self.scan_lrc_targets.len();
-        self.scan_targets.retain(|p| p != dir);
-        self.scan_lrc_targets.retain(|p| p != dir);
-        if self.scan_targets.len() + self.scan_lrc_targets.len() != before {
+    /// Removes a folder from the music list (`lyrics == false`) or the lyrics list only: the
+    /// same path may be in both (`.lrc` files next to the audio). Its tracks leave the
+    /// library right away.
+    pub(crate) fn remove_folder(&mut self, dir: &str, lyrics: bool) {
+        let list = if lyrics { &mut self.scan_lrc_targets } else { &mut self.scan_targets };
+        let before = list.len();
+        list.retain(|p| p != dir);
+        if list.len() != before {
             self.save_state();
             let tr = self.tr();
             self.toast_info(tr.f("toast.folder_removed", &[&dir]));
@@ -325,6 +332,30 @@ mod tests {
         assert_eq!(scan_phase("Requested scan cancel"), ScanPhase::Cancelled);
         assert_eq!(scan_phase("Scan failed: boom"), ScanPhase::Failed);
         assert_eq!(scan_phase("whatever"), ScanPhase::Other);
+    }
+
+    #[test]
+    fn removing_a_folder_only_touches_its_own_list() {
+        use crate::presentation::app::tests::test_app;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = eframe::egui::Context::default();
+        let mut app = test_app(&ctx, dir.path(), false);
+        let shared = "/music/shared".to_string();
+        app.scan_targets = vec![shared.clone(), "/music/other".into()];
+        app.scan_lrc_targets = vec![shared.clone()];
+
+        app.remove_folder(&shared, true);
+        assert_eq!(app.scan_targets, [shared.clone(), "/music/other".to_string()], "music list untouched");
+        assert!(app.scan_lrc_targets.is_empty());
+
+        app.scan_lrc_targets = vec![shared.clone()];
+        app.remove_folder(&shared, false);
+        assert_eq!(app.scan_targets, ["/music/other".to_string()]);
+        assert_eq!(app.scan_lrc_targets, [shared.clone()], "lyrics list untouched");
+
+        // Removing a path that is not in the chosen list changes nothing.
+        app.remove_folder("/nowhere", false);
+        assert_eq!(app.scan_targets, ["/music/other".to_string()]);
     }
 
     #[test]
