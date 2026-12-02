@@ -223,3 +223,39 @@ async fn databases_from_before_the_tag_fix_are_re_read_once() {
     // And only once: the next scan finds nothing to do.
     assert_eq!(scan(&[&music], &db, true).await.changed, 0);
 }
+
+/// A WAV whose header claims 0 Hz: symphonia panics while probing it.
+fn zero_rate_wav() -> Vec<u8> {
+    let mut fmt = Vec::new();
+    fmt.extend_from_slice(&1u16.to_le_bytes());
+    fmt.extend_from_slice(&1u16.to_le_bytes());
+    fmt.extend_from_slice(&0u32.to_le_bytes());
+    fmt.extend_from_slice(&0u32.to_le_bytes());
+    fmt.extend_from_slice(&2u16.to_le_bytes());
+    fmt.extend_from_slice(&16u16.to_le_bytes());
+    let mut out = b"RIFF".to_vec();
+    out.extend_from_slice(&((4 + 8 + fmt.len() + 8 + 200) as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&(fmt.len() as u32).to_le_bytes());
+    out.extend(fmt);
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&200u32.to_le_bytes());
+    out.extend(vec![0u8; 200]);
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_that_crashes_the_tag_reader_does_not_stop_the_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let music = dir.path().join("music");
+    let db = dir.path().join("meta.db");
+    std::fs::create_dir_all(&music).unwrap();
+    std::fs::write(music.join("bad.wav"), zero_rate_wav()).unwrap();
+    std::fs::write(music.join("good.mp3"), tagged_mp3("Good", "Artist", "Album")).unwrap();
+
+    // `scan` panics (timeout) if the progress channel never closes.
+    let last = scan(&[&music], &db, true).await;
+    assert_eq!(last.registered, 2);
+    assert_eq!(tags_of(&db, &music.join("good.mp3")).0.as_deref(), Some("Good"));
+    assert_eq!(tags_of(&db, &music.join("bad.wav")), (None, None, None));
+}

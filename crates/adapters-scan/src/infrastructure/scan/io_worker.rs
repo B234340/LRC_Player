@@ -166,7 +166,18 @@ impl TagSet {
     }
 }
 
-fn extract_audio_tags(
+/// Tags of `path`, or none when the file cannot be read. symphonia panics on some malformed
+/// files; that must cost one file its tags, not the whole scan (a panic in the job would
+/// leave the scan "running" forever).
+fn extract_audio_tags(path: &PathBuf) -> AudioTagMeta {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| extract_audio_tags_unguarded(path)))
+        .unwrap_or_else(|_| {
+            log_warn(&format!("reading the tags of {} panicked; skipped", path.display()));
+            (None, None, None, None, None)
+        })
+}
+
+fn extract_audio_tags_unguarded(
     path: &PathBuf,
 ) -> AudioTagMeta {
     let mut file = match File::open(path) {
@@ -289,9 +300,10 @@ pub fn spawn_io_worker(db_path: Option<std::path::PathBuf>) -> IoWorkerHandle {
 
     // Spawn DB worker
     tokio::spawn(async move {
-        // Open MetaCache (in-memory if None)
+        // Open MetaCache (in-memory if None). Without it every write below is dropped, so a
+        // failure is retried and reported instead of silently losing the whole scan.
         let meta = match db_path {
-            Some(p) => MetaCache::new(p).ok(),
+            Some(p) => open_db_with_retry(&p).await,
             None => MetaCache::new(":memory:").ok(),
         };
 
@@ -461,6 +473,23 @@ fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Opens the library database, retrying a few times: another connection may hold a lock
+/// while it creates the schema.
+async fn open_db_with_retry(path: &Path) -> Option<MetaCache> {
+    let mut last_err = None;
+    for attempt in 0..10u64 {
+        match MetaCache::new(path) {
+            Ok(db) => return Some(db),
+            Err(err) => last_err = Some(err),
+        }
+        tokio::time::sleep(Duration::from_millis(50 * (attempt + 1))).await;
+    }
+    if let Some(err) = last_err {
+        log_warn(&format!("cannot open the library database {}: {err:#}", path.display()));
+    }
+    None
+}
+
 fn log_warn(msg: &str) {
     eprintln!("[scan] {msg}");
 }
@@ -622,7 +651,14 @@ impl ScanJob {
         // 4. Commit; then, if the whole walk finished, drop what is no longer on disk.
         self.flush();
         if !self.is_cancelled() {
-            if let Some(db) = self.db_path.as_ref().and_then(|p| MetaCache::new(p).ok()) {
+            let db = self.db_path.as_ref().and_then(|p| match MetaCache::new(p) {
+                Ok(db) => Some(db),
+                Err(err) => {
+                    log_warn(&format!("cannot open the library database to remove missing files: {err:#}"));
+                    None
+                }
+            });
+            if let Some(db) = db {
                 let sync = ScanSync {
                     roots: &self.paths,
                     unreachable: &unreadable,

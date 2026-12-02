@@ -14,6 +14,21 @@ use std::time::Duration;
 /// or album), so every known file is read once more (see `migrate_data`).
 const SCHEMA_VERSION: i64 = 3;
 
+/// How long `MetaCache::new` keeps retrying when the file is locked by another connection.
+const OPEN_RETRIES: u32 = 80;
+const OPEN_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+/// Whether `err` (or its cause) is SQLite reporting a busy / locked database.
+fn is_lock_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(f, _))
+                if matches!(f.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        )
+    })
+}
+
 /// Busy timeout used by `MetaCache::new` (scanner / writer connections).
 const WRITER_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -49,8 +64,25 @@ pub struct MetaCache {
 impl MetaCache {
     /// Open or create a meta cache SQLite database at `path`.
     /// Use WAL mode and set pragmatic defaults suitable for this project.
+    ///
+    /// Opening can fail with "database is locked" while another connection sets up the same
+    /// file (switching to WAL mode and creating the schema do not wait for a busy handler),
+    /// so that case is retried for a while before giving up.
     pub fn new<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
         let path = path.as_ref();
+        let mut attempt = 0;
+        loop {
+            match Self::open_once(path) {
+                Err(err) if attempt < OPEN_RETRIES && is_lock_error(&err) => {
+                    attempt += 1;
+                    std::thread::sleep(OPEN_RETRY_DELAY);
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn open_once(path: &Path) -> anyhow::Result<Self> {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_FULL_MUTEX;
@@ -58,13 +90,16 @@ impl MetaCache {
         let conn = Connection::open_with_flags(path, flags)
             .with_context(|| format!("opening sqlite db at {}", path.display()))?;
 
+        // First of all: even the PRAGMAs below need a lock when another connection (the scan
+        // worker, a scan job, the UI) opens the same file at the same moment, and without a
+        // busy timeout they fail at once with "database is locked".
+        conn.busy_timeout(WRITER_BUSY_TIMEOUT)
+            .context("set sqlite busy timeout")?;
         // Recommended PRAGMAs for WAL and performance
         conn.pragma_update(None, "journal_mode", "WAL")
             .context("enable WAL journal_mode")?;
         conn.pragma_update(None, "synchronous", "NORMAL")
             .context("set synchronous to NORMAL")?;
-        conn.busy_timeout(WRITER_BUSY_TIMEOUT)
-            .context("set sqlite busy timeout")?;
         conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
 
         let cache = MetaCache {
@@ -1389,6 +1424,35 @@ mod tests {
         assert_ne!(reader.data_version().unwrap(), v0);
         drop((reader, writer));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn many_connections_can_open_a_fresh_database_at_once() {
+        // The scan worker, a scan job and the UI open the same new file together: the loser of
+        // the schema / WAL setup must wait, not fail with "database is locked".
+        for round in 0..20 {
+            let dir = std::env::temp_dir().join(format!(
+                "lrc_open_race_{}_{round}_{}",
+                std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = dir.join("meta.db");
+            let barrier = Arc::new(std::sync::Barrier::new(8));
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let (db, barrier) = (db.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        MetaCache::new(&db).map(|_| ()).map_err(|e| format!("{e:#}"))
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap().expect("opening a fresh database failed");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

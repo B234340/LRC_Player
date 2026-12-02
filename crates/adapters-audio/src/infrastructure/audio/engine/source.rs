@@ -48,9 +48,31 @@ pub fn probe_track(path: impl AsRef<Path>) -> Result<TrackInfo> {
     Ok(info)
 }
 
+/// Runs `f` and turns a panic into an error. symphonia panics on some malformed files (for
+/// example a WAV whose `fmt ` chunk says 0 Hz); on the engine thread such a panic would end
+/// playback for the rest of the session without any event.
+pub(crate) fn guard<T>(what: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(result) => result,
+        Err(payload) => {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            tracing::error!("{what} panicked: {detail}");
+            Err(anyhow!("{what}: the file is damaged or unsupported ({detail})"))
+        }
+    }
+}
+
 type ProbedMeta = Option<symphonia::core::probe::ProbedMetadata>;
 
 fn open_format(path: &Path) -> Result<(Box<dyn FormatReader>, ProbedMeta)> {
+    guard("reading the file header", || open_format_unguarded(path))
+}
+
+fn open_format_unguarded(path: &Path) -> Result<(Box<dyn FormatReader>, ProbedMeta)> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
@@ -210,7 +232,11 @@ pub(crate) struct TrackSource {
 
 impl TrackSource {
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        let (format, mut probed_meta) = open_format(path)?;
+        guard("opening the track", || Self::open_unguarded(path))
+    }
+
+    fn open_unguarded(path: &Path) -> Result<Self> {
+        let (format, mut probed_meta) = open_format_unguarded(path)?;
         let track = select_track(format.as_ref())?;
         let track_id = track.id;
         let mut info = info_from_track(path, track);
@@ -282,6 +308,15 @@ impl TrackSource {
     /// Seeks so that the next decoded frame is exactly at `ms` (sample accurate). Uses the
     /// container's seek index (no decode-from-start). Seeking past the end yields EOF.
     pub(crate) fn seek_ms(&mut self, ms: u64) -> Result<()> {
+        let result = guard("seeking", || self.seek_ms_unguarded(ms));
+        if result.is_err() {
+            // The reader's state is unknown after a panic: end the track instead of reading on.
+            self.eof = true;
+        }
+        result
+    }
+
+    fn seek_ms_unguarded(&mut self, ms: u64) -> Result<()> {
         self.eof = false;
         self.block = (0, 0);
         let required = self.ms_to_ts(ms);
@@ -319,6 +354,14 @@ impl TrackSource {
     /// Decodes the next block. Returns its format, or `None` at end of stream. The samples
     /// are available through [`TrackSource::block`] until the next call.
     pub(crate) fn decode_next(&mut self) -> Result<Option<SourceFormat>> {
+        let result = guard("decoding", || self.decode_next_unguarded());
+        if result.is_err() {
+            self.eof = true;
+        }
+        result
+    }
+
+    fn decode_next_unguarded(&mut self) -> Result<Option<SourceFormat>> {
         if self.eof {
             return Ok(None);
         }
@@ -435,6 +478,52 @@ mod tests {
 
     fn tag(std: Option<StandardTagKey>, key: &str, v: &str) -> Tag {
         Tag::new(std, key, Value::from(v))
+    }
+
+    /// A WAV whose `fmt ` chunk claims `sample_rate` Hz (16-bit mono PCM, 100 silent frames).
+    fn wav_with_rate(sample_rate: u32) -> Vec<u8> {
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        fmt.extend_from_slice(&1u16.to_le_bytes()); // mono
+        fmt.extend_from_slice(&sample_rate.to_le_bytes());
+        fmt.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        fmt.extend_from_slice(&2u16.to_le_bytes());
+        fmt.extend_from_slice(&16u16.to_le_bytes());
+        let data = vec![0u8; 200];
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&((4 + 8 + fmt.len() + 8 + data.len()) as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&(fmt.len() as u32).to_le_bytes());
+        out.extend(fmt);
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend(data);
+        out
+    }
+
+    #[test]
+    fn a_file_that_makes_symphonia_panic_is_an_error_not_a_dead_engine() {
+        let dir = std::env::temp_dir().join(format!("lrc_guard_{}_{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("zero_rate.wav");
+        std::fs::write(&bad, wav_with_rate(0)).unwrap();
+        let good = dir.join("ok.wav");
+        std::fs::write(&good, wav_with_rate(8_000)).unwrap();
+
+        // (symphonia panics on a 0 Hz time base while building the reader.)
+        assert!(TrackSource::open(&bad).is_err());
+        assert!(probe_track(&bad).is_err());
+        // The thread is still usable afterwards.
+        assert!(TrackSource::open(&good).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guard_converts_panics_and_passes_results_through() {
+        assert_eq!(guard("t", || Ok(3)).unwrap(), 3);
+        assert!(guard::<()>("t", || Err(anyhow!("plain"))).unwrap_err().to_string().contains("plain"));
+        let err = guard::<()>("decoding", || panic!("boom")).unwrap_err().to_string();
+        assert!(err.contains("decoding") && err.contains("boom"), "{err}");
     }
 
     #[test]
