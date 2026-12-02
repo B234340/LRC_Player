@@ -170,7 +170,13 @@ pub(crate) fn candidates(command: &[String], env: &dyn Fn(&str) -> Option<String
     out
 }
 
-fn spawn(command: &[String], extra: &[&std::ffi::OsStr]) -> std::io::Result<std::process::Output> {
+/// How long the timing tool may run (a song on a slow CPU takes a few minutes; a stalled model
+/// download or a hung process must not block timing for the rest of the session) and how
+/// long the "check" button waits (the first import of torch is slow).
+const ALIGN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const CHECK_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn spawn(command: &[String], extra: &[&std::ffi::OsStr], timeout: Duration) -> std::io::Result<std::process::Output> {
     let (program, args) = command.split_first().expect("non-empty candidate");
     let mut cmd = Command::new(program);
     cmd.args(args).args(extra);
@@ -180,7 +186,41 @@ fn spawn(command: &[String], extra: &[&std::ffi::OsStr]) -> std::io::Result<std:
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd.output()
+    output_with_timeout(cmd, timeout)
+}
+
+/// `Command::output`, but the child is killed when it runs longer than `timeout`.
+fn output_with_timeout(mut cmd: Command, timeout: Duration) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    // Drain both pipes on their own threads so a chatty child cannot fill a pipe and stall.
+    fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    }
+    let stdout = child.stdout.take().map(drain);
+    let stderr = child.stderr.take().map(drain);
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("timed out after {} s", timeout.as_secs()),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let join = |h: Option<std::thread::JoinHandle<Vec<u8>>>| h.and_then(|h| h.join().ok()).unwrap_or_default();
+    Ok(std::process::Output { status, stdout: join(stdout), stderr: join(stderr) })
 }
 
 fn system_env(key: &str) -> Option<String> {
@@ -192,11 +232,12 @@ fn run_with(
     command: &[String],
     extra: &[&std::ffi::OsStr],
     env: &dyn Fn(&str) -> Option<String>,
+    timeout: Duration,
 ) -> Result<(String, std::process::Output), AlignError> {
     let mut tried = Vec::new();
     for c in candidates(command, env) {
         let shown = c.join(" ");
-        match spawn(&c, extra) {
+        match spawn(&c, extra, timeout) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => tried.push(shown),
             Err(e) => return Err(AlignError::Failed(format!("{shown}: {e}"))),
             Ok(out) => {
@@ -214,7 +255,7 @@ fn run_with(
 }
 
 fn run(command: &[String], audio: &Path, lrc: &Path) -> Result<String, AlignError> {
-    let (_, out) = run_with(command, &[audio.as_os_str(), lrc.as_os_str()], &system_env)?;
+    let (_, out) = run_with(command, &[audio.as_os_str(), lrc.as_os_str()], &system_env, ALIGN_TIMEOUT)?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     if out.status.success() {
@@ -227,7 +268,7 @@ fn run(command: &[String], audio: &Path, lrc: &Path) -> Result<String, AlignErro
 
 /// "Check" button: which command works, and the tool's version.
 fn check(command: &[String], env: &dyn Fn(&str) -> Option<String>) -> Result<String, AlignError> {
-    let (used, out) = run_with(command, &[std::ffi::OsStr::new("--version")], env)?;
+    let (used, out) = run_with(command, &[std::ffi::OsStr::new("--version")], env, CHECK_TIMEOUT)?;
     if out.status.success() {
         let version = tail(&String::from_utf8_lossy(&out.stdout), 1);
         Ok(format!("{used} ({version})"))
@@ -376,7 +417,32 @@ impl GuiApp {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::{output_with_timeout, Command, Duration};
     use super::{split_command, tail};
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stuck_tool_is_killed_and_a_quick_one_returns_its_output() {
+        let mut quick = Command::new("sh");
+        quick.args(["-c", "echo out; echo err >&2"]);
+        let out = output_with_timeout(quick, Duration::from_secs(10)).unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "out");
+        assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "err");
+
+        // Plenty of output must not stall the child (the pipes are drained meanwhile).
+        let mut chatty = Command::new("sh");
+        chatty.args(["-c", "head -c 3000000 /dev/zero"]);
+        assert_eq!(output_with_timeout(chatty, Duration::from_secs(20)).unwrap().stdout.len(), 3_000_000);
+
+        let mut stuck = Command::new("sh");
+        stuck.args(["-c", "sleep 30"]);
+        let started = std::time::Instant::now();
+        let err = output_with_timeout(stuck, Duration::from_millis(300)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5), "the child is killed, not waited for");
+    }
 
     #[test]
     fn commands_split_on_spaces_and_respect_quotes() {
