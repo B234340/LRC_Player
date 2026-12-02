@@ -7,6 +7,7 @@ mod unix_ipc {
     use anyhow::Result;
 
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{UnixListener, UnixStream};
     use tokio::sync::mpsc;
@@ -24,53 +25,68 @@ mod unix_ipc {
         pub full_library: bool,
     }
 
-    /// Try to bind to the socket path. If successful, start server later.
+    /// Largest request accepted and the time a client has to deliver it.
+    const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
+    const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Whether this process may serve `path`: `false` when another process already answers
+    /// on it. A socket file nobody answers on (left behind by a crash) is stale and is
+    /// removed, so a live socket is never taken over.
     pub async fn try_bind_socket(path: &Path) -> Result<bool> {
-        // remove stale socket if exists
-        let _ = std::fs::remove_file(path);
-        match UnixListener::bind(path) {
-            Ok(_) => Ok(true),
-            Err(e) => {
-                // bind failed — another instance may exist
-                tracing::debug!("bind failed: {}", e);
-                Ok(false)
-            }
+        if UnixStream::connect(path).await.is_ok() {
+            return Ok(false);
         }
+        let _ = std::fs::remove_file(path);
+        Ok(true)
     }
 
     /// Start an IPC server on the given socket path. Incoming JSON messages are forwarded to `scan_tx`.
     pub async fn start_server(path: &Path, scan_tx: mpsc::Sender<ScanRequest>) -> Result<()> {
-        // Ensure old socket removed
+        // Only reached after `try_bind_socket`; a leftover file would make bind fail.
         let _ = std::fs::remove_file(path);
         let listener = UnixListener::bind(path)?;
+        // Only the owner may talk to the scan server.
+        let _ = std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
         tracing::info!("IPC server listening on {:?}", path);
 
         tokio::spawn(async move {
             loop {
                 match listener.accept().await {
-                    Ok((mut stream, _addr)) => {
-                        let mut buf = Vec::new();
-                        // read all until EOF
-                        match stream.read_to_end(&mut buf).await {
-                            Ok(_) => {
-                                if let Ok(req) = serde_json::from_slice::<ScanRequest>(&buf) {
-                                    let _ = scan_tx.try_send(req);
-                                } else {
-                                    tracing::warn!("received invalid IPC message");
+                    Ok((stream, _addr)) => {
+                        // Each client is served on its own task: one that never closes its
+                        // side must not block the others (or the accept loop).
+                        let scan_tx = scan_tx.clone();
+                        tokio::spawn(async move {
+                            match tokio::time::timeout(REQUEST_TIMEOUT, read_request(stream)).await {
+                                Ok(Ok(Some(req))) => {
+                                    let _ = scan_tx.send(req).await;
                                 }
+                                Ok(Ok(None)) => tracing::warn!("received invalid IPC message"),
+                                Ok(Err(e)) => tracing::warn!("IPC read error: {}", e),
+                                Err(_) => tracing::warn!("IPC client timed out"),
                             }
-                            Err(e) => tracing::warn!("IPC read error: {}", e),
-                        }
+                        });
                     }
                     Err(e) => {
+                        // Usually transient (out of file descriptors): keep serving.
                         tracing::warn!("IPC accept error: {}", e);
-                        break;
+                        tokio::time::sleep(Duration::from_millis(200)).await;
                     }
                 }
             }
         });
 
         Ok(())
+    }
+
+    /// Reads one request (everything until EOF, at most [`MAX_REQUEST_BYTES`]).
+    async fn read_request(stream: UnixStream) -> std::io::Result<Option<ScanRequest>> {
+        let mut buf = Vec::new();
+        stream.take(MAX_REQUEST_BYTES + 1).read_to_end(&mut buf).await?;
+        if buf.len() as u64 > MAX_REQUEST_BYTES {
+            return Ok(None);
+        }
+        Ok(serde_json::from_slice(&buf).ok())
     }
 
     /// Send a ScanRequest to an existing server socket.
@@ -82,12 +98,17 @@ mod unix_ipc {
         Ok(())
     }
 
+    /// Per-user socket: in `$XDG_RUNTIME_DIR` when there is one, else in the temp folder under
+    /// a name with the user id (a fixed shared name in `/tmp` would belong to whoever started
+    /// first and lock everyone else out).
     pub fn default_socket_path() -> PathBuf {
-        let mut p = std::env::temp_dir();
-        p.push("lrc_player.sock");
-        p
+        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_dir()) {
+            return dir.join("lrc_player.sock");
+        }
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        std::env::temp_dir().join(format!("lrc_player-{uid}.sock"))
     }
-
     
 }
 
