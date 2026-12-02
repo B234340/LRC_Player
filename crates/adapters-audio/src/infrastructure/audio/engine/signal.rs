@@ -51,20 +51,36 @@ fn format_bits(fmt: &str) -> Option<u32> {
         // f32 represents every integer sample up to 24 bits exactly.
         "F32" => Some(24),
         "F64" => Some(53),
-        _ => f
-            .strip_prefix('I')
-            .or_else(|| f.strip_prefix('U'))
-            .and_then(|b| b.parse().ok()),
+        _ => {
+            let digits = f.strip_prefix('I').or_else(|| f.strip_prefix('U'))?;
+            let end = digits.find(|c: char| !c.is_ascii_digit()).unwrap_or(digits.len());
+            // "I24in32": 24 significant bits in a 32-bit container.
+            match &digits[end..] {
+                "" | "IN32" => digits[..end].parse().ok(),
+                _ => None,
+            }
+        }
     }
 }
 
 impl SignalPath {
-    /// Recomputes [`SignalPath::bit_perfect`] from the other fields.
-    pub(crate) fn compute_bit_perfect(&self) -> bool {
-        let wide_enough = match (self.source_bits, format_bits(&self.output.sample_format)) {
+    /// The device format can carry every source sample exactly. Integer sources need an
+    /// integer or float format at least as wide; float sources (`pcm_f32le`, ...) are exact
+    /// only in a float format (converting to integers rounds and clips).
+    fn device_holds_source(&self) -> bool {
+        let device = self.output.sample_format.trim().to_ascii_uppercase();
+        if self.codec.starts_with("pcm_f") {
+            return if self.codec.starts_with("pcm_f64") { device == "F64" } else { device == "F32" || device == "F64" };
+        }
+        match (self.source_bits, format_bits(&device)) {
             (Some(src), Some(dev)) => dev >= src,
             _ => true,
-        };
+        }
+    }
+
+    /// Recomputes [`SignalPath::bit_perfect`] from the other fields.
+    pub(crate) fn compute_bit_perfect(&self) -> bool {
+        let wide_enough = self.device_holds_source();
         !self.resampled
             && !self.channels_mapped
             && !self.eq
@@ -147,6 +163,36 @@ mod tests {
         assert_eq!(format_bits("I24"), Some(24));
         assert_eq!(format_bits("U8"), Some(8));
         assert_eq!(format_bits("F32"), Some(24));
+        assert_eq!(format_bits("I24in32"), Some(24));
+        assert_eq!(format_bits("I24IN32"), Some(24));
+        assert_eq!(format_bits("I32"), Some(32));
         assert_eq!(format_bits("weird"), None);
+        assert_eq!(format_bits("I24in16"), None);
+    }
+
+    #[test]
+    fn bit_perfect_with_24_in_32_devices_and_float_sources() {
+        // 32-bit integer source on a device that only took 24 significant bits: truncated.
+        let mut s = plain();
+        s.source_bits = Some(32);
+        s.output.sample_format = "I24in32".into();
+        assert!(!s.compute_bit_perfect());
+        // A 24-bit source fits it exactly.
+        s.source_bits = Some(24);
+        assert!(s.compute_bit_perfect());
+
+        // A float source is exact on a float device only.
+        let mut f = plain();
+        f.codec = "pcm_f32le".into();
+        f.source_bits = Some(32);
+        f.output.sample_format = "F32".into();
+        assert!(f.compute_bit_perfect(), "float to float");
+        f.output.sample_format = "I32".into();
+        assert!(!f.compute_bit_perfect(), "float to int32 rounds and clips");
+        f.codec = "pcm_f64le".into();
+        f.output.sample_format = "F32".into();
+        assert!(!f.compute_bit_perfect(), "f64 to f32 loses precision");
+        f.output.sample_format = "F64".into();
+        assert!(f.compute_bit_perfect());
     }
 }
