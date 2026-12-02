@@ -515,34 +515,60 @@ fn size_and_mtime(path: &Path) -> Option<(i64, i64)> {
 /// Key matching a lyrics file to its track: file stem and parent folder name.
 type StemKey = (String, String);
 
+fn stem_of(path: &Path) -> String {
+    path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string()
+}
+
 fn stem_key(path: &Path) -> StemKey {
     let parent = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("");
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-    (stem.to_string(), parent.to_string())
+    (stem_of(path), parent.to_string())
 }
 
-/// Every track in the library by [`stem_key`] (first location wins, as in
-/// `MetaCache::find_track_content_id_by_file_stem_and_parent`), built once per scan instead
-/// of walking all locations for each lyrics file.
-fn track_index(db: &MetaCache) -> HashMap<StemKey, String> {
-    let mut index = HashMap::new();
-    let Ok(mut stmt) = db.connection().prepare(
-        "SELECT l.content_id, l.path FROM locations l JOIN tracks t ON t.content_id = l.content_id ORDER BY l.id",
-    ) else {
-        return index;
-    };
-    let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) else {
-        return index;
-    };
-    for (content_id, path) in rows.flatten() {
-        index.entry(stem_key(Path::new(&path))).or_insert(content_id);
+/// Every track in the library, to find the one a lyrics file belongs to. Built once per scan
+/// instead of walking all locations for each lyrics file.
+#[derive(Default)]
+struct TrackIndex {
+    /// Same folder, same file stem (`Album/01 Song.flac` + `Album/01 Song.lrc`).
+    same_folder: HashMap<(PathBuf, String), String>,
+    /// Same stem in a folder of the same *name* (a separate lyrics tree that mirrors the
+    /// music tree). First location wins, as in
+    /// `MetaCache::find_track_content_id_by_file_stem_and_parent`.
+    mirrored_folder: HashMap<StemKey, String>,
+}
+
+impl TrackIndex {
+    fn load(db: &MetaCache) -> Self {
+        let mut index = Self::default();
+        let Ok(mut stmt) = db.connection().prepare(
+            "SELECT l.content_id, l.path FROM locations l JOIN tracks t ON t.content_id = l.content_id ORDER BY l.id",
+        ) else {
+            return index;
+        };
+        let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) else {
+            return index;
+        };
+        for (content_id, path) in rows.flatten() {
+            let path = Path::new(&path);
+            if let Some(dir) = path.parent() {
+                index.same_folder.entry((dir.to_path_buf(), stem_of(path))).or_insert_with(|| content_id.clone());
+            }
+            index.mirrored_folder.entry(stem_key(path)).or_insert(content_id);
+        }
+        index
     }
-    index
-}
 
-/// The track a lyrics file belongs to: an audio file with the same stem in the same folder.
-fn find_track_for_lyrics(file: &Path, tracks: &HashMap<StemKey, String>) -> Option<String> {
-    tracks.get(&stem_key(file)).cloned()
+    /// The track a lyrics file belongs to. A track right next to the file wins: matching by
+    /// folder name alone would attach `Album/CD1/01 Song.lrc` to the same-named track of
+    /// `Album (Remaster)/CD1/` whenever that one was registered first, with lyrics timed for
+    /// different audio.
+    fn find(&self, file: &Path) -> Option<String> {
+        if let Some(dir) = file.parent() {
+            if let Some(id) = self.same_folder.get(&(dir.to_path_buf(), stem_of(file))) {
+                return Some(id.clone());
+            }
+        }
+        self.mirrored_folder.get(&stem_key(file)).cloned()
+    }
 }
 
 /// One scan job, run on a blocking thread.
@@ -636,7 +662,7 @@ impl ScanJob {
         // 3. Lyrics files, after the tracks are committed so they can be associated.
         if !lyrics.is_empty() && !self.is_cancelled() {
             self.flush();
-            let tracks = self.db_path.as_ref().and_then(|p| MetaCache::new(p).ok()).map(|db| track_index(&db)).unwrap_or_default();
+            let tracks = self.db_path.as_ref().and_then(|p| MetaCache::new(p).ok()).map(|db| TrackIndex::load(&db)).unwrap_or_default();
             for file in &lyrics {
                 if self.is_cancelled() {
                     break;
@@ -734,13 +760,13 @@ impl ScanJob {
     }
 
     /// Returns whether the file is (still) a lyrics entry of the library.
-    fn register_lyrics(&self, file: &Path, tracks: &HashMap<StemKey, String>, counts: &mut Progress) -> bool {
+    fn register_lyrics(&self, file: &Path, tracks: &TrackIndex, counts: &mut Progress) -> bool {
         let Some((size, mtime)) = size_and_mtime(file) else { return false };
         let path = file.to_string_lossy().to_string();
         let unchanged = self.known_lyrics.get(&path).filter(|(stamp, _)| *stamp == (size, mtime));
         if let Some(&(_, associated)) = unchanged {
             // Unchanged; an unassociated file is only rewritten once a matching track exists.
-            if associated || find_track_for_lyrics(file, tracks).is_none() {
+            if associated || tracks.find(file).is_none() {
                 counts.parsed += 1;
                 counts.registered += 1;
                 return true;
@@ -753,7 +779,7 @@ impl ScanJob {
             return false;
         }
         counts.parsed += 1;
-        let content_id = find_track_for_lyrics(file, tracks);
+        let content_id = tracks.find(file);
         self.db(DBCommand::UpsertLyricsLocation {
             content_id,
             path,

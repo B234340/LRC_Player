@@ -282,3 +282,23 @@ async fn shift_jis_and_utf16_lyrics_files_are_registered() {
     assert_eq!(cache.lyrics_for_track_path(&music.join("a.mp3")).unwrap().len(), 1);
     assert_eq!(cache.lyrics_for_track_path(&music.join("b.mp3")).unwrap().len(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lyrics_go_to_the_track_in_the_same_folder_not_to_a_same_named_one_elsewhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("music");
+    let db = dir.path().join("meta.db");
+    // The remaster sorts (and is registered) first; the lyrics belong to the original.
+    let remaster = root.join("Album (Remaster)/CD1/01 - Song.mp3");
+    let original = root.join("Album/CD1/01 - Song.mp3");
+    for p in [&remaster, &original] {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, tagged_mp3("Song", "Artist", "Album")).unwrap();
+    }
+    std::fs::write(original.with_extension("lrc"), "[00:01.00]original\n").unwrap();
+
+    scan(&[&root], &db, true).await;
+    let cache = MetaCache::new(&db).unwrap();
+    assert_eq!(cache.lyrics_for_track_path(&original).unwrap().len(), 1);
+    assert!(cache.lyrics_for_track_path(&remaster).unwrap().is_empty(), "not attached to the remaster");
+}
