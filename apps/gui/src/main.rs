@@ -44,8 +44,28 @@ fn init_logging() {
     tracing_subscriber::fmt().with_max_level(level).init();
 }
 
+/// Takes the "one instance per data folder" lock, or exits when another instance owns it.
+/// A data folder that cannot be locked (read-only location) is not fatal here: the app then
+/// runs unprotected, as before.
+fn single_instance_lock() -> Option<lrc_player::shared::instance::InstanceLock> {
+    let data_dir = std::env::current_exe().ok()?.parent()?.join("data");
+    match lrc_player::shared::instance::acquire(&data_dir) {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => {
+            eprintln!("Another LRC Player instance is already running.");
+            process::exit(0);
+        }
+        Err(err) => {
+            tracing::warn!("cannot lock {}: {err}", data_dir.display());
+            None
+        }
+    }
+}
+
 fn main() -> Result<()> {
     init_logging();
+    // Held until the process ends.
+    let _instance = single_instance_lock();
 
     let socket = ipc_mod::default_socket_path();
     // Run the IPC receiver on a dedicated thread so the GUI event loop stays responsive.
