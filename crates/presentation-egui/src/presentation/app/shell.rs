@@ -244,7 +244,10 @@ impl GuiApp {
         ui.add_space(6.0);
         let Some(timeline) = self.loaded_timeline.as_ref().filter(|t| !t.is_empty()) else {
             let hint = if self.play_path.is_empty() { tr.t("now.no_track") } else { tr.t("now.no_lyrics_hint") };
-            let search = (!self.play_path.is_empty() && self.lyrics_candidates.is_empty()).then(|| {
+            // Only once the lyrics lookup for this track is done: while it runs, the panel
+            // must not offer an online search for a track that may have a local `.lrc`.
+            let looked_up = self.lyrics_discovered_for == self.play_path;
+            let search = (!self.play_path.is_empty() && looked_up && self.lyrics_candidates.is_empty()).then(|| {
                 if self.lyrics_fetch_running() { tr.t("lyrics.searching_online") } else { tr.t("lyrics.search_online") }
             });
             let clicked = empty_state(ui, Icon::Lyrics, tr.t("now.no_lyrics"), hint, search.map(|l| (Icon::Search, l)));

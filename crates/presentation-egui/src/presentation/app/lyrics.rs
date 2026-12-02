@@ -40,6 +40,18 @@ pub(crate) fn lyric_lines(timeline: &LyricsTimeline, karaoke: bool) -> Vec<Lyric
 }
 
 impl GuiApp {
+    /// Forgets the previous track's lyrics when the current track changes. The lyrics worker
+    /// answers a moment later; until then the old candidates must not stay selected, or
+    /// "generate timing" / "save offset" would pair them with the new track (and rewrite the
+    /// previous track's `.lrc`).
+    pub(crate) fn reset_lyrics_for_new_track(&mut self) {
+        self.lyrics_candidates.clear();
+        self.selected_lyrics_index = None;
+        self.loaded_timeline = None;
+        self.lyrics_discovered_for.clear();
+        self.lyrics_revision += 1;
+    }
+
     /// Installs ranked candidates from the worker and loads the best one. A `.lrc` attached
     /// by drag & drop for this track takes precedence.
     pub(crate) fn set_lyrics_candidates(&mut self, mut candidates: Vec<LyricsCandidate>) {

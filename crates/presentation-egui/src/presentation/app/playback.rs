@@ -374,6 +374,7 @@ impl GuiApp {
         self.current_queue_index = index;
         self.play_path = path;
         if changed {
+            self.reset_lyrics_for_new_track();
             self.play_duration_ms = None;
             self.lyrics_offset_ms = self.lyrics_offsets.get(&self.play_path).copied().unwrap_or(0);
             self.lyrics_shift = self.lyrics_shifts.get(&self.play_path).copied().unwrap_or_default();
