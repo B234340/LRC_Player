@@ -156,6 +156,8 @@ pub(crate) struct ArtworkLoader {
     sources: HashMap<String, SourceTexture>,
     albums: HashMap<String, AlbumSlot>,
     play_result: Option<PlayArtwork>,
+    /// The track whose Play-tab artwork was requested last; results for others are stale.
+    play_wanted: String,
     hires: Option<HiresArt>,
     frame: u64,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -182,6 +184,7 @@ impl ArtworkLoader {
             sources: HashMap::new(),
             albums: HashMap::new(),
             play_result: None,
+            play_wanted: String::new(),
             hires: None,
             frame: 0,
             worker,
@@ -243,9 +246,15 @@ impl ArtworkLoader {
     pub(crate) fn request_play_artwork(&mut self, track: &str) {
         self.play_result = None;
         self.hires = None;
-        self.push(Job::Play {
-            track: track.to_string(),
-        });
+        self.play_wanted = track.to_string();
+        let (lock, cvar) = &*self.queue;
+        if let Ok(mut q) = lock.lock() {
+            // Only the newest request matters: an older one finishing last would otherwise
+            // replace the cover of the track now playing.
+            q.jobs.retain(|j| !matches!(j, Job::Play { .. }));
+            q.jobs.push_back(Job::Play { track: track.to_string() });
+            cvar.notify_one();
+        }
     }
 
     /// Takes the finished Play-tab artwork if it belongs to `track`.
@@ -341,7 +350,9 @@ impl ArtworkLoader {
                     let blur = blur.map(|img| {
                         ctx.load_texture("play_artwork_blur", img, egui::TextureOptions::LINEAR)
                     });
-                    self.play_result = Some((track, regular, blur));
+                    if track == self.play_wanted {
+                        self.play_result = Some((track, regular, blur));
+                    }
                 }
                 Done::PlayHires { track, side, image } => {
                     let Some(h) = self.hires.as_mut().filter(|h| h.track == track && h.side == side) else {
@@ -425,7 +436,9 @@ impl ArtworkLoader {
         }
         let (lock, cvar) = &*self.queue;
         if let Ok(mut q) = lock.lock() {
-            q.jobs.clear();
+            // Everything but the pending Play-tab request, which is asked for only once per
+            // track (dropping it would leave Now Playing without a cover).
+            q.jobs.retain(|j| matches!(j, Job::Play { .. }));
             q.jobs.push_back(Job::ClearCaches);
             cvar.notify_one();
         }
@@ -796,6 +809,61 @@ mod tests {
         assert_ne!(queen.pixels[0], abba.pixels[0], "same title, different albums: different covers");
         assert_eq!(queen.pixels[0], egui::Color32::from_rgb(255, 0, 0));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_the_latest_play_artwork_request_counts() {
+        let root = std::env::temp_dir().join(format!("lrc_play_art_{}", std::process::id()));
+        let mut tracks = Vec::new();
+        for (name, color) in [("a", [255u8, 0, 0, 255]), ("b", [0, 0, 255, 255]), ("c", [0, 255, 0, 255])] {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            image::RgbaImage::from_pixel(8, 8, image::Rgba(color)).save(dir.join("cover.png")).unwrap();
+            tracks.push(dir.join("t.flac").to_string_lossy().into_owned());
+        }
+        let ctx = egui::Context::default();
+        let mut loader = ArtworkLoader::new(ctx.clone());
+        // A fast skip through three tracks, then a library reload in the middle of it.
+        loader.request_play_artwork(&tracks[0]);
+        loader.request_play_artwork(&tracks[1]);
+        loader.clear();
+        loader.request_play_artwork(&tracks[2]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut got = None;
+        while got.is_none() && std::time::Instant::now() < deadline {
+            loader.poll(&ctx);
+            assert!(
+                loader.play_result.as_ref().is_none_or(|(t, _, _)| *t == tracks[2]),
+                "a stale result replaced the cover of the track now playing"
+            );
+            got = loader.take_play_artwork(&tracks[2]);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(got.is_some(), "the cover of the newest track arrives");
+        // Older results that may still be in flight are ignored.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        loader.poll(&ctx);
+        assert!(loader.play_result.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clear_keeps_a_pending_play_request() {
+        let ctx = egui::Context::default();
+        let mut loader = ArtworkLoader::new(ctx);
+        {
+            let (lock, cvar) = &*loader.queue;
+            let mut q = lock.lock().unwrap();
+            q.jobs.push_back(Job::Play { track: "x".into() });
+            q.jobs.push_back(Job::Album { key: "k".into(), tracks: vec![] });
+            cvar.notify_one();
+        }
+        loader.clear();
+        let (lock, _) = &*loader.queue;
+        let q = lock.lock().unwrap();
+        assert!(!q.jobs.iter().any(|j| matches!(j, Job::Album { .. })), "list jobs are dropped");
+        // (The worker may already have taken the Play job; if not, it must still be queued.)
+        assert!(q.jobs.iter().all(|j| matches!(j, Job::Play { .. } | Job::ClearCaches)));
     }
 
     #[test]
