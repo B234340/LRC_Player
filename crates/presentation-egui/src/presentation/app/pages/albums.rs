@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use crate::presentation::app::artwork_loader::ALBUM_COVER_CANDIDATES;
 use eframe::egui::{self, Ui};
 
 use super::{back_nav, hash_key, loading, tracks_summary};
@@ -103,15 +104,13 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
         return Vec::new();
     }
     let now_key = app.library.album_key_of(Path::new(&app.play_path));
-    let albums = &app.library.albums;
+    let library = &app.library;
+    let albums = &library.albums;
     let loader = &mut app.artwork;
     album_grid(
         ui,
         &AlbumGridProps { id_salt: "albums", albums, now_playing: now_key.as_deref(), card_size: app.ui.album_card_size, tr },
-        &mut |key| {
-            let title = albums.iter().find(|a| a.key == key)?.title.as_str();
-            loader.album_cover(title).as_ref().map(Tex::from)
-        },
+        &mut |key| loader.album_cover(key, || library.album_paths(key, ALBUM_COVER_CANDIDATES)).as_ref().map(Tex::from),
     )
 }
 
@@ -135,7 +134,7 @@ fn detail(app: &mut GuiApp, ui: &mut Ui, tr: Tr, key: &str) -> Vec<UiAction> {
     app.ui.detail_rows.ensure(hash_key(("album", key, library.revision)), || {
         rows_idx.iter().map(|&i| library.rows[i].clone()).collect()
     });
-    let cover = app.artwork.album_cover(&album.title);
+    let cover = app.artwork.album_cover(&album.key, || app.library.album_paths(&album.key, ALBUM_COVER_CANDIDATES));
     let mut meta = tracks_summary(&app.ui.detail_rows.rows, &tr);
     if let Some(y) = album.year {
         meta = format!("{y} · {meta}");
