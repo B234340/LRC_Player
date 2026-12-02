@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::Value;
+use yaml_rust2::parser::{Event, Parser};
 use yaml_rust2::{Yaml, YamlLoader};
 
 const API: &str = "https://lrclib.net/api";
@@ -183,13 +184,36 @@ fn fmt_time(ms: u64) -> String {
     format!("{:02}:{:02}.{:02}", cs / 6000, (cs / 100) % 60, cs % 100)
 }
 
+/// Largest `lyricsfile` accepted (a real one is a few tens of KiB) and the most YAML events
+/// it may contain.
+const MAX_LYRICSFILE_BYTES: usize = 512 * 1024;
+const MAX_LYRICSFILE_EVENTS: usize = 200_000;
+
+/// Parses YAML received from the server. The loader expands every alias by copying the
+/// anchored node, so a few hundred bytes of nested aliases ("billion laughs") need gigabytes;
+/// the text is rejected when it is large or uses an alias at all (lyrics files never do).
+fn parse_untrusted_yaml(text: &str) -> Option<Vec<Yaml>> {
+    if text.len() > MAX_LYRICSFILE_BYTES {
+        return None;
+    }
+    let mut parser = Parser::new_from_str(text);
+    for _ in 0..MAX_LYRICSFILE_EVENTS {
+        match parser.next_token().ok()?.0 {
+            Event::Alias(_) => return None,
+            Event::StreamEnd => return YamlLoader::load_from_str(text).ok(),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Enhanced LRC from the entry's `lyricsfile` when it has real word timing (most lyric lines
 /// split into several timed words).
 pub(crate) fn word_lrc(e: &Value) -> Option<String> {
     if !has_word_sync(e) {
         return None;
     }
-    let doc = YamlLoader::load_from_str(e.get("lyricsfile")?.as_str()?).ok()?;
+    let doc = parse_untrusted_yaml(e.get("lyricsfile")?.as_str()?)?;
     let lines = doc.first()?["lines"].as_vec()?;
     let ms = |y: &Yaml| y.as_i64().filter(|v| *v >= 0).map(|v| v as u64);
     let mut out = header(e);
@@ -228,6 +252,26 @@ pub(crate) fn word_lrc(e: &Value) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn untrusted_yaml_rejects_alias_bombs_and_oversized_input() {
+        use super::parse_untrusted_yaml;
+        // Each level references the previous one ten times: 10^7 nodes if expanded.
+        let mut bomb = String::from("l0: &l0 [x, x, x, x, x, x, x, x, x, x]\n");
+        for i in 1..7 {
+            let prev = format!("*l{}", i - 1);
+            bomb.push_str(&format!("l{i}: &l{i} [{}]\n", vec![prev; 10].join(", ")));
+        }
+        bomb.push_str("lines: *l6\n");
+        assert!(bomb.len() < 700, "a tiny input");
+        let started = std::time::Instant::now();
+        assert!(parse_untrusted_yaml(&bomb).is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "rejected without expanding");
+
+        assert!(parse_untrusted_yaml(&format!("lines: []\n# {}", "x".repeat(600_000))).is_none(), "too large");
+        let ok = parse_untrusted_yaml("lines:\n  - text: hi\n    start_ms: 1\n").unwrap();
+        assert_eq!(ok[0]["lines"][0]["text"].as_str(), Some("hi"));
+    }
+
     use super::*;
     use crate::infrastructure::lrc_timeline::LyricsTimeline;
     use serde_json::json;

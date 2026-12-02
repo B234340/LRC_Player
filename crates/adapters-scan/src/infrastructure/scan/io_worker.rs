@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::MetadataOptions;
+use symphonia::core::meta::{MetadataOptions, StandardTagKey, Tag};
 use symphonia::default::get_probe;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
 
@@ -126,7 +126,58 @@ pub struct IoWorkerHandle {
     _inner: Arc<Mutex<()>>, // placeholder for possible shared state
 }
 
-fn extract_audio_tags(
+/// The tags the library stores for a track. The first non-empty value of each wins.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct TagSet {
+    title: Option<String>,
+    artist: Option<String>,
+    album_artist: Option<String>,
+    composer: Option<String>,
+    album: Option<String>,
+}
+
+impl TagSet {
+    /// Maps tags by symphonia's standard key (set for ID3 frames, MP4 atoms, Vorbis comments
+    /// and RIFF INFO alike), falling back to the plain key name for unmapped ones.
+    fn add(&mut self, tags: &[Tag]) {
+        for tag in tags {
+            let value = tag.value.to_string();
+            let value = value.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+            if value.is_empty() {
+                continue;
+            }
+            let slot = match tag.std_key {
+                Some(StandardTagKey::TrackTitle) => &mut self.title,
+                Some(StandardTagKey::Artist) | Some(StandardTagKey::Performer) => &mut self.artist,
+                Some(StandardTagKey::AlbumArtist) => &mut self.album_artist,
+                Some(StandardTagKey::Composer) => &mut self.composer,
+                Some(StandardTagKey::Album) => &mut self.album,
+                _ => match tag.key.to_lowercase().as_str() {
+                    "title" | "tracktitle" | "track title" | "tit2" => &mut self.title,
+                    "artist" | "performer" | "tpe1" => &mut self.artist,
+                    "album artist" | "albumartist" | "tpe2" => &mut self.album_artist,
+                    "composer" | "tcom" => &mut self.composer,
+                    "album" | "album title" | "talb" => &mut self.album,
+                    _ => continue,
+                },
+            };
+            slot.get_or_insert_with(|| value.to_string());
+        }
+    }
+}
+
+/// Tags of `path`, or none when the file cannot be read. symphonia panics on some malformed
+/// files; that must cost one file its tags, not the whole scan (a panic in the job would
+/// leave the scan "running" forever).
+fn extract_audio_tags(path: &PathBuf) -> AudioTagMeta {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| extract_audio_tags_unguarded(path)))
+        .unwrap_or_else(|_| {
+            log_warn(&format!("reading the tags of {} panicked; skipped", path.display()));
+            (None, None, None, None, None)
+        })
+}
+
+fn extract_audio_tags_unguarded(
     path: &PathBuf,
 ) -> AudioTagMeta {
     let mut file = match File::open(path) {
@@ -164,38 +215,19 @@ fn extract_audio_tags(
         Err(_) => return (None, None, None, None, None),
     };
 
-    let mut title = None;
-    let mut artist = None;
-    let mut album_artist = None;
-    let mut composer = None;
-    let mut album = None;
-
-    if let Some(metadata) = probe.format.metadata().current() {
-        for tag in metadata.tags() {
-            let key = tag.key.to_string().to_lowercase();
-            match key.as_str() {
-                "title" | "tracktitle" | "track title" => {
-                    title.get_or_insert_with(|| tag.value.to_string());
-                }
-                "artist" | "performer" => {
-                    artist.get_or_insert_with(|| tag.value.to_string());
-                }
-                "album artist" => {
-                    album_artist.get_or_insert_with(|| tag.value.to_string());
-                }
-                "albumartist" => {
-                    album_artist.get_or_insert_with(|| tag.value.to_string());
-                }
-                "composer" => {
-                    composer.get_or_insert_with(|| tag.value.to_string());
-                }
-                "album" | "album title" => {
-                    album.get_or_insert_with(|| tag.value.to_string());
-                }
-                _ => {}
-            }
+    // ID3v2 (MP3, and any file with a leading tag) is read by the probe before the
+    // container; Vorbis comments, MP4 atoms and RIFF INFO live in the container. Take the
+    // probe's tags first, then fill the gaps from the container.
+    let mut tags = TagSet::default();
+    if let Some(mut metadata) = probe.metadata.get() {
+        if let Some(revision) = metadata.skip_to_latest() {
+            tags.add(revision.tags());
         }
     }
+    if let Some(revision) = probe.format.metadata().current() {
+        tags.add(revision.tags());
+    }
+    let TagSet { title, artist, mut album_artist, composer, album } = tags;
 
     if album_artist.is_none() {
         album_artist = artist.clone();
@@ -268,9 +300,10 @@ pub fn spawn_io_worker(db_path: Option<std::path::PathBuf>) -> IoWorkerHandle {
 
     // Spawn DB worker
     tokio::spawn(async move {
-        // Open MetaCache (in-memory if None)
+        // Open MetaCache (in-memory if None). Without it every write below is dropped, so a
+        // failure is retried and reported instead of silently losing the whole scan.
         let meta = match db_path {
-            Some(p) => MetaCache::new(p).ok(),
+            Some(p) => open_db_with_retry(&p).await,
             None => MetaCache::new(":memory:").ok(),
         };
 
@@ -440,6 +473,23 @@ fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Opens the library database, retrying a few times: another connection may hold a lock
+/// while it creates the schema.
+async fn open_db_with_retry(path: &Path) -> Option<MetaCache> {
+    let mut last_err = None;
+    for attempt in 0..10u64 {
+        match MetaCache::new(path) {
+            Ok(db) => return Some(db),
+            Err(err) => last_err = Some(err),
+        }
+        tokio::time::sleep(Duration::from_millis(50 * (attempt + 1))).await;
+    }
+    if let Some(err) = last_err {
+        log_warn(&format!("cannot open the library database {}: {err:#}", path.display()));
+    }
+    None
+}
+
 fn log_warn(msg: &str) {
     eprintln!("[scan] {msg}");
 }
@@ -465,34 +515,60 @@ fn size_and_mtime(path: &Path) -> Option<(i64, i64)> {
 /// Key matching a lyrics file to its track: file stem and parent folder name.
 type StemKey = (String, String);
 
+fn stem_of(path: &Path) -> String {
+    path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string()
+}
+
 fn stem_key(path: &Path) -> StemKey {
     let parent = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("");
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-    (stem.to_string(), parent.to_string())
+    (stem_of(path), parent.to_string())
 }
 
-/// Every track in the library by [`stem_key`] (first location wins, as in
-/// `MetaCache::find_track_content_id_by_file_stem_and_parent`), built once per scan instead
-/// of walking all locations for each lyrics file.
-fn track_index(db: &MetaCache) -> HashMap<StemKey, String> {
-    let mut index = HashMap::new();
-    let Ok(mut stmt) = db.connection().prepare(
-        "SELECT l.content_id, l.path FROM locations l JOIN tracks t ON t.content_id = l.content_id ORDER BY l.id",
-    ) else {
-        return index;
-    };
-    let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) else {
-        return index;
-    };
-    for (content_id, path) in rows.flatten() {
-        index.entry(stem_key(Path::new(&path))).or_insert(content_id);
+/// Every track in the library, to find the one a lyrics file belongs to. Built once per scan
+/// instead of walking all locations for each lyrics file.
+#[derive(Default)]
+struct TrackIndex {
+    /// Same folder, same file stem (`Album/01 Song.flac` + `Album/01 Song.lrc`).
+    same_folder: HashMap<(PathBuf, String), String>,
+    /// Same stem in a folder of the same *name* (a separate lyrics tree that mirrors the
+    /// music tree). First location wins, as in
+    /// `MetaCache::find_track_content_id_by_file_stem_and_parent`.
+    mirrored_folder: HashMap<StemKey, String>,
+}
+
+impl TrackIndex {
+    fn load(db: &MetaCache) -> Self {
+        let mut index = Self::default();
+        let Ok(mut stmt) = db.connection().prepare(
+            "SELECT l.content_id, l.path FROM locations l JOIN tracks t ON t.content_id = l.content_id ORDER BY l.id",
+        ) else {
+            return index;
+        };
+        let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) else {
+            return index;
+        };
+        for (content_id, path) in rows.flatten() {
+            let path = Path::new(&path);
+            if let Some(dir) = path.parent() {
+                index.same_folder.entry((dir.to_path_buf(), stem_of(path))).or_insert_with(|| content_id.clone());
+            }
+            index.mirrored_folder.entry(stem_key(path)).or_insert(content_id);
+        }
+        index
     }
-    index
-}
 
-/// The track a lyrics file belongs to: an audio file with the same stem in the same folder.
-fn find_track_for_lyrics(file: &Path, tracks: &HashMap<StemKey, String>) -> Option<String> {
-    tracks.get(&stem_key(file)).cloned()
+    /// The track a lyrics file belongs to. A track right next to the file wins: matching by
+    /// folder name alone would attach `Album/CD1/01 Song.lrc` to the same-named track of
+    /// `Album (Remaster)/CD1/` whenever that one was registered first, with lyrics timed for
+    /// different audio.
+    fn find(&self, file: &Path) -> Option<String> {
+        if let Some(dir) = file.parent() {
+            if let Some(id) = self.same_folder.get(&(dir.to_path_buf(), stem_of(file))) {
+                return Some(id.clone());
+            }
+        }
+        self.mirrored_folder.get(&stem_key(file)).cloned()
+    }
 }
 
 /// One scan job, run on a blocking thread.
@@ -586,7 +662,7 @@ impl ScanJob {
         // 3. Lyrics files, after the tracks are committed so they can be associated.
         if !lyrics.is_empty() && !self.is_cancelled() {
             self.flush();
-            let tracks = self.db_path.as_ref().and_then(|p| MetaCache::new(p).ok()).map(|db| track_index(&db)).unwrap_or_default();
+            let tracks = self.db_path.as_ref().and_then(|p| MetaCache::new(p).ok()).map(|db| TrackIndex::load(&db)).unwrap_or_default();
             for file in &lyrics {
                 if self.is_cancelled() {
                     break;
@@ -601,7 +677,14 @@ impl ScanJob {
         // 4. Commit; then, if the whole walk finished, drop what is no longer on disk.
         self.flush();
         if !self.is_cancelled() {
-            if let Some(db) = self.db_path.as_ref().and_then(|p| MetaCache::new(p).ok()) {
+            let db = self.db_path.as_ref().and_then(|p| match MetaCache::new(p) {
+                Ok(db) => Some(db),
+                Err(err) => {
+                    log_warn(&format!("cannot open the library database to remove missing files: {err:#}"));
+                    None
+                }
+            });
+            if let Some(db) = db {
                 let sync = ScanSync {
                     roots: &self.paths,
                     unreachable: &unreadable,
@@ -677,13 +760,13 @@ impl ScanJob {
     }
 
     /// Returns whether the file is (still) a lyrics entry of the library.
-    fn register_lyrics(&self, file: &Path, tracks: &HashMap<StemKey, String>, counts: &mut Progress) -> bool {
+    fn register_lyrics(&self, file: &Path, tracks: &TrackIndex, counts: &mut Progress) -> bool {
         let Some((size, mtime)) = size_and_mtime(file) else { return false };
         let path = file.to_string_lossy().to_string();
         let unchanged = self.known_lyrics.get(&path).filter(|(stamp, _)| *stamp == (size, mtime));
         if let Some(&(_, associated)) = unchanged {
             // Unchanged; an unassociated file is only rewritten once a matching track exists.
-            if associated || find_track_for_lyrics(file, tracks).is_none() {
+            if associated || tracks.find(file).is_none() {
                 counts.parsed += 1;
                 counts.registered += 1;
                 return true;
@@ -696,7 +779,7 @@ impl ScanJob {
             return false;
         }
         counts.parsed += 1;
-        let content_id = find_track_for_lyrics(file, tracks);
+        let content_id = tracks.find(file);
         self.db(DBCommand::UpsertLyricsLocation {
             content_id,
             path,

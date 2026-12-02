@@ -29,6 +29,8 @@ fn update_scan_status(
     scan_status::publish(status, scanned, parsed, registered);
 }
 
+mod logging;
+
 /// Log level: `RUST_LOG` (a plain level such as `debug`) wins, otherwise the configured one.
 fn init_logging() {
     let configured = Config::load().log_level.as_filter_str().to_string();
@@ -41,11 +43,31 @@ fn init_logging() {
         "off" => LevelFilter::OFF,
         _ => LevelFilter::INFO,
     };
-    tracing_subscriber::fmt().with_max_level(level).init();
+    logging::init(level);
+}
+
+/// Takes the "one instance per data folder" lock, or exits when another instance owns it.
+/// A data folder that cannot be locked (read-only location) is not fatal here: the app then
+/// runs unprotected, as before.
+fn single_instance_lock() -> Option<lrc_player::shared::instance::InstanceLock> {
+    let data_dir = std::env::current_exe().ok()?.parent()?.join("data");
+    match lrc_player::shared::instance::acquire(&data_dir) {
+        Ok(Some(lock)) => Some(lock),
+        Ok(None) => {
+            eprintln!("Another LRC Player instance is already running.");
+            process::exit(0);
+        }
+        Err(err) => {
+            tracing::warn!("cannot lock {}: {err}", data_dir.display());
+            None
+        }
+    }
 }
 
 fn main() -> Result<()> {
     init_logging();
+    // Held until the process ends.
+    let _instance = single_instance_lock();
 
     let socket = ipc_mod::default_socket_path();
     // Run the IPC receiver on a dedicated thread so the GUI event loop stays responsive.

@@ -452,14 +452,23 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        if let Some(path) = Self::path() {
-            if let Ok(s) = fs::read_to_string(&path) {
-                if let Ok(cfg) = serde_json::from_str(&s) {
-                    return cfg;
-                }
+        match Self::path() {
+            Some(path) => Self::load_from(&path),
+            None => Default::default(),
+        }
+    }
+
+    /// Settings from `path`; defaults when it is missing. A file that cannot be parsed is
+    /// moved aside (see `lrc_player_shared::recovery`) rather than left to be overwritten.
+    pub(crate) fn load_from(path: &std::path::Path) -> Self {
+        let Ok(s) = fs::read_to_string(path) else { return Default::default() };
+        match serde_json::from_str(&s) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                lrc_player_shared::recovery::quarantine(path, &err.to_string());
+                Default::default()
             }
         }
-        Default::default()
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
@@ -481,6 +490,27 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_config_is_kept_aside_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("lrc_cfg_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+
+        // Missing file: plain defaults, nothing created.
+        assert_eq!(Config::load_from(&path).accent, "teal");
+        assert!(!path.exists());
+
+        // A value this version does not know (e.g. written by a newer build).
+        let text = r#"{"theme": "solarized-from-the-future", "accent": "pink"}"#;
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(Config::load_from(&path).accent, "teal", "falls back to defaults");
+        assert!(!path.exists(), "the unreadable file was moved aside");
+        let kept: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn old_config_json_gets_ui_defaults() {

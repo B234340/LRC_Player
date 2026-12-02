@@ -6,7 +6,10 @@
 //! * Shuffle uses a persistent play order (a permutation of queue indices) so "Previous"
 //!   in shuffle goes back to the track actually played before, and every track plays once
 //!   per cycle. The order is regenerated (current track first) when shuffle is switched on
-//!   or the queue length changes; [`QueueNavigator::invalidate`] forces it after edits.
+//!   or the queue length changes; [`QueueNavigator::invalidate`] forces it. Ordinary queue
+//!   edits ([`QueueNavigator::inserted`], [`removed`](QueueNavigator::removed),
+//!   [`remap`](QueueNavigator::remap)) adjust the order instead, so what was already played
+//!   stays where it is and the rest of the cycle is not reshuffled.
 //! * `RepeatMode::One` only affects automatic advance (track end); Next/Previous still move
 //!   (wrapping like `RepeatMode::All`).
 //! * At the end of a shuffled cycle with `RepeatMode::All` the same order is replayed, which
@@ -15,6 +18,7 @@
 use crate::dto::RepeatMode;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
+use rand::Rng;
 use rand::SeedableRng;
 
 /// Restart the current track instead of going back when Previous is pressed this far in.
@@ -90,6 +94,44 @@ impl QueueNavigator {
     /// Call after the queue was edited (insert / remove / reorder / replace).
     pub fn invalidate(&mut self) {
         self.order.clear();
+    }
+
+    /// `count` entries were inserted at queue index `at` (`current` is the playing entry's index
+    /// after the insertion). With `next_up` they play right after the current track, in
+    /// order; otherwise each lands at a random spot in the part of the cycle still to come.
+    pub fn inserted(&mut self, at: usize, count: usize, current: Option<usize>, next_up: bool) {
+        if self.order.is_empty() {
+            return; // not built yet: it is built on demand
+        }
+        for i in &mut self.order {
+            if *i >= at {
+                *i += count;
+            }
+        }
+        let after = current
+            .and_then(|c| self.order.iter().position(|&i| i == c))
+            .map_or(0, |p| p + 1);
+        for (k, new) in (at..at + count).enumerate() {
+            let pos = if next_up { after + k } else { self.rng.gen_range(after..=self.order.len()) };
+            self.order.insert(pos.min(self.order.len()), new);
+        }
+    }
+
+    /// The queue entry at `index` was removed.
+    pub fn removed(&mut self, index: usize) {
+        self.order.retain(|&i| i != index);
+        for i in &mut self.order {
+            if *i > index {
+                *i -= 1;
+            }
+        }
+    }
+
+    /// Queue entries moved: every index `i` in the order becomes `map(i)`.
+    pub fn remap(&mut self, map: impl Fn(usize) -> usize) {
+        for i in &mut self.order {
+            *i = map(*i);
+        }
     }
 
     /// Current shuffled play order (empty when not shuffling or not built yet).
@@ -291,6 +333,70 @@ mod tests {
         let _ = nav.next_auto(Some(1), 6);
         assert_eq!(nav.order().len(), 6);
         assert_eq!(nav.order()[0], 1);
+    }
+
+    fn is_permutation(order: &[usize], len: usize) -> bool {
+        let mut sorted = order.to_vec();
+        sorted.sort_unstable();
+        sorted == (0..len).collect::<Vec<_>>()
+    }
+
+    #[test]
+    fn enqueueing_keeps_what_was_played_and_the_rest_of_the_cycle() {
+        let mut nav = QueueNavigator::with_seed(true, RepeatMode::Off, 11);
+        nav.set_shuffle(true, Some(2), 10);
+        let before = nav.order().to_vec();
+        // Play the first five tracks of the cycle.
+        let current = before[4];
+
+        nav.inserted(10, 1, Some(current), false);
+        let after = nav.order().to_vec();
+        assert!(is_permutation(&after, 11));
+        assert_eq!(after[..5], before[..5], "played tracks and the current one stay put");
+        let rest: Vec<usize> = after[5..].iter().copied().filter(|&i| i != 10).collect();
+        assert_eq!(rest, before[5..], "the unplayed tracks keep their relative order");
+        // Previous still walks back through what was heard.
+        assert_eq!(nav.previous_index(Some(current), 11), Some(before[3]));
+    }
+
+    #[test]
+    fn play_next_inserts_right_after_the_current_track() {
+        let mut nav = QueueNavigator::with_seed(true, RepeatMode::Off, 5);
+        nav.set_shuffle(true, Some(0), 6);
+        let before = nav.order().to_vec();
+        let current = before[2];
+        // Two tracks inserted at queue index 1 (shifting later indices up by 2).
+        let new_current = if current >= 1 { current + 2 } else { current };
+        nav.inserted(1, 2, Some(new_current), true);
+        let order = nav.order();
+        assert!(is_permutation(order, 8));
+        let pos = order.iter().position(|&i| i == new_current).unwrap();
+        assert_eq!(order[pos + 1..pos + 3], [1, 2]);
+    }
+
+    #[test]
+    fn removing_and_moving_entries_keep_the_order_consistent() {
+        let mut nav = QueueNavigator::with_seed(true, RepeatMode::Off, 9);
+        nav.set_shuffle(true, Some(0), 6);
+        let before = nav.order().to_vec();
+        nav.removed(3);
+        assert!(is_permutation(nav.order(), 5));
+        let expected: Vec<usize> = before.iter().filter(|&&i| i != 3).map(|&i| if i > 3 { i - 1 } else { i }).collect();
+        assert_eq!(nav.order(), expected);
+
+        // Swap the entries at queue positions 0 and 1.
+        let before = nav.order().to_vec();
+        nav.remap(|i| match i { 0 => 1, 1 => 0, other => other });
+        assert!(is_permutation(nav.order(), 5));
+        assert_eq!(nav.order().len(), before.len());
+    }
+
+    #[test]
+    fn edits_before_the_order_is_built_do_nothing() {
+        let mut nav = QueueNavigator::with_seed(true, RepeatMode::Off, 2);
+        nav.inserted(0, 3, None, false);
+        nav.removed(1);
+        assert!(nav.order().is_empty());
     }
 
     #[test]

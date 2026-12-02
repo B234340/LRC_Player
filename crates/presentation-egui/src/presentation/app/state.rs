@@ -280,7 +280,7 @@ impl GuiApp {
             library.reload(meta.path());
         }
 
-        let artwork = ArtworkLoader::new(ctx.clone(), meta.as_ref().map(|m| m.path().to_path_buf()));
+        let artwork = ArtworkLoader::new(ctx.clone());
         let mut gui = GuiApp {
             engine,
             engine_snapshot: None,
@@ -414,6 +414,22 @@ impl GuiApp {
         }
         // Auto-EQ curves named in the config (small text files; missing ones are skipped).
         gui.reload_auto_eq_curves();
+        // A read-only data folder (exe in Program Files, a zip, a read-only disk) silently
+        // loses every setting, playlist and the library: say so.
+        if opts.persist {
+            if let Some(dir) = data_dir_if_unwritable() {
+                let tr = gui.tr();
+                gui.toast_error(tr.f("toast.data_dir_readonly", &[&dir.to_string_lossy().into_owned()]));
+            }
+        }
+        // Settings / state / playlists files that could not be read were moved aside: say so.
+        if opts.persist {
+            let tr = gui.tr();
+            for kept in lrc_player_shared::recovery::take_quarantined() {
+                let name = kept.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                gui.toast_warning(tr.f("toast.data_file_unreadable", &[&name]));
+            }
+        }
         gui
     }
 
@@ -559,4 +575,13 @@ impl GuiApp {
             self.save_state();
         }
     }
+}
+
+/// The `data` folder next to the executable when files cannot be created in it.
+fn data_dir_if_unwritable() -> Option<std::path::PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.join("data");
+    let probe = dir.join(format!(".write-test-{}", std::process::id()));
+    let writable = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&probe, b"")).is_ok();
+    let _ = std::fs::remove_file(&probe);
+    (!writable).then_some(dir)
 }

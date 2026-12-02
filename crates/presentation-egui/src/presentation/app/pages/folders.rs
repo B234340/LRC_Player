@@ -225,7 +225,7 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
                 }
             }
             if let Some(p) = remove {
-                actions.push(UiAction::RemoveFolder(p.into()));
+                actions.push(UiAction::RemoveFolder { path: p.into(), lyrics: false });
             }
         });
 
@@ -238,7 +238,7 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
                 }
             }
             if let Some(p) = remove {
-                actions.push(UiAction::RemoveFolder(p.into()));
+                actions.push(UiAction::RemoveFolder { path: p.into(), lyrics: true });
             }
             ui.add_space(6.0);
             ui.add_enabled_ui(app.ui.folder_picker.is_none(), |ui| {

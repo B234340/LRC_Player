@@ -9,7 +9,25 @@ use std::time::Duration;
 /// Bump when the DDL in `init_schema` changes. Opening a database whose
 /// `PRAGMA user_version` is already at this value skips the DDL batch and the
 /// `PRAGMA table_info` column checks, which makes `MetaCache::new` cheap.
-const SCHEMA_VERSION: i64 = 2;
+///
+/// Version 3: the scanner now reads ID3 tags (MP3 tracks were stored without title, artist
+/// or album), so every known file is read once more (see `migrate_data`).
+const SCHEMA_VERSION: i64 = 3;
+
+/// How long `MetaCache::new` keeps retrying when the file is locked by another connection.
+const OPEN_RETRIES: u32 = 80;
+const OPEN_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+/// Whether `err` (or its cause) is SQLite reporting a busy / locked database.
+fn is_lock_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(f, _))
+                if matches!(f.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        )
+    })
+}
 
 /// Busy timeout used by `MetaCache::new` (scanner / writer connections).
 const WRITER_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -46,8 +64,25 @@ pub struct MetaCache {
 impl MetaCache {
     /// Open or create a meta cache SQLite database at `path`.
     /// Use WAL mode and set pragmatic defaults suitable for this project.
+    ///
+    /// Opening can fail with "database is locked" while another connection sets up the same
+    /// file (switching to WAL mode and creating the schema do not wait for a busy handler),
+    /// so that case is retried for a while before giving up.
     pub fn new<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
         let path = path.as_ref();
+        let mut attempt = 0;
+        loop {
+            match Self::open_once(path) {
+                Err(err) if attempt < OPEN_RETRIES && is_lock_error(&err) => {
+                    attempt += 1;
+                    std::thread::sleep(OPEN_RETRY_DELAY);
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn open_once(path: &Path) -> anyhow::Result<Self> {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_FULL_MUTEX;
@@ -55,13 +90,16 @@ impl MetaCache {
         let conn = Connection::open_with_flags(path, flags)
             .with_context(|| format!("opening sqlite db at {}", path.display()))?;
 
+        // First of all: even the PRAGMAs below need a lock when another connection (the scan
+        // worker, a scan job, the UI) opens the same file at the same moment, and without a
+        // busy timeout they fail at once with "database is locked".
+        conn.busy_timeout(WRITER_BUSY_TIMEOUT)
+            .context("set sqlite busy timeout")?;
         // Recommended PRAGMAs for WAL and performance
         conn.pragma_update(None, "journal_mode", "WAL")
             .context("enable WAL journal_mode")?;
         conn.pragma_update(None, "synchronous", "NORMAL")
             .context("set synchronous to NORMAL")?;
-        conn.busy_timeout(WRITER_BUSY_TIMEOUT)
-            .context("set sqlite busy timeout")?;
         conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
 
         let cache = MetaCache {
@@ -76,12 +114,25 @@ impl MetaCache {
             .context("read schema user_version")?;
         if user_version < SCHEMA_VERSION {
             cache.init_schema()?;
+            cache.migrate_data(user_version)?;
             cache
                 .conn
                 .pragma_update(None, "user_version", SCHEMA_VERSION)
                 .context("set schema user_version")?;
         }
         Ok(cache)
+    }
+
+    /// One-time data fixes when an older database is opened by this version.
+    fn migrate_data(&self, from_version: i64) -> anyhow::Result<()> {
+        if from_version < 3 {
+            // Forget the recorded size / mtime of every file: the incremental scan then
+            // re-reads each one once and stores the tags earlier scans missed.
+            self.conn
+                .execute("UPDATE locations SET size = NULL, mtime = NULL", [])
+                .context("resetting file stamps for a tag re-read")?;
+        }
+        Ok(())
     }
 
     /// Change the busy timeout of this connection. UI-thread connections should
@@ -657,7 +708,6 @@ COMMIT;
         // Use INSERT OR REPLACE for compatibility with older SQLite builds in test
         // environments. This will replace rows with the same primary key or unique key.
         let sql = r#"
-    BEGIN TRANSACTION;
     INSERT OR REPLACE INTO files (path,norm_path,size,mtime,device,inode,stable_key,tag_title,tag_artist,tag_album,parsed_at,status)
     SELECT path,norm_path,size,mtime,device,inode,stable_key,tag_title,tag_artist,tag_album,parsed_at,status FROM files_staging;
     DELETE FROM files_staging;
@@ -673,10 +723,23 @@ COMMIT;
     INSERT INTO hashes (content_id,algo,full_hash,partial_hash,computed_at)
     SELECT content_id,algo,full_hash,partial_hash,computed_at FROM hashes_staging;
     DELETE FROM hashes_staging;
-    COMMIT;
     "#;
 
-        self.conn.execute_batch(sql)?;
+        self.in_transaction(sql)
+    }
+
+    /// Runs the statements in `body` as one write transaction. A failing statement (e.g. the
+    /// database stays locked past the busy timeout) rolls everything back: a plain
+    /// `BEGIN; ...; COMMIT;` batch stops at the error and leaves the transaction open, after
+    /// which this connection reads a stale snapshot, holds the write lock and refuses every
+    /// later `BEGIN`.
+    fn in_transaction(&self, body: &str) -> anyhow::Result<()> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = self.conn.execute_batch(body).and_then(|()| self.conn.execute_batch("COMMIT"));
+        if let Err(err) = result {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            return Err(err.into());
+        }
         Ok(())
     }
     /// Basic query: get file id by path
@@ -1045,9 +1108,8 @@ COMMIT;
 
     /// Clear all cached library metadata and locations from the meta cache.
     pub fn clear_library(&self) -> anyhow::Result<()> {
-        self.conn.execute_batch(
-            "BEGIN TRANSACTION;
-             DELETE FROM locations;
+        self.in_transaction(
+            "DELETE FROM locations;
              DELETE FROM hashes;
              DELETE FROM lyrics;
              DELETE FROM files;
@@ -1055,8 +1117,7 @@ COMMIT;
              DELETE FROM locations_staging;
              DELETE FROM hashes_staging;
              DELETE FROM files_staging;
-             DELETE FROM tracks_staging;
-             COMMIT;",
+             DELETE FROM tracks_staging;",
         )?;
         Ok(())
     }
@@ -1373,6 +1434,62 @@ mod tests {
         assert_ne!(reader.data_version().unwrap(), v0);
         drop((reader, writer));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_batch_rolls_back_and_the_connection_stays_usable() {
+        let dir = std::env::temp_dir().join(format!(
+            "lrc_txn_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("meta.db");
+        let ui = MetaCache::new(&db).unwrap();
+        let scanner = MetaCache::new(&db).unwrap();
+        seed(&scanner, 3);
+        ui.set_busy_timeout(Duration::from_millis(20)).unwrap();
+
+        // The scanner holds the write lock, so the UI's clear gives up after the timeout.
+        scanner.connection().execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(ui.clear_library().is_err());
+        scanner.connection().execute_batch("COMMIT").unwrap();
+
+        // Nothing was left open: the UI sees the scanner's data and can clear it now.
+        assert!(ui.connection().is_autocommit(), "no transaction left open");
+        assert_eq!(ui.library_counts().unwrap().1, 3);
+        ui.clear_library().unwrap();
+        assert_eq!(scanner.library_counts().unwrap().1, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn many_connections_can_open_a_fresh_database_at_once() {
+        // The scan worker, a scan job and the UI open the same new file together: the loser of
+        // the schema / WAL setup must wait, not fail with "database is locked".
+        for round in 0..20 {
+            let dir = std::env::temp_dir().join(format!(
+                "lrc_open_race_{}_{round}_{}",
+                std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = dir.join("meta.db");
+            let barrier = Arc::new(std::sync::Barrier::new(8));
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let (db, barrier) = (db.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        MetaCache::new(&db).map(|_| ()).map_err(|e| format!("{e:#}"))
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap().expect("opening a fresh database failed");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

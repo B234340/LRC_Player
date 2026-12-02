@@ -212,12 +212,16 @@ fn build_typed<T: OutSample>(
             renderer.render(out, latency_ns);
             return;
         }
-        let dither_on = dither.active(T::BITS);
         let mut offset = 0usize;
         while offset < data.len() {
             let n = (data.len() - offset).min(scratch.len());
             let lat = latency_ns + (offset / ch) as u64 * 1_000_000_000 / rate;
             renderer.render(&mut scratch[..n], lat);
+            // Decided after rendering: the renderer publishes whether it changed any sample
+            // of *this* block (`processing_active`). Reading it before rendering used the
+            // previous block's value, so the first block of a fade-in was quantised without
+            // dither and the first untouched block after it got noise.
+            let dither_on = dither.active(T::BITS);
             convert_block(
                 &scratch[..n],
                 &mut data[offset..offset + n],

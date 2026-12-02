@@ -19,7 +19,7 @@ pub use eq_panel::{eq_panel, matching_preset, EqPanelProps, EqPreset, EqTab, EQ_
 pub use signal_path::{quality_badge, signal_path_view, QualityBadge};
 pub use lyrics_view::{lyrics_view, LyricLine, LyricsProps, LyricsViewState};
 pub use now_playing::{make_backdrop, now_playing, NowPlayingProps, NowPlayingState};
-pub use queue_panel::{apply_reorder, queue_empty, queue_panel, queue_rows, QueueItem, QueueProps};
+pub use queue_panel::{apply_block_reorder, apply_reorder, queue_empty, queue_panel, queue_rows, QueueItem, QueueProps};
 pub use search::{filter_and_sort, normalize};
 pub use settings::{settings_row, settings_section};
 pub use track_table::{track_table, Column, IndexMode, TableLinks, TrackDragPayload, TrackRow, TrackTableProps, TrackTableState};
