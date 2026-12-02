@@ -9,7 +9,10 @@ use std::time::Duration;
 /// Bump when the DDL in `init_schema` changes. Opening a database whose
 /// `PRAGMA user_version` is already at this value skips the DDL batch and the
 /// `PRAGMA table_info` column checks, which makes `MetaCache::new` cheap.
-const SCHEMA_VERSION: i64 = 2;
+///
+/// Version 3: the scanner now reads ID3 tags (MP3 tracks were stored without title, artist
+/// or album), so every known file is read once more (see `migrate_data`).
+const SCHEMA_VERSION: i64 = 3;
 
 /// Busy timeout used by `MetaCache::new` (scanner / writer connections).
 const WRITER_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -76,12 +79,25 @@ impl MetaCache {
             .context("read schema user_version")?;
         if user_version < SCHEMA_VERSION {
             cache.init_schema()?;
+            cache.migrate_data(user_version)?;
             cache
                 .conn
                 .pragma_update(None, "user_version", SCHEMA_VERSION)
                 .context("set schema user_version")?;
         }
         Ok(cache)
+    }
+
+    /// One-time data fixes when an older database is opened by this version.
+    fn migrate_data(&self, from_version: i64) -> anyhow::Result<()> {
+        if from_version < 3 {
+            // Forget the recorded size / mtime of every file: the incremental scan then
+            // re-reads each one once and stores the tags earlier scans missed.
+            self.conn
+                .execute("UPDATE locations SET size = NULL, mtime = NULL", [])
+                .context("resetting file stamps for a tag re-read")?;
+        }
+        Ok(())
     }
 
     /// Change the busy timeout of this connection. UI-thread connections should

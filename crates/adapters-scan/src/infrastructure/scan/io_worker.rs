@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::MetadataOptions;
+use symphonia::core::meta::{MetadataOptions, StandardTagKey, Tag};
 use symphonia::default::get_probe;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
 
@@ -126,6 +126,46 @@ pub struct IoWorkerHandle {
     _inner: Arc<Mutex<()>>, // placeholder for possible shared state
 }
 
+/// The tags the library stores for a track. The first non-empty value of each wins.
+#[derive(Default, Debug, PartialEq, Eq)]
+struct TagSet {
+    title: Option<String>,
+    artist: Option<String>,
+    album_artist: Option<String>,
+    composer: Option<String>,
+    album: Option<String>,
+}
+
+impl TagSet {
+    /// Maps tags by symphonia's standard key (set for ID3 frames, MP4 atoms, Vorbis comments
+    /// and RIFF INFO alike), falling back to the plain key name for unmapped ones.
+    fn add(&mut self, tags: &[Tag]) {
+        for tag in tags {
+            let value = tag.value.to_string();
+            let value = value.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+            if value.is_empty() {
+                continue;
+            }
+            let slot = match tag.std_key {
+                Some(StandardTagKey::TrackTitle) => &mut self.title,
+                Some(StandardTagKey::Artist) | Some(StandardTagKey::Performer) => &mut self.artist,
+                Some(StandardTagKey::AlbumArtist) => &mut self.album_artist,
+                Some(StandardTagKey::Composer) => &mut self.composer,
+                Some(StandardTagKey::Album) => &mut self.album,
+                _ => match tag.key.to_lowercase().as_str() {
+                    "title" | "tracktitle" | "track title" | "tit2" => &mut self.title,
+                    "artist" | "performer" | "tpe1" => &mut self.artist,
+                    "album artist" | "albumartist" | "tpe2" => &mut self.album_artist,
+                    "composer" | "tcom" => &mut self.composer,
+                    "album" | "album title" | "talb" => &mut self.album,
+                    _ => continue,
+                },
+            };
+            slot.get_or_insert_with(|| value.to_string());
+        }
+    }
+}
+
 fn extract_audio_tags(
     path: &PathBuf,
 ) -> AudioTagMeta {
@@ -164,38 +204,19 @@ fn extract_audio_tags(
         Err(_) => return (None, None, None, None, None),
     };
 
-    let mut title = None;
-    let mut artist = None;
-    let mut album_artist = None;
-    let mut composer = None;
-    let mut album = None;
-
-    if let Some(metadata) = probe.format.metadata().current() {
-        for tag in metadata.tags() {
-            let key = tag.key.to_string().to_lowercase();
-            match key.as_str() {
-                "title" | "tracktitle" | "track title" => {
-                    title.get_or_insert_with(|| tag.value.to_string());
-                }
-                "artist" | "performer" => {
-                    artist.get_or_insert_with(|| tag.value.to_string());
-                }
-                "album artist" => {
-                    album_artist.get_or_insert_with(|| tag.value.to_string());
-                }
-                "albumartist" => {
-                    album_artist.get_or_insert_with(|| tag.value.to_string());
-                }
-                "composer" => {
-                    composer.get_or_insert_with(|| tag.value.to_string());
-                }
-                "album" | "album title" => {
-                    album.get_or_insert_with(|| tag.value.to_string());
-                }
-                _ => {}
-            }
+    // ID3v2 (MP3, and any file with a leading tag) is read by the probe before the
+    // container; Vorbis comments, MP4 atoms and RIFF INFO live in the container. Take the
+    // probe's tags first, then fill the gaps from the container.
+    let mut tags = TagSet::default();
+    if let Some(mut metadata) = probe.metadata.get() {
+        if let Some(revision) = metadata.skip_to_latest() {
+            tags.add(revision.tags());
         }
     }
+    if let Some(revision) = probe.format.metadata().current() {
+        tags.add(revision.tags());
+    }
+    let TagSet { title, artist, mut album_artist, composer, album } = tags;
 
     if album_artist.is_none() {
         album_artist = artist.clone();
