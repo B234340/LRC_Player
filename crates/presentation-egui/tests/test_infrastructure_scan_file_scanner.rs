@@ -53,6 +53,8 @@ mod tests {
     #[test]
     fn benchmark_scan_like_workflow() {
         let windows_root = Path::new("/mnt/c/Users/OU/Music/Music");
+        // Declared outside the `if`: the temporary directory must live as long as the scan.
+        let tmp_guard;
         let (root, expected_count) = if windows_root.exists() {
             println!("Using real Windows path for benchmark test: {}", windows_root.display());
             (windows_root.to_path_buf(), None)
@@ -60,6 +62,7 @@ mod tests {
             let tmp = tempdir().unwrap();
             let root = tmp.path().join("tracks");
             FileScanner::generate_dummy_track_files(&root, 10000);
+            tmp_guard = tmp;
             (root, Some(10000))
         };
 
