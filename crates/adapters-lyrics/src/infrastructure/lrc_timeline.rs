@@ -75,7 +75,7 @@ pub(crate) fn tokenize_lrc(contents: &str) -> Vec<RawEntry> {
                 let shifted = segments
                     .iter()
                     .map(|seg| RawSegment {
-                        time_ms: (seg.time_ms + start).saturating_sub(base),
+                        time_ms: seg.time_ms.saturating_add(start).saturating_sub(base),
                         text: seg.text.clone(),
                         kind: seg.kind.clone(),
                     })
@@ -172,6 +172,11 @@ pub(crate) fn parse_offset_value(value: &str) -> Option<i64> {
     v.parse::<i64>().ok()
 }
 
+/// Longest timestamp accepted (100 hours). A malformed tag such as `[99999999999999:00]` must
+/// be rejected, not overflow the arithmetic (a panic in debug builds, a wrapped value that
+/// "save offset" would write back into the file in release builds).
+pub(crate) const MAX_TIMESTAMP_MS: u64 = 100 * 3_600_000;
+
 /// `mm:ss`, `mm:ss.x`, `mm:ss.xx`, `mm:ss.xxx` (extra digits are truncated).
 pub(crate) fn parse_timestamp(tag: &str) -> Option<u64> {
     let mut parts = tag.splitn(2, ':');
@@ -191,7 +196,8 @@ pub(crate) fn parse_timestamp(tag: &str) -> Option<u64> {
         }
         None => 0,
     };
-    Some(minutes * 60_000 + seconds * 1_000 + millis)
+    let total = minutes.checked_mul(60_000)?.checked_add(seconds.checked_mul(1_000)?)?.checked_add(millis)?;
+    (total <= MAX_TIMESTAMP_MS).then_some(total)
 }
 
 fn non_blank_count(segments: &[RawSegment]) -> usize {
@@ -559,6 +565,16 @@ mod lrc_estimate;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn absurd_timestamps_are_rejected_instead_of_overflowing() {
+        assert_eq!(parse_timestamp("01:02.50"), Some(62_500));
+        assert_eq!(parse_timestamp("99999999999999:00"), None);
+        assert_eq!(parse_timestamp("18446744073709551615:59.999"), None);
+        assert_eq!(parse_timestamp("99999:00"), None, "over 100 hours");
+        let timeline = LyricsTimeline::parse("[99999999999999:00.00]boom\n[00:01.00]fine\n");
+        assert_eq!(timeline.lines().len(), 1, "the malformed line is skipped, the rest still parses");
+    }
+
     use super::*;
 
     const SAMPLE: &str = "\u{feff}[ti:Song]\n[ar:Someone]\n[offset:+250]\n\n[00:01.00]First line\n[00:05.00]<00:05.00>Hel<00:05.50>lo <00:06.00>world<00:07.00>\n[00:10.00][00:20.00]Chorus\n[00:15.00]\n";
