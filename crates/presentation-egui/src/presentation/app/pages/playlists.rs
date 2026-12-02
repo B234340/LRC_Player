@@ -71,8 +71,19 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
             let tile = Rect::from_min_size(pos2(rect.left() + 10.0, rect.center().y - 22.0), Vec2::splat(44.0));
             let mut tui = ui.new_child(egui::UiBuilder::new().max_rect(tile));
             playlist_tile(&mut tui, 44.0, favorite, &p.id);
-            let g = ui.painter().layout_no_wrap(name.clone(), crate::presentation::ui::text::font_id(&name, theme::size::BODY, true), pal.text);
-            ui.painter().galley(pos2(tile.right() + 14.0, rect.center().y - g.size().y - 1.0), g, pal.text);
+            // The name stops where the row buttons start (a long name used to run under them).
+            let text_x = tile.right() + 14.0;
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                name.clone(),
+                crate::presentation::ui::text::font_id(&name, theme::size::BODY, true),
+                pal.text,
+            );
+            job.wrap.max_width = (rect.right() - 130.0 - text_x).max(40.0);
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            job.wrap.overflow_character = Some('…');
+            let g = ui.painter().layout_job(job);
+            ui.painter().galley(pos2(text_x, rect.center().y - g.size().y - 1.0), g, pal.text);
             let g = ui.painter().layout_no_wrap(
                 format!("{} {}", format_count(p.tracks.len()), tr.t("table.tracks_count")),
                 FontId::proportional(12.0),

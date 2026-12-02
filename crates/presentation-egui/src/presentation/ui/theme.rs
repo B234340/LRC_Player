@@ -194,7 +194,7 @@ impl Palette {
                 input_bg: hex_color(0x0F1116),
                 text: hex_color(0xE9ECF1),
                 text_muted: hex_color(0xA2A9B6),
-                text_faint: hex_color(0x6E7685),
+                text_faint: hex_color(0x7B8393), // >= 4.5:1 on the dark surfaces
                 accent: a,
                 accent_hover: lighten(a, 0.12),
                 accent_soft: Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), 40),
@@ -219,7 +219,7 @@ impl Palette {
                 input_bg: hex_color(0xF1F3F6),
                 text: hex_color(0x15181D),
                 text_muted: hex_color(0x5A6170),
-                text_faint: hex_color(0x8A92A0),
+                text_faint: hex_color(0x6B7280), // >= 4.5:1 on white (was 3.0:1)
                 accent: a,
                 accent_hover: darken(a, 0.10),
                 accent_soft: Color32::from_rgba_unmultiplied(a.r(), a.g(), a.b(), 34),

@@ -235,12 +235,12 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
         settings_section(ui, tr.t("settings.shortcuts"), None, |ui| {
             for (i, (keys, desc)) in SHORTCUT_LIST.iter().enumerate() {
                 settings_row(ui, i == 0, tr.t(desc), None, |ui| {
-                    let keys = if cfg!(target_os = "macos") { keys.replace("Ctrl", "⌘") } else { keys.to_string() };
+                    let keys = crate::presentation::ui::shortcuts::platform_keys(keys);
                     badge(ui, &keys, pal.hover, pal.text);
                 });
             }
             settings_row(ui, false, tr.t("shortcut.table"), None, |ui| {
-                badge(ui, "Enter / Delete / Ctrl + A", pal.hover, pal.text);
+                badge(ui, &crate::presentation::ui::shortcuts::platform_keys("Enter / Delete / Ctrl + A"), pal.hover, pal.text);
             });
             settings_row(ui, false, tr.t("shortcut.media_keys"), None, |ui| {
                 badge(ui, tr.t("shortcut.media_keys_badge"), pal.hover, pal.text);
