@@ -247,6 +247,11 @@ pub fn lower_current_thread_priority() {
 /// comment, APE or MP4 freeform), parsed exactly as the engine parses it, so "tagged" here
 /// means "the engine normalizes it from its tags". Reads headers/metadata only.
 pub fn has_replaygain_tags(path: &Path) -> bool {
+    // symphonia can panic on malformed files; that must not end the loudness worker.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| has_replaygain_tags_unguarded(path))).unwrap_or(false)
+}
+
+fn has_replaygain_tags_unguarded(path: &Path) -> bool {
     use symphonia::core::formats::FormatOptions;
     use symphonia::core::io::MediaSourceStream;
     use symphonia::core::meta::MetadataOptions;
