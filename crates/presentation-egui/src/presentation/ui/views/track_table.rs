@@ -4,7 +4,7 @@
 //! Filtering/sorting works on index vectors and is cached in [`TrackTableState`]; it is
 //! recomputed only when `rows_revision`, the query or the sort change.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{
@@ -222,6 +222,9 @@ pub struct TrackTableState {
     widths: [f32; 7],
     keys: Vec<RowKeys>,
     keys_revision: Option<(u64, usize)>,
+    /// Hash of each source row's path (same indexing as `keys`): identifies rows across a
+    /// reload, when the indices in `selected` no longer mean the same tracks.
+    path_hashes: Vec<u64>,
     cache: ViewCache,
     scroll_to_cursor: bool,
     last_offset: f32,
@@ -242,6 +245,7 @@ impl Default for TrackTableState {
             widths,
             keys: Vec::new(),
             keys_revision: None,
+            path_hashes: Vec::new(),
             cache: ViewCache::default(),
             scroll_to_cursor: false,
             last_offset: 0.0,
@@ -254,26 +258,57 @@ impl TrackTableState {
     /// Filtered + sorted source-row indices (cached).
     pub fn view(&mut self, rows: &[TrackRow], revision: u64, query: &str) -> &[usize] {
         let rev = (revision, rows.len());
-        if self.keys_revision != Some(rev) {
+        let rows_changed = self.keys_revision != Some(rev);
+        let c = &self.cache;
+        let stale = rows_changed || !c.valid || c.revision != revision || c.len != rows.len() || c.query != query || c.sort != self.sort;
+        if !stale {
+            return &self.cache.view;
+        }
+        // The cursor and the range anchor are view positions, the selection holds source
+        // indices. A new sort / filter / row list moves both, so they are carried over as the
+        // rows they point at (the library index reloads every few hundred milliseconds
+        // while a big library is indexed, and selecting tracks meanwhile must survive that).
+        let mut cursor_row = self.cursor.and_then(|p| self.cache.view.get(p).copied());
+        let mut anchor_row = self.anchor.and_then(|p| self.cache.view.get(p).copied());
+        if rows_changed {
+            let new_hashes: Vec<u64> = rows.iter().map(|r| path_hash(&r.path)).collect();
+            self.carry_over_rows(&new_hashes, &mut cursor_row, &mut anchor_row);
             self.keys = build_keys(rows);
             self.keys_revision = Some(rev);
-            self.cache.valid = false;
-            self.selected.clear();
-            self.anchor = None;
-            self.cursor = None;
+            self.path_hashes = new_hashes;
         }
-        let c = &self.cache;
-        if !c.valid || c.revision != revision || c.len != rows.len() || c.query != query || c.sort != self.sort {
-            self.cache = ViewCache {
-                revision,
-                len: rows.len(),
-                query: query.to_owned(),
-                sort: self.sort,
-                view: filter_and_sort_with_keys(rows, &self.keys, query, self.sort),
-                valid: true,
-            };
+        self.cache = ViewCache {
+            revision,
+            len: rows.len(),
+            query: query.to_owned(),
+            sort: self.sort,
+            view: filter_and_sort_with_keys(rows, &self.keys, query, self.sort),
+            valid: true,
+        };
+        let position = |row: Option<usize>| row.and_then(|r| self.cache.view.iter().position(|&i| i == r));
+        self.cursor = position(cursor_row);
+        self.anchor = position(anchor_row);
+        // Rows hidden by the new filter cannot stay selected: acting on them would be acting
+        // on something the user cannot see.
+        if !self.selected.is_empty() {
+            let visible: HashSet<usize> = self.cache.view.iter().copied().collect();
+            self.selected.retain(|i| visible.contains(i));
         }
         &self.cache.view
+    }
+
+    /// Maps the selection and the cursor / anchor rows from the previous row list to the new
+    /// one (`new_hashes`), by path. Rows that are gone are dropped.
+    fn carry_over_rows(&mut self, new_hashes: &[u64], cursor: &mut Option<usize>, anchor: &mut Option<usize>) {
+        if self.selected.is_empty() && cursor.is_none() && anchor.is_none() {
+            return;
+        }
+        let by_hash: HashMap<u64, usize> = new_hashes.iter().enumerate().map(|(i, h)| (*h, i)).collect();
+        let old = &self.path_hashes;
+        let map = |i: usize| old.get(i).and_then(|h| by_hash.get(h)).copied();
+        self.selected = self.selected.iter().filter_map(|&i| map(i)).collect();
+        *cursor = cursor.and_then(map);
+        *anchor = anchor.and_then(map);
     }
 
     pub fn column_width(&self, c: Column) -> f32 {
@@ -513,7 +548,7 @@ fn table_body(
         state.scroll_to_cursor = false;
     }
 
-    let mut drop: Option<(usize, usize)> = None;
+    let mut drop: Option<(Vec<usize>, usize)> = None;
     let dragging = egui::DragAndDrop::has_any_payload(ui.ctx());
     let out = scroll.show_rows(ui, ROW_H, view.len(), |ui, range| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -657,12 +692,10 @@ fn table_body(
                     }
                 }
                 if let Some(p) = resp.dnd_release_payload::<TrackDragPayload>() {
-                    if p.source == table_id {
-                        if let Some(&from) = p.rows.first() {
-                            let below = ui.input(|i| i.pointer.hover_pos()).is_some_and(|h| h.y > rect.center().y);
-                            let to = row_idx + usize::from(below);
-                            drop = Some((from, to));
-                        }
+                    if p.source == table_id && !p.rows.is_empty() {
+                        let below = ui.input(|i| i.pointer.hover_pos()).is_some_and(|h| h.y > rect.center().y);
+                        let to = row_idx + usize::from(below);
+                        drop = Some((p.rows.clone(), to));
                     }
                 }
             }
@@ -670,9 +703,14 @@ fn table_body(
     });
     state.last_offset = out.state.offset.y;
     state.last_viewport_h = out.inner_rect.height();
-    if let Some((from, to)) = drop {
-        if from != to && from + 1 != to {
-            actions.push(UiAction::Reorder { from, to });
+    if let Some((mut rows, to)) = drop {
+        rows.sort_unstable();
+        rows.dedup();
+        // Dropping a contiguous block onto or against itself changes nothing.
+        let contiguous = rows.windows(2).all(|w| w[1] == w[0] + 1);
+        let (first, last) = (rows[0], rows[rows.len() - 1]);
+        if !(contiguous && (first..=last + 1).contains(&to)) {
+            actions.push(UiAction::ReorderRows { rows, to });
         }
     }
 
@@ -800,7 +838,32 @@ fn click_select(state: &mut TrackTableState, view: &[usize], pos: usize, mods: M
     state.cursor = Some(pos);
 }
 
+fn path_hash(path: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut h);
+    h.finish()
+}
+
 fn handle_keys(ui: &Ui, props: &TrackTableProps<'_>, state: &mut TrackTableState, view: &[usize], actions: &mut Vec<UiAction>) {
+    // The global shortcuts stand back while any widget has focus, and clicking a row focuses
+    // the table: play / pause and seeking must keep working from there.
+    let (space, left, right) = ui.input_mut(|i| {
+        (
+            i.consume_key(Modifiers::NONE, Key::Space),
+            i.consume_key(Modifiers::NONE, Key::ArrowLeft),
+            i.consume_key(Modifiers::NONE, Key::ArrowRight),
+        )
+    });
+    if space {
+        actions.push(UiAction::PlayPause);
+    }
+    if left {
+        actions.push(UiAction::SeekRelative(-crate::presentation::ui::shortcuts::SEEK_STEP_MS));
+    }
+    if right {
+        actions.push(UiAction::SeekRelative(crate::presentation::ui::shortcuts::SEEK_STEP_MS));
+    }
     let n = view.len();
     if n == 0 {
         return;
@@ -1048,6 +1111,96 @@ mod tests {
         assert!(TableLinks::ALL.enabled(Column::Album));
         assert!(!TableLinks::ALL.enabled(Column::Duration));
         assert!(!TableLinks::NONE.enabled(Column::Title));
+    }
+
+    fn named_rows(names: &[&str]) -> Vec<TrackRow> {
+        names
+            .iter()
+            .map(|n| TrackRow { path: PathBuf::from(format!("/m/{n}.flac")), title: (*n).into(), ..Default::default() })
+            .collect()
+    }
+
+    fn path_of(rows: &[TrackRow], i: usize) -> String {
+        rows[i].path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn selection_cursor_and_anchor_follow_their_tracks_across_a_reload() {
+        let mut st = TrackTableState::default();
+        let old = named_rows(&["alpha", "bravo", "charlie"]);
+        st.view(&old, 1, "");
+        // The user selected bravo and charlie; the cursor is on charlie, the anchor on bravo.
+        st.selected = [1, 2].into_iter().collect();
+        st.cursor = Some(2);
+        st.anchor = Some(1);
+
+        // The library reloads: new tracks first, everything else shifted.
+        let new = named_rows(&["delta", "echo", "charlie", "alpha", "bravo"]);
+        let view = st.view(&new, 2, "").to_vec();
+        let picked: HashSet<String> = st.selected.iter().map(|&i| path_of(&new, i)).collect();
+        assert_eq!(picked, HashSet::from(["/m/bravo.flac".to_string(), "/m/charlie.flac".to_string()]));
+        assert_eq!(path_of(&new, view[st.cursor.unwrap()]), "/m/charlie.flac");
+        assert_eq!(path_of(&new, view[st.anchor.unwrap()]), "/m/bravo.flac");
+
+        // A track that is gone drops out of the selection instead of selecting a stranger.
+        let fewer = named_rows(&["echo", "bravo"]);
+        st.view(&fewer, 3, "");
+        let picked: Vec<String> = st.selected.iter().map(|&i| path_of(&fewer, i)).collect();
+        assert_eq!(picked, ["/m/bravo.flac"]);
+        assert_eq!(st.cursor, None);
+    }
+
+    #[test]
+    fn a_new_filter_or_sort_keeps_the_anchor_on_its_track_and_unselects_hidden_rows() {
+        let mut st = TrackTableState::default();
+        let rows = named_rows(&["alpha", "bravo", "charlie"]);
+        st.view(&rows, 1, "");
+        st.selected = [0, 1].into_iter().collect();
+        st.anchor = Some(1);
+        st.cursor = Some(1);
+
+        // Filtering to "bravo" hides alpha: it cannot stay selected; bravo keeps cursor / anchor.
+        let view = st.view(&rows, 1, "bravo").to_vec();
+        assert_eq!(view, [1]);
+        assert_eq!(st.selected, HashSet::from([1]));
+        assert_eq!((st.cursor, st.anchor), (Some(0), Some(0)));
+
+        // A track that is filtered out takes the cursor with it.
+        st.view(&rows, 1, "charlie");
+        assert_eq!((st.cursor, st.anchor), (None, None));
+        assert!(st.selected.is_empty());
+    }
+
+    #[test]
+    fn space_and_horizontal_arrows_work_while_the_table_has_focus() {
+        use eframe::egui::{Event, RawInput};
+        let key = |k| Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let rows = vec![TrackRow::default()];
+        let props = TrackTableProps {
+            id_salt: "t",
+            rows: &rows,
+            rows_revision: 1,
+            query: "",
+            columns: &Column::DEFAULT,
+            now_playing: None,
+            playing: false,
+            index_mode: IndexMode::default(),
+            reorderable: false,
+            playlists: &[],
+            removable: false,
+            optional_columns: &[],
+            links: TableLinks::NONE,
+            favorites: None,
+            tr: Tr::JA,
+        };
+        let ctx = eframe::egui::Context::default();
+        let mut state = TrackTableState::default();
+        let input = RawInput { events: vec![key(Key::Space), key(Key::ArrowRight), key(Key::ArrowLeft)], ..Default::default() };
+        let mut actions = Vec::new();
+        let _ = ctx.run_ui(input, |ui| handle_keys(ui, &props, &mut state, &[0], &mut actions));
+        assert!(actions.contains(&UiAction::PlayPause));
+        assert!(actions.contains(&UiAction::SeekRelative(crate::presentation::ui::shortcuts::SEEK_STEP_MS)));
+        assert!(actions.contains(&UiAction::SeekRelative(-crate::presentation::ui::shortcuts::SEEK_STEP_MS)));
     }
 
     #[test]

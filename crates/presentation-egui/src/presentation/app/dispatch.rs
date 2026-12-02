@@ -310,7 +310,7 @@ impl GuiApp {
             }
             UiAction::Sort(_) | UiAction::Search(_) => {}
             // Page-local (handled by the page that owns the table).
-            UiAction::Reorder { .. } | UiAction::RemoveRows(_) => {}
+            UiAction::ReorderRows { .. } | UiAction::RemoveRows(_) => {}
 
             // ----- queue -----
             UiAction::QueuePlayIndex(i) => self.play_queue_index(i),
@@ -380,7 +380,7 @@ impl GuiApp {
 
             // ----- folders / scan -----
             UiAction::AddFolder => self.pick_folder(ctx, false),
-            UiAction::RemoveFolder(path) => self.remove_folder(&path.to_string_lossy()),
+            UiAction::RemoveFolder { path, lyrics } => self.remove_folder(&path.to_string_lossy(), lyrics),
             UiAction::Rescan => self.request_scan(),
             UiAction::DropFiles(paths) => self.handle_dropped_files(ctx, paths),
 

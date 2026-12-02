@@ -51,18 +51,62 @@ pub(crate) fn find_cover_file(track: &Path) -> Option<PathBuf> {
     best.map(|(_, _, p)| p)
 }
 
-/// Embedded artwork written once to the temp directory (for the media overlay).
+/// Cached embedded covers kept at most (the oldest are deleted beyond this).
+const MAX_CACHED_COVERS: usize = 200;
+
+/// `data/cache/covers` next to the executable: the cover files for the OS media overlay.
+/// (They used to go to the shared temp folder, outside the portable `data` folder, and were
+/// never deleted.)
+fn covers_dir() -> Option<PathBuf> {
+    Some(std::env::current_exe().ok()?.parent()?.join("data").join("cache").join("covers"))
+}
+
+/// Cache file name for a track: its path plus size and modification time, so a cover that
+/// was changed in the tags is picked up again.
+fn cover_cache_name(track: &Path) -> String {
+    let stamp = std::fs::metadata(track)
+        .ok()
+        .map(|m| {
+            let mtime = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            (m.len(), mtime.map(|d| d.as_nanos()).unwrap_or(0))
+        })
+        .unwrap_or((0, 0));
+    let key = format!("{}|{}|{}", track.to_string_lossy(), stamp.0, stamp.1);
+    format!("{}.png", &blake3::hash(key.as_bytes()).to_hex()[..24])
+}
+
+/// Deletes the oldest files so that at most `keep` remain.
+fn prune_cover_cache(dir: &Path, keep: usize) {
+    let Ok(read) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = read
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "png"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    if files.len() <= keep {
+        return;
+    }
+    files.sort();
+    for (_, path) in &files[..files.len() - keep] {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Embedded artwork written once to the cover cache (for the media overlay).
 fn embedded_cover_file(track: &Path) -> Option<PathBuf> {
-    let dir = std::env::temp_dir().join("lrc_player_covers");
-    let name = blake3::hash(track.to_string_lossy().as_bytes()).to_hex();
-    let out = dir.join(format!("{}.png", &name[..24]));
+    let dir = covers_dir()?;
+    let out = dir.join(cover_cache_name(track));
     if out.is_file() {
         return Some(out);
     }
     let image = super::artwork_loader::extract_embedded(track)?;
     let image = image.thumbnail(600, 600);
     std::fs::create_dir_all(&dir).ok()?;
-    image.save_with_format(&out, image::ImageFormat::Png).ok()?;
+    // Written under a temporary name and renamed, so a reader never sees half a file.
+    let tmp = out.with_extension("png.tmp");
+    image.save_with_format(&tmp, image::ImageFormat::Png).ok()?;
+    std::fs::rename(&tmp, &out).ok()?;
+    prune_cover_cache(&dir, MAX_CACHED_COVERS);
     Some(out)
 }
 
@@ -210,5 +254,35 @@ impl GuiApp {
             self.lyrics_discovered_for = self.play_path.clone();
             self.set_lyrics_candidates(result.candidates);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cover_cache_names_follow_the_file_and_the_cache_stays_bounded() {
+        let dir = std::env::temp_dir().join(format!("lrc_cover_cache_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let track = dir.join("t.flac");
+        std::fs::write(&track, b"one").unwrap();
+        let first = cover_cache_name(&track);
+        assert_eq!(first, cover_cache_name(&track), "stable for an unchanged file");
+        std::fs::write(&track, b"changed content").unwrap();
+        assert_ne!(first, cover_cache_name(&track), "a changed file gets a new cover");
+
+        let covers = dir.join("covers");
+        std::fs::create_dir_all(&covers).unwrap();
+        for i in 0..12 {
+            std::fs::write(covers.join(format!("{i:02}.png")), b"x").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        prune_cover_cache(&covers, 5);
+        let mut left: Vec<String> =
+            std::fs::read_dir(&covers).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["07.png", "08.png", "09.png", "10.png", "11.png"], "the newest are kept");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

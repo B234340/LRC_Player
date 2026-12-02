@@ -28,6 +28,16 @@ pub const SHORTCUT_LIST: &[(&str, &str)] = &[
     ("Esc", "shortcut.escape"),
 ];
 
+/// A key combination as shown to the user: Ctrl / Alt are the ⌘ / ⌥ keys on macOS (the
+/// shortcuts are registered with `Modifiers::COMMAND`).
+pub fn platform_keys(keys: &str) -> String {
+    platform_keys_for(keys, cfg!(target_os = "macos"))
+}
+
+fn platform_keys_for(keys: &str, mac: bool) -> String {
+    if mac { keys.replace("Ctrl", "⌘").replace("Alt", "⌥") } else { keys.to_string() }
+}
+
 /// Consume global shortcuts for this frame and return the resulting actions.
 ///
 /// Call at the *start* of `update`, before drawing widgets. Shortcuts are ignored while a
@@ -93,6 +103,13 @@ pub fn global_shortcuts(ctx: &Context, volume_gain: f32) -> Vec<UiAction> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_labels_follow_the_platform() {
+        assert_eq!(platform_keys_for("Ctrl + Alt + L", true), "⌘ + ⌥ + L");
+        assert_eq!(platform_keys_for("Enter / Delete / Ctrl + A", true), "Enter / Delete / ⌘ + A");
+        assert_eq!(platform_keys_for("Ctrl + Alt + L", false), "Ctrl + Alt + L");
+    }
     use eframe::egui::{Event, RawInput};
 
     fn press(key: Key, modifiers: Modifiers) -> Event {

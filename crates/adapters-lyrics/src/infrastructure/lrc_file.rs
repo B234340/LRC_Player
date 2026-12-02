@@ -70,14 +70,18 @@ pub fn save_lrc_offset<P: AsRef<Path>>(path: P, user_offset_ms: i64) -> Result<L
     })
 }
 
-/// Copy `path` to `<path>.bak` (overwriting an older backup), then atomically
-/// replace `path` with `contents`. Returns the backup path.
+/// Copy `path` to `<path>.bak` (unless a backup of the original already exists: it is kept),
+/// then atomically replace `path` with `contents`. Returns the backup path.
 pub fn replace_file_with_backup(path: &Path, contents: &[u8]) -> Result<PathBuf> {
     let backup = lrc_backup_path(path);
-    fs::copy(path, &backup)
-        .with_context(|| format!("backing up {} to {}", path.display(), backup.display()))?;
-    if let Ok(file) = fs::File::open(&backup) {
-        let _ = file.sync_all();
+    // The first backup is the user's original file. Overwriting it on every save would lose
+    // the original at the second save, leaving only an already adjusted copy.
+    if !backup.exists() {
+        fs::copy(path, &backup)
+            .with_context(|| format!("backing up {} to {}", path.display(), backup.display()))?;
+        if let Ok(file) = fs::File::open(&backup) {
+            let _ = file.sync_all();
+        }
     }
     write_atomic(path, contents)?;
     Ok(backup)
@@ -171,7 +175,12 @@ fn parse_strict_timestamp(tag: &str) -> Option<(u64, usize)> {
         }
         Some(_) => return None,
     };
-    Some((minutes.parse::<u64>().ok()? * 60_000 + seconds * 1_000 + millis, digits))
+    let total = minutes
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(60_000)?
+        .checked_add(seconds * 1_000 + millis)?;
+    (total <= super::lrc_timeline::MAX_TIMESTAMP_MS).then_some((total, digits))
 }
 
 /// Format with the original number of fractional digits when that is exact,
@@ -239,6 +248,24 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names.len(), 2, "{names:?}");
+    }
+
+    #[test]
+    fn the_first_backup_is_the_original_and_survives_later_saves() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("a.lrc");
+        let original = "[00:01.00]one\n[00:02.00]two\n";
+        fs::write(&path, original).unwrap();
+
+        let first = save_lrc_offset(&path, 100).unwrap();
+        assert_eq!(fs::read_to_string(first.backup_path.as_ref().unwrap()).unwrap(), original);
+        let second = save_lrc_offset(&path, 200).unwrap();
+        assert_eq!(
+            fs::read_to_string(second.backup_path.as_ref().unwrap()).unwrap(),
+            original,
+            "a second save keeps the original, not the first adjusted copy"
+        );
+        assert_ne!(fs::read_to_string(&path).unwrap(), original);
     }
 
     #[test]

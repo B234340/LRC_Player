@@ -72,6 +72,13 @@ pub struct TrackInfo {
 /// Probe `path` for duration, format and tags without decoding audio.
 pub fn probe_track_info<P: AsRef<Path>>(path: P) -> Result<TrackInfo> {
     let path = path.as_ref();
+    // symphonia panics on some malformed files (e.g. a WAV claiming 0 Hz); the callers are
+    // long-lived worker threads that must survive one bad file.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| probe_track_info_unguarded(path)))
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("{} is damaged or unsupported", path.display())))
+}
+
+fn probe_track_info_unguarded(path: &Path) -> Result<TrackInfo> {
     let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
