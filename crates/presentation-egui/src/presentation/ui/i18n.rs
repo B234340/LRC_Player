@@ -359,6 +359,7 @@ pub const KEYS: &[&str] = &[
     "toast.lrc_no_track",
     "toast.lyrics_load_failed",
     "toast.no_engine",
+    "toast.data_file_unreadable",
     "toast.no_folders",
     "toast.no_lyrics_file",
     "toast.nothing_to_play",
@@ -895,6 +896,10 @@ fn builtin(key: &str, lang: Lang) -> Option<&'static str> {
         "toast.lrc_no_track" => ("歌詞を割り当てる曲を先に再生してください", "Play a track first to attach lyrics"),
         "toast.lyrics_load_failed" => ("歌詞を読み込めませんでした: {0}", "Could not load lyrics: {0}"),
         "toast.no_engine" => ("オーディオエンジンを利用できません", "The audio engine is not available"),
+        "toast.data_file_unreadable" => (
+            "データファイルを読み込めなかったため、初期状態で起動しました。元のファイルは data フォルダーに {0} として残してあります",
+            "A data file could not be read, so the app started with defaults. The original is kept in the data folder as {0}",
+        ),
         "toast.no_folders" => ("音楽フォルダーが登録されていません", "No music folders configured"),
         "toast.no_lyrics_file" => ("歌詞ファイルが選択されていません", "No lyrics file selected"),
         "toast.nothing_to_play" => ("再生する曲がありません", "Nothing to play"),
