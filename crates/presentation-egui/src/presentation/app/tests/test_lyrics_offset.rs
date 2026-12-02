@@ -46,3 +46,35 @@ fn saving_offset_keeps_display_identical_after_reload() {
     let actual: Vec<_> = probes.iter().map(|&p| after.line_index_at(p)).collect();
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn changing_track_drops_the_previous_tracks_lyrics_until_the_new_ones_arrive() {
+    use crate::presentation::app::tests::test_app;
+    use lrc_player_application::infrastructure::lyrics::Lyrics;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = eframe::egui::Context::default();
+    let mut app = test_app(&ctx, dir.path(), false);
+    let (a, b) = (dir.path().join("a.flac"), dir.path().join("b.flac"));
+    let lrc = dir.path().join("a.lrc");
+    std::fs::write(&lrc, "[00:01.00]one\n[00:02.00]two\n").unwrap();
+
+    app.on_track_changed(None, a.to_string_lossy().into_owned());
+    app.lyrics_discovered_for = app.play_path.clone();
+    app.set_lyrics_candidates(Lyrics::rank_candidates([lrc.clone()]));
+    assert!(app.selected_lyrics_index.is_some() && app.loaded_timeline.is_some());
+    let revision = app.lyrics_revision;
+
+    // Skip to b: a's lyrics must not remain selectable for b (align / save offset use them).
+    app.on_track_changed(None, b.to_string_lossy().into_owned());
+    assert!(app.lyrics_candidates.is_empty());
+    assert_eq!(app.selected_lyrics_index, None);
+    assert!(app.loaded_timeline.is_none());
+    assert_ne!(app.lyrics_discovered_for, app.play_path, "lookup for b not finished yet");
+    assert!(app.lyrics_revision > revision);
+
+    // Re-announcing the same track keeps what the worker found for it.
+    app.lyrics_discovered_for = app.play_path.clone();
+    app.set_lyrics_candidates(Lyrics::rank_candidates([lrc]));
+    app.on_track_changed(None, b.to_string_lossy().into_owned());
+    assert!(app.selected_lyrics_index.is_some(), "same track: nothing is reset");
+}
