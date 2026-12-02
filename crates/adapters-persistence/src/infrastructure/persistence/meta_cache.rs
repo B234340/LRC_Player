@@ -708,7 +708,6 @@ COMMIT;
         // Use INSERT OR REPLACE for compatibility with older SQLite builds in test
         // environments. This will replace rows with the same primary key or unique key.
         let sql = r#"
-    BEGIN TRANSACTION;
     INSERT OR REPLACE INTO files (path,norm_path,size,mtime,device,inode,stable_key,tag_title,tag_artist,tag_album,parsed_at,status)
     SELECT path,norm_path,size,mtime,device,inode,stable_key,tag_title,tag_artist,tag_album,parsed_at,status FROM files_staging;
     DELETE FROM files_staging;
@@ -724,10 +723,23 @@ COMMIT;
     INSERT INTO hashes (content_id,algo,full_hash,partial_hash,computed_at)
     SELECT content_id,algo,full_hash,partial_hash,computed_at FROM hashes_staging;
     DELETE FROM hashes_staging;
-    COMMIT;
     "#;
 
-        self.conn.execute_batch(sql)?;
+        self.in_transaction(sql)
+    }
+
+    /// Runs the statements in `body` as one write transaction. A failing statement (e.g. the
+    /// database stays locked past the busy timeout) rolls everything back: a plain
+    /// `BEGIN; ...; COMMIT;` batch stops at the error and leaves the transaction open, after
+    /// which this connection reads a stale snapshot, holds the write lock and refuses every
+    /// later `BEGIN`.
+    fn in_transaction(&self, body: &str) -> anyhow::Result<()> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = self.conn.execute_batch(body).and_then(|()| self.conn.execute_batch("COMMIT"));
+        if let Err(err) = result {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            return Err(err.into());
+        }
         Ok(())
     }
     /// Basic query: get file id by path
@@ -1096,9 +1108,8 @@ COMMIT;
 
     /// Clear all cached library metadata and locations from the meta cache.
     pub fn clear_library(&self) -> anyhow::Result<()> {
-        self.conn.execute_batch(
-            "BEGIN TRANSACTION;
-             DELETE FROM locations;
+        self.in_transaction(
+            "DELETE FROM locations;
              DELETE FROM hashes;
              DELETE FROM lyrics;
              DELETE FROM files;
@@ -1106,8 +1117,7 @@ COMMIT;
              DELETE FROM locations_staging;
              DELETE FROM hashes_staging;
              DELETE FROM files_staging;
-             DELETE FROM tracks_staging;
-             COMMIT;",
+             DELETE FROM tracks_staging;",
         )?;
         Ok(())
     }
@@ -1423,6 +1433,33 @@ mod tests {
         writer.connection().execute("UPDATE locations SET last_seen = 99", []).unwrap();
         assert_ne!(reader.data_version().unwrap(), v0);
         drop((reader, writer));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_batch_rolls_back_and_the_connection_stays_usable() {
+        let dir = std::env::temp_dir().join(format!(
+            "lrc_txn_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("meta.db");
+        let ui = MetaCache::new(&db).unwrap();
+        let scanner = MetaCache::new(&db).unwrap();
+        seed(&scanner, 3);
+        ui.set_busy_timeout(Duration::from_millis(20)).unwrap();
+
+        // The scanner holds the write lock, so the UI's clear gives up after the timeout.
+        scanner.connection().execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(ui.clear_library().is_err());
+        scanner.connection().execute_batch("COMMIT").unwrap();
+
+        // Nothing was left open: the UI sees the scanner's data and can clear it now.
+        assert!(ui.connection().is_autocommit(), "no transaction left open");
+        assert_eq!(ui.library_counts().unwrap().1, 3);
+        ui.clear_library().unwrap();
+        assert_eq!(scanner.library_counts().unwrap().1, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
