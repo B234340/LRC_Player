@@ -414,6 +414,14 @@ impl GuiApp {
         }
         // Auto-EQ curves named in the config (small text files; missing ones are skipped).
         gui.reload_auto_eq_curves();
+        // Settings / state / playlists files that could not be read were moved aside: say so.
+        if opts.persist {
+            let tr = gui.tr();
+            for kept in lrc_player_shared::recovery::take_quarantined() {
+                let name = kept.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                gui.toast_warning(tr.f("toast.data_file_unreadable", &[&name]));
+            }
+        }
         gui
     }
 
