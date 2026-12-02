@@ -109,7 +109,9 @@ impl GuiApp {
             Vec::new()
         };
         self.library_watch.set_roots(&roots, ctx);
-        let changed_on_disk = self.library_watch.poll(now);
+        // Changes seen during a scan wait for it to finish (they stay queued), so a
+        // watched change never cancels a scan the user started.
+        let changed_on_disk = !self.scanning && self.library_watch.poll(now);
         if !enabled {
             self.startup_sync_at = None;
             return;
