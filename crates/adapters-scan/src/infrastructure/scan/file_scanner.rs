@@ -10,15 +10,31 @@ const LRC_EXTENSIONS: &[&str] = &["lrc", "LRC"];
 #[derive(Default)]
 pub struct FileScanner;
 
+/// Result of walking one root.
+#[derive(Debug, Default)]
+pub struct Enumeration {
+    /// Supported (audio and lyrics) files found.
+    pub files: Vec<PathBuf>,
+    /// Folders whose contents could not be listed, including a root that does not exist.
+    pub unreadable: Vec<PathBuf>,
+}
+
 impl FileScanner {
     pub fn new() -> Self {
         Self
     }
 
     pub fn enumerate_paths(&self, path: &Path, excludes: &[PathBuf]) -> Vec<PathBuf> {
-        let mut results = Vec::new();
-        self.collect_paths(path, &mut results, true, excludes);
-        results
+        self.enumerate_checked(path, excludes).files
+    }
+
+    /// Like [`Self::enumerate_paths`], but also reports the folders that could not be read
+    /// (the root itself when it is missing), so their previously found files are not
+    /// mistaken for deleted ones.
+    pub fn enumerate_checked(&self, path: &Path, excludes: &[PathBuf]) -> Enumeration {
+        let mut out = Enumeration::default();
+        self.collect_paths(path, &mut out, true, excludes);
+        out
     }
 
     pub fn is_audio_file(&self, path: &Path) -> bool {
@@ -65,14 +81,22 @@ impl FileScanner {
         }
     }
 
-    fn collect_paths(&self, path: &Path, results: &mut Vec<PathBuf>, is_root: bool, excludes: &[PathBuf]) {
+    fn collect_paths(&self, path: &Path, out: &mut Enumeration, is_root: bool, excludes: &[PathBuf]) {
         if self.is_excluded(path, excludes) {
             return;
         }
 
-        let metadata = match fs::symlink_metadata(path) {
+        // A root may itself be a symlink (e.g. ~/Music -> /data/music); links below it are
+        // skipped so a loop can never be followed.
+        let metadata = if is_root { fs::metadata(path) } else { fs::symlink_metadata(path) };
+        let metadata = match metadata {
             Ok(m) => m,
-            Err(_) => return,
+            Err(_) => {
+                if is_root {
+                    out.unreadable.push(path.to_path_buf());
+                }
+                return;
+            }
         };
 
         if metadata.file_type().is_symlink() {
@@ -81,7 +105,7 @@ impl FileScanner {
 
         if metadata.is_file() {
             if self.is_supported_file(path) && (is_root || !self.is_hidden(path)) {
-                results.push(path.to_path_buf());
+                out.files.push(path.to_path_buf());
             }
             return;
         }
@@ -93,12 +117,21 @@ impl FileScanner {
 
             let read_dir = match fs::read_dir(path) {
                 Ok(rd) => rd,
-                Err(_) => return,
+                Err(_) => {
+                    out.unreadable.push(path.to_path_buf());
+                    return;
+                }
             };
 
-            for entry in read_dir.flatten() {
-                let child_path = entry.path();
-                self.collect_paths(&child_path, results, false, excludes);
+            for entry in read_dir {
+                match entry {
+                    Ok(entry) => self.collect_paths(&entry.path(), out, false, excludes),
+                    // The listing broke off part-way: what was not listed is unknown.
+                    Err(_) => {
+                        out.unreadable.push(path.to_path_buf());
+                        break;
+                    }
+                }
             }
         }
     }

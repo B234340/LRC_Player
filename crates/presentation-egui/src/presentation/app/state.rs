@@ -339,6 +339,10 @@ impl GuiApp {
             last_scan_status: state.last_scan_status.clone(),
             scan_counts: (state.scan_scanned, state.scan_parsed, state.scan_registered),
             scanning: false,
+            scan_quiet: false,
+            startup_sync_at: (opts.persist && cfg.auto_sync_library && !(state.scan_targets.is_empty() && state.scan_lrc_targets.is_empty()))
+                .then(|| std::time::Instant::now() + super::scan::STARTUP_SYNC_DELAY),
+            library_watch: super::library_watch::LibraryWatcher::new(),
             favorite_directories: state.favorite_directories.clone(),
             artist_view_mode: state.artist_view_mode,
 

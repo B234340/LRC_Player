@@ -26,6 +26,7 @@ pub(crate) mod desktop_lyrics;
 mod dispatch;
 mod drop;
 pub(crate) mod library_index;
+mod library_watch;
 mod loudness;
 mod lyric_align;
 mod lyric_batch;
@@ -279,6 +280,12 @@ pub struct GuiApp {
     pub(crate) last_scan_status: Option<String>,
     pub(crate) scan_counts: (Option<u64>, Option<u64>, Option<u64>),
     pub(crate) scanning: bool,
+    /// The running scan was started by the app itself (startup, folder watch, folder
+    /// settings): no "scan completed" toast.
+    pub(crate) scan_quiet: bool,
+    /// When to run the startup scan (a moment after launch, once the scan server is up).
+    pub(crate) startup_sync_at: Option<std::time::Instant>,
+    pub(crate) library_watch: library_watch::LibraryWatcher,
     /// Persisted for older builds (no longer shown).
     pub(crate) favorite_directories: Vec<String>,
     pub(crate) artist_view_mode: ArtistViewMode,
@@ -419,6 +426,7 @@ impl App for GuiApp {
         self.poll_fonts(ctx);
         crate::presentation::ui::theme::sync(ctx, self.ui.theme, self.ui.accent);
         self.poll_scan_status();
+        self.poll_library_sync(ctx);
         self.poll_engine();
         self.poll_track_info();
         self.poll_library();

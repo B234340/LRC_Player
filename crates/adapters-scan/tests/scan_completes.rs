@@ -10,7 +10,7 @@ use tokio::sync::broadcast::error::RecvError;
 async fn run_scan(root: &std::path::Path, db: &std::path::Path) -> Vec<Progress> {
     let worker = ScanWorker::new_with_db_path(Some(db.to_path_buf()));
     let handle = worker
-        .start_scan(vec![root.to_path_buf()], ScanOptions { fast: false, excludes: vec![] })
+        .start_scan(vec![root.to_path_buf()], ScanOptions::default())
         .await
         .unwrap();
     let mut rx = worker.subscribe_progress(&handle);
@@ -78,7 +78,7 @@ async fn large_scan_finishes_even_when_the_receiver_lags() {
 async fn empty_path_list_finishes_immediately() {
     let dir = tempfile::tempdir().unwrap();
     let worker = ScanWorker::new_with_db_path(Some(dir.path().join("meta.db")));
-    let handle = worker.start_scan(vec![], ScanOptions { fast: false, excludes: vec![] }).await.unwrap();
+    let handle = worker.start_scan(vec![], ScanOptions::default()).await.unwrap();
     let mut rx = worker.subscribe_progress(&handle);
     let closed = tokio::time::timeout(Duration::from_secs(5), async {
         loop {

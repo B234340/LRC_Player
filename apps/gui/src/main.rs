@@ -11,6 +11,8 @@ use lrc_player::infrastructure::scan::{ScanCoordinator, ScanOptions};
 use lrc_player::infrastructure::scan::ScanHandle;
 use lrc_player::shared::ipc as ipc_mod;
 use std::process;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use tokio::runtime::Builder;
 use tokio::sync::mpsc;
@@ -21,11 +23,10 @@ fn update_scan_status(
     scanned: Option<u64>,
     parsed: Option<u64>,
     registered: Option<u64>,
-) -> anyhow::Result<()> {
+) {
     // Delivered in-process to the GUI (which persists the last status with its own state);
     // no more read-modify-write of state.json racing with the GUI's saves.
     scan_status::publish(status, scanned, parsed, registered);
-    Ok(())
 }
 
 /// Log level: `RUST_LOG` (a plain level such as `debug`) wins, otherwise the configured one.
@@ -57,42 +58,37 @@ fn main() -> Result<()> {
                 let (tx, mut rx) = mpsc::channel::<ipc_mod::ScanRequest>(8);
                 ipc_mod::start_server(&socket, tx).await?;
 
-                let mut current_handle: Option<ScanHandle> = None;
+                // The running scan: its handle, the task relaying its progress, and a flag
+                // that silences that task when a newer request replaced the scan.
+                let mut current: Option<(ScanHandle, tokio::task::JoinHandle<()>, Arc<AtomicBool>)> = None;
                 while let Some(req) = rx.recv().await {
                     if req.cancel {
                         tracing::info!("IPC scan cancel request received");
-                        if let Some(handle) = current_handle.as_ref() {
-                            match coordinator.cancel_scan(handle).await {
-                                Ok(_) => {
-                                    let _ = update_scan_status(
-                                        "Scan cancellation requested",
-                                        None,
-                                        None,
-                                        None,
-                                    );
-                                }
+                        match current.as_ref().filter(|(_, task, _)| !task.is_finished()) {
+                            Some((handle, _, _)) => match coordinator.cancel_scan(handle).await {
+                                Ok(_) => update_scan_status("Scan cancellation requested", None, None, None),
                                 Err(e) => {
                                     tracing::error!("failed to cancel scan: {}", e);
-                                    let _ = update_scan_status(
-                                        &format!("Cancel failed: {}", e),
-                                        None,
-                                        None,
-                                        None,
-                                    );
+                                    update_scan_status(&format!("Cancel failed: {}", e), None, None, None)
                                 }
-                            }
-                        } else {
-                            let _ = update_scan_status(
-                                "No active scan to cancel",
-                                None,
-                                None,
-                                None,
-                            );
+                            },
+                            None => update_scan_status("No active scan to cancel", None, None, None),
                         }
                         continue;
                     }
 
-                    tracing::info!("IPC scan request received: {:?}", req.paths);
+                    // One scan at a time: a newer request (folders changed, a change on disk)
+                    // replaces the running one. Two scans at once would each remove what the
+                    // other added. Incremental scans make the restart cheap.
+                    if let Some((handle, task, superseded)) = current.take() {
+                        if !task.is_finished() {
+                            superseded.store(true, Ordering::SeqCst);
+                            let _ = coordinator.cancel_scan(&handle).await;
+                            let _ = task.await;
+                        }
+                    }
+
+                    tracing::info!("IPC scan request received: {:?} (full library: {})", req.paths, req.full_library);
                     let mut all_scan_paths = req.paths;
                     all_scan_paths.extend(req.lrc_paths);
                     let paths: Vec<_> = all_scan_paths
@@ -101,45 +97,50 @@ fn main() -> Result<()> {
                         .collect();
                     let excludes: Vec<_> = req.excludes.into_iter().map(std::path::PathBuf::from).collect();
                     let opts = ScanOptions {
-                        fast: false,
                         excludes,
+                        prune_outside_roots: req.full_library,
+                        ..Default::default()
                     };
                     match coordinator.start_scan(paths, opts).await {
                         Ok(handle) => {
-                            current_handle = Some(handle.clone());
-                            let _ = update_scan_status("Scan started", Some(0), Some(0), Some(0));
+                            update_scan_status("Scan started", Some(0), Some(0), Some(0));
                             let mut progress_rx = coordinator.subscribe_progress(&handle);
-                            tokio::spawn(async move {
+                            let superseded = Arc::new(AtomicBool::new(false));
+                            let quiet = superseded.clone();
+                            let task = tokio::spawn(async move {
                                 // The channel closes when the job has finished and committed its
                                 // results. A lagging receiver only missed intermediate counts.
+                                let mut changed = 0;
                                 loop {
                                     let progress = match progress_rx.recv().await {
                                         Ok(progress) => progress,
                                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                                     };
+                                    changed = progress.changed;
+                                    if quiet.load(Ordering::SeqCst) {
+                                        continue;
+                                    }
                                     let status = format!(
                                         "Scan progress: scanned={} parsed={} registered={}",
                                         progress.scanned, progress.parsed, progress.registered
                                     );
-                                    let _ = update_scan_status(
+                                    update_scan_status(
                                         &status,
                                         Some(progress.scanned),
                                         Some(progress.parsed),
                                         Some(progress.registered),
                                     );
                                 }
-                                let _ = update_scan_status("Scan completed", None, None, None);
+                                if !quiet.load(Ordering::SeqCst) {
+                                    update_scan_status(&format!("Scan completed: changed={changed}"), None, None, None);
+                                }
                             });
+                            current = Some((handle, task, superseded));
                         }
                         Err(e) => {
                             tracing::error!("failed to start scan: {}", e);
-                            let _ = update_scan_status(
-                                &format!("Scan failed: {}", e),
-                                None,
-                                None,
-                                None,
-                            );
+                            update_scan_status(&format!("Scan failed: {}", e), None, None, None);
                         }
                     }
                 }
