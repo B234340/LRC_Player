@@ -493,7 +493,8 @@ impl GuiApp {
         self.state_dirty = true;
     }
 
-    /// Serializes the state now and queues it on the background saver (no disk I/O here).
+    /// Snapshots the state and queues it on the background saver (serialized and written
+    /// there; no JSON or disk I/O on this thread).
     pub(crate) fn submit_state_now(&mut self) {
         self.state_dirty = false;
         self.state_last_submit = Some(Instant::now());
@@ -503,7 +504,7 @@ impl GuiApp {
         let state = self.build_state_dto();
         match &self.state_saver {
             Some(saver) => {
-                if let Err(err) = saver.save(&state) {
+                if let Err(err) = saver.submit(state) {
                     tracing::warn!("state save failed: {err:#}");
                 }
             }

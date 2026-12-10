@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 anyhow = "1.0"
 rand = "0.8"
+crossbeam-channel = "0.5"
 symphonia = { version = "0.5", features = ["mp3", "aac", "isomp4", "alac", "aiff", "caf", "opt-simd"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "io-util"] }
 lrc_player_adapters_persistence = { path = "../adapters-persistence" }

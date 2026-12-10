@@ -1,22 +1,34 @@
 use lrc_player_domain::services::compute_partial_hash;
 use lrc_player_adapters_lyrics::infrastructure::lyrics::Lyrics;
-use lrc_player_adapters_persistence::persistence::{FileStamp, MetaCache, ScanSync};
+use lrc_player_adapters_persistence::persistence::{FileStamp, MetaCache, ScanSync, ScanWrite};
 use crate::infrastructure::scan::file_scanner::FileScanner;
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::{MetadataOptions, StandardTagKey, Tag};
+use symphonia::core::probe::Hint;
 use symphonia::default::get_probe;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
 
 /// Progress updates are sent at most this often (plus once at the end).
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The DB thread commits its pending rows in one transaction once this many have arrived...
+const COMMIT_ROWS: usize = 512;
+/// ...or this long after the first of them, so the library fills in while a scan runs.
+const COMMIT_AFTER: Duration = Duration::from_secs(1);
+/// Queued DB commands (one per track) before a scan job waits for the DB thread.
+const DB_QUEUE: usize = 1024;
+/// Threads reading audio files (hash + tags). More only add seeks on a spinning disk; on an
+/// SSD the tag probe is CPU-bound and four already hide most of the I/O latency.
+const MAX_READERS: usize = 4;
 
 type AudioTagMeta = (
     Option<String>,
@@ -68,52 +80,11 @@ enum WorkerCommand {
 }
 
 enum DBCommand {
-    UpsertFile {
-        path: String,
-        norm_path: String,
-        size: i64,
-        mtime: i64,
-        device: Option<i64>,
-        inode: Option<i64>,
-        stable_key: Option<String>,
-    },
-    UpsertTrack {
-        content_id: String,
-        title: Option<String>,
-        artist: Option<String>,
-        album_artist: Option<String>,
-        composer: Option<String>,
-        album: Option<String>,
-        canonical_location_id: Option<i64>,
-        created_at: i64,
-    },
-    UpsertHash {
-        content_id: String,
-        algo: String,
-        full_hash: Option<String>,
-        partial_hash: Option<String>,
-        computed_at: i64,
-    },
-    UpsertLocation {
-        content_id: String,
-        path: String,
-        device: Option<i64>,
-        inode: Option<i64>,
-        size: i64,
-        mtime: i64,
-        last_seen: i64,
-        preferred: bool,
-        available: bool,
-    },
-    UpsertLyricsLocation {
-        content_id: Option<String>,
-        path: String,
-        size: i64,
-        mtime: i64,
-        last_seen: i64,
-    },
+    /// Rows to write (one track or one lyrics file); committed in batches.
+    Write(Vec<ScanWrite>),
+    /// Commit what is pending now.
     Checkpoint,
-    /// Commit everything staged so far, then acknowledge.
+    /// Commit everything pending, then acknowledge.
     Flush(oneshot::Sender<()>),
 }
 
@@ -122,7 +93,7 @@ enum DBCommand {
 pub struct IoWorkerHandle {
     cmd_tx: mpsc::Sender<WorkerCommand>,
     progress_senders: ProgressSenders,
-    db_tx: mpsc::Sender<DBCommand>,
+    db_tx: crossbeam_channel::Sender<DBCommand>,
     _inner: Arc<Mutex<()>>, // placeholder for possible shared state
 }
 
@@ -169,7 +140,7 @@ impl TagSet {
 /// Tags of `path`, or none when the file cannot be read. symphonia panics on some malformed
 /// files; that must cost one file its tags, not the whole scan (a panic in the job would
 /// leave the scan "running" forever).
-fn extract_audio_tags(path: &PathBuf) -> AudioTagMeta {
+fn extract_audio_tags(path: &Path) -> AudioTagMeta {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| extract_audio_tags_unguarded(path)))
         .unwrap_or_else(|_| {
             log_warn(&format!("reading the tags of {} panicked; skipped", path.display()));
@@ -177,9 +148,7 @@ fn extract_audio_tags(path: &PathBuf) -> AudioTagMeta {
         })
 }
 
-fn extract_audio_tags_unguarded(
-    path: &PathBuf,
-) -> AudioTagMeta {
+fn extract_audio_tags_unguarded(path: &Path) -> AudioTagMeta {
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(_) => return (None, None, None, None, None),
@@ -198,19 +167,20 @@ fn extract_audio_tags_unguarded(
             return (None, None, None, None, None);
         }
     }
+    // Same handle, back to the start (no second open).
+    if file.seek(SeekFrom::Start(0)).is_err() {
+        return (None, None, None, None, None);
+    }
 
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(_) => return (None, None, None, None, None),
-    };
-
+    // The extension lets the probe try the right format first; only tags are read, so no
+    // seek index or gapless information is built.
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let format_opts = FormatOptions { prebuild_seek_index: false, enable_gapless: false, ..Default::default() };
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
-    let mut probe = match get_probe().format(
-        &Default::default(),
-        mss,
-        &FormatOptions::default(),
-        &MetadataOptions::default(),
-    ) {
+    let mut probe = match get_probe().format(&hint, mss, &format_opts, &MetadataOptions::default()) {
         Ok(p) => p,
         Err(_) => return (None, None, None, None, None),
     };
@@ -276,10 +246,10 @@ impl IoWorkerHandle {
     }
 
     pub async fn checkpoint_now(&self) -> Result<()> {
-        let cmd = DBCommand::Checkpoint;
-        self.db_tx
-            .send(cmd)
-            .await
+        // The queue is bounded; never block the async runtime on it.
+        let tx = self.db_tx.clone();
+        tokio::task::spawn_blocking(move || tx.send(DBCommand::Checkpoint))
+            .await?
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
         Ok(())
     }
@@ -289,7 +259,7 @@ pub fn spawn_io_worker(db_path: Option<std::path::PathBuf>) -> IoWorkerHandle {
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<WorkerCommand>(64);
 
     // DB command channel
-    let (db_tx, mut db_rx) = mpsc::channel::<DBCommand>(64);
+    let (db_tx, db_rx) = crossbeam_channel::bounded::<DBCommand>(DB_QUEUE);
 
     // Progress sender map
     let progress_senders: ProgressSenders = Arc::new(StdMutex::new(HashMap::new()));
@@ -298,123 +268,14 @@ pub fn spawn_io_worker(db_path: Option<std::path::PathBuf>) -> IoWorkerHandle {
     let active_jobs: ActiveJobs = Arc::new(StdMutex::new(HashMap::new()));
     let job_db_path = db_path.clone();
 
-    // Spawn DB worker
-    tokio::spawn(async move {
-        // Open MetaCache (in-memory if None). Without it every write below is dropped, so a
-        // failure is retried and reported instead of silently losing the whole scan.
-        let meta = match db_path {
-            Some(p) => open_db_with_retry(&p).await,
-            None => MetaCache::new(":memory:").ok(),
-        };
-
-        // checkpoint policy
-        let mut staged_count: usize = 0;
-        const CHECKPOINT_N: usize = 500;
-        const CHECKPOINT_SEC: u64 = 5;
-
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(CHECKPOINT_SEC));
-
-        loop {
-            tokio::select! {
-                biased;
-                maybe_cmd = db_rx.recv() => {
-                    match maybe_cmd {
-                        Some(db_cmd) => {
-                            let db_cmd = match (db_cmd, meta.as_ref()) {
-                                (DBCommand::Flush(ack), None) => {
-                                    let _ = ack.send(());
-                                    continue;
-                                }
-                                (cmd, _) => cmd,
-                            };
-                            if let Some(m) = meta.as_ref() {
-                                match db_cmd {
-                                    DBCommand::UpsertFile { path, norm_path, size, mtime, device, inode, stable_key } => {
-                                        let _ = m.upsert_file_staging(&path, &norm_path, size, mtime, device, inode, stable_key.as_deref());
-                                        staged_count += 1;
-                                    }
-                                    DBCommand::UpsertTrack {
-                                        content_id,
-                                        title,
-                                        artist,
-                                        album_artist,
-                                        composer,
-                                        album,
-                                        canonical_location_id,
-                                        created_at,
-                                    } => {
-                                        let _ = m.upsert_track_staging(
-                                            &content_id,
-                                            title.as_deref(),
-                                            artist.as_deref(),
-                                            album_artist.as_deref(),
-                                            composer.as_deref(),
-                                            album.as_deref(),
-                                            canonical_location_id,
-                                            created_at,
-                                        );
-                                        staged_count += 1;
-                                    }
-                                    DBCommand::UpsertHash { content_id, algo, full_hash, partial_hash, computed_at } => {
-                                        let _ = m.upsert_hash_staging(&content_id, &algo, full_hash.as_deref(), partial_hash.as_deref(), computed_at);
-                                        staged_count += 1;
-                                    }
-                                    DBCommand::UpsertLocation { content_id, path, device, inode, size, mtime, last_seen, preferred, available } => {
-                                        let _ = m.upsert_location_staging(
-                                            &content_id,
-                                            &path,
-                                            device,
-                                            inode,
-                                            size,
-                                            mtime,
-                                            last_seen,
-                                            preferred,
-                                            available,
-                                        );
-                                        staged_count += 1;
-                                    }
-                                    DBCommand::UpsertLyricsLocation { content_id, path, size, mtime, last_seen } => {
-                                        let _ = m.upsert_lyrics_location(
-                                            content_id.as_deref(),
-                                            &path,
-                                            size,
-                                            mtime,
-                                            last_seen,
-                                        );
-                                        staged_count += 1;
-                                    }
-                                    DBCommand::Checkpoint => {
-                                        let _ = m.checkpoint();
-                                        staged_count = 0;
-                                    }
-                                    DBCommand::Flush(ack) => {
-                                        if let Err(err) = m.checkpoint() {
-                                            log_warn(&format!("scan checkpoint failed: {err:#}"));
-                                        }
-                                        staged_count = 0;
-                                        let _ = ack.send(());
-                                    }
-                                }
-                                if staged_count >= CHECKPOINT_N {
-                                    let _ = m.checkpoint();
-                                    staged_count = 0;
-                                }
-                            }
-                        }
-                        None => break, // channel closed
-                    }
-                }
-                _ = interval.tick() => {
-                    if staged_count > 0 {
-                        if let Some(m) = meta.as_ref() {
-                            let _ = m.checkpoint();
-                            staged_count = 0;
-                        }
-                    }
-                }
-            }
-        }
-    });
+    // DB thread: SQLite calls block, so they get their own OS thread instead of a runtime
+    // worker. It exits when every sender is gone.
+    let spawned = std::thread::Builder::new()
+        .name("scan-db".into())
+        .spawn(move || run_db_thread(db_path, db_rx));
+    if let Err(err) = spawned {
+        log_warn(&format!("cannot start the scan database thread: {err}"));
+    }
 
     let jobs = active_jobs.clone();
     let progress_senders_clone = progress_senders.clone();
@@ -475,19 +336,78 @@ fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Opens the library database, retrying a few times: another connection may hold a lock
 /// while it creates the schema.
-async fn open_db_with_retry(path: &Path) -> Option<MetaCache> {
+fn open_db_with_retry(path: &Path) -> Option<MetaCache> {
     let mut last_err = None;
     for attempt in 0..10u64 {
         match MetaCache::new(path) {
             Ok(db) => return Some(db),
             Err(err) => last_err = Some(err),
         }
-        tokio::time::sleep(Duration::from_millis(50 * (attempt + 1))).await;
+        std::thread::sleep(Duration::from_millis(50 * (attempt + 1)));
     }
     if let Some(err) = last_err {
         log_warn(&format!("cannot open the library database {}: {err:#}", path.display()));
     }
     None
+}
+
+/// The DB thread: collects scan rows and commits them in batches of [`COMMIT_ROWS`] (or
+/// [`COMMIT_AFTER`] after the first pending row), each batch one transaction.
+fn run_db_thread(db_path: Option<PathBuf>, rx: crossbeam_channel::Receiver<DBCommand>) {
+    // Without a database every write is dropped, so a failure to open is retried and
+    // reported instead of silently losing the whole scan.
+    let meta = match db_path {
+        Some(p) => open_db_with_retry(&p),
+        None => MetaCache::new(":memory:").ok(),
+    };
+    // Rows a previous version left in the staging tables (it crashed mid-scan).
+    if let Some(m) = meta.as_ref() {
+        if let Err(err) = m.checkpoint() {
+            log_warn(&format!("moving staged scan rows failed: {err:#}"));
+        }
+    }
+    let mut pending: Vec<ScanWrite> = Vec::with_capacity(COMMIT_ROWS * 4);
+    let mut first_pending: Option<Instant> = None;
+    let commit = |pending: &mut Vec<ScanWrite>, first: &mut Option<Instant>| {
+        *first = None;
+        if let Some(m) = meta.as_ref() {
+            if let Err(err) = m.apply_scan_batch(pending) {
+                log_warn(&format!("writing {} scan rows failed: {err:#}", pending.len()));
+            }
+        }
+        pending.clear();
+    };
+    loop {
+        let cmd = match first_pending {
+            Some(t) => match rx.recv_timeout(COMMIT_AFTER.saturating_sub(t.elapsed())) {
+                Ok(cmd) => cmd,
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                    commit(&mut pending, &mut first_pending);
+                    continue;
+                }
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            },
+            None => match rx.recv() {
+                Ok(cmd) => cmd,
+                Err(_) => break,
+            },
+        };
+        match cmd {
+            DBCommand::Write(rows) => {
+                pending.extend(rows);
+                first_pending.get_or_insert_with(Instant::now);
+                if pending.len() >= COMMIT_ROWS {
+                    commit(&mut pending, &mut first_pending);
+                }
+            }
+            DBCommand::Checkpoint => commit(&mut pending, &mut first_pending),
+            DBCommand::Flush(ack) => {
+                commit(&mut pending, &mut first_pending);
+                let _ = ack.send(());
+            }
+        }
+    }
+    commit(&mut pending, &mut first_pending);
 }
 
 fn log_warn(msg: &str) {
@@ -571,6 +491,46 @@ impl TrackIndex {
     }
 }
 
+/// What reading one audio file found (on a reader thread).
+enum AudioRead {
+    /// Gone or not statable: not counted.
+    Missing,
+    /// Size and mtime match the library: nothing to write.
+    Unchanged,
+    /// Could not be hashed: only its file record is written.
+    Unreadable(Vec<ScanWrite>),
+    /// Read: the rows of the track.
+    Read(Vec<ScanWrite>),
+}
+
+/// Stat, hash and tags of one audio file. Pure apart from reading the file, so files are read
+/// in parallel.
+fn read_audio(file: &Path, known: &HashMap<String, FileStamp>) -> AudioRead {
+    let Some((size, mtime)) = size_and_mtime(file) else { return AudioRead::Missing };
+    let path = file.to_string_lossy().into_owned();
+    if known.get(&path) == Some(&(size, mtime)) {
+        return AudioRead::Unchanged;
+    }
+    let now = unix_now();
+    let stable_key = compute_partial_hash(file, 16).ok();
+    let file_row = ScanWrite::File {
+        path: path.clone(),
+        norm_path: path.clone(),
+        size,
+        mtime,
+        stable_key: stable_key.clone(),
+        parsed_at: now,
+    };
+    let Some(partial) = stable_key else { return AudioRead::Unreadable(vec![file_row]) };
+    let (title, artist, album_artist, composer, album) = extract_audio_tags(file);
+    AudioRead::Read(vec![
+        file_row,
+        ScanWrite::Track { content_id: path.clone(), title, artist, album_artist, composer, album, created_at: now },
+        ScanWrite::Location { content_id: path.clone(), path: path.clone(), size, mtime, last_seen: now },
+        ScanWrite::Hash { content_id: path, algo: "blake3-partial".to_string(), partial_hash: Some(partial), computed_at: now },
+    ])
+}
+
 /// One scan job, run on a blocking thread.
 struct ScanJob {
     id: u64,
@@ -584,7 +544,7 @@ struct ScanJob {
     cancel_rx: oneshot::Receiver<()>,
     cancelled: bool,
     sender: broadcast::Sender<Progress>,
-    db_tx: mpsc::Sender<DBCommand>,
+    db_tx: crossbeam_channel::Sender<DBCommand>,
     db_path: Option<PathBuf>,
     progress_senders: ProgressSenders,
     jobs: ActiveJobs,
@@ -598,14 +558,14 @@ impl ScanJob {
         self.cancelled
     }
 
-    fn db(&self, cmd: DBCommand) {
-        let _ = self.db_tx.blocking_send(cmd);
+    fn db(&self, rows: Vec<ScanWrite>) {
+        let _ = self.db_tx.send(DBCommand::Write(rows));
     }
 
     /// Commits everything staged so far and waits until the DB worker has done it.
     fn flush(&self) {
         let (ack_tx, ack_rx) = oneshot::channel();
-        if self.db_tx.blocking_send(DBCommand::Flush(ack_tx)).is_ok() {
+        if self.db_tx.send(DBCommand::Flush(ack_tx)).is_ok() {
             let _ = ack_rx.blocking_recv();
         }
     }
@@ -621,7 +581,16 @@ impl ScanJob {
             }
         };
 
-        if let Some(db) = self.db_path.as_ref().and_then(|p| MetaCache::new(p).ok()) {
+        // One connection for the job's reads and the final sync (the DB thread has its own
+        // for the writes).
+        let db = self.db_path.as_ref().and_then(|p| match MetaCache::new(p) {
+            Ok(db) => Some(db),
+            Err(err) => {
+                log_warn(&format!("cannot open the library database: {err:#}"));
+                None
+            }
+        });
+        if let Some(db) = db.as_ref() {
             self.known_audio = db.known_audio_stamps().unwrap_or_default();
             self.known_lyrics = db.known_lyrics_stamps().unwrap_or_default();
         }
@@ -650,19 +619,56 @@ impl ScanJob {
         // Files that exist keep their library entry even when they cannot be read this time.
         let mut seen: HashSet<String> = audio.iter().map(|f| f.to_string_lossy().into_owned()).collect();
 
-        // 2. Audio files: stable key + tags, staged into the database.
-        for file in &audio {
-            if self.is_cancelled() {
-                break;
-            }
-            self.register_audio(file, &mut counts);
-            emit(&counts, &mut last_emit, &self.sender, false);
+        // 2. Audio files: stable key + tags, read in parallel and written by the DB thread.
+        if !self.is_cancelled() {
+            let known = std::mem::take(&mut self.known_audio);
+            let readers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, MAX_READERS).min(audio.len().max(1));
+            let next = AtomicUsize::new(0);
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<AudioRead>(256);
+                for _ in 0..readers {
+                    let tx = tx.clone();
+                    let (audio, known, next, stop) = (&audio, &known, &next, &stop);
+                    scope.spawn(move || {
+                        while !stop.load(Ordering::Relaxed) {
+                            let Some(file) = audio.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                            if tx.send(read_audio(file, known)).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+                drop(tx);
+                for read in rx {
+                    if self.is_cancelled() {
+                        // Readers stop at their next file; dropping `rx` unblocks their send.
+                        stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    match read {
+                        AudioRead::Missing => {}
+                        AudioRead::Unchanged => {
+                            counts.parsed += 1;
+                            counts.registered += 1;
+                        }
+                        AudioRead::Unreadable(rows) => self.db(rows),
+                        AudioRead::Read(rows) => {
+                            self.db(rows);
+                            counts.parsed += 1;
+                            counts.changed += 1;
+                            counts.registered += 1;
+                        }
+                    }
+                    emit(&counts, &mut last_emit, &self.sender, false);
+                }
+            });
         }
 
         // 3. Lyrics files, after the tracks are committed so they can be associated.
         if !lyrics.is_empty() && !self.is_cancelled() {
             self.flush();
-            let tracks = self.db_path.as_ref().and_then(|p| MetaCache::new(p).ok()).map(|db| TrackIndex::load(&db)).unwrap_or_default();
+            let tracks = db.as_ref().map(TrackIndex::load).unwrap_or_default();
             for file in &lyrics {
                 if self.is_cancelled() {
                     break;
@@ -677,14 +683,7 @@ impl ScanJob {
         // 4. Commit; then, if the whole walk finished, drop what is no longer on disk.
         self.flush();
         if !self.is_cancelled() {
-            let db = self.db_path.as_ref().and_then(|p| match MetaCache::new(p) {
-                Ok(db) => Some(db),
-                Err(err) => {
-                    log_warn(&format!("cannot open the library database to remove missing files: {err:#}"));
-                    None
-                }
-            });
-            if let Some(db) = db {
+            if let Some(db) = db.as_ref() {
                 let sync = ScanSync {
                     roots: &self.paths,
                     unreachable: &unreadable,
@@ -702,61 +701,6 @@ impl ScanJob {
         emit(&counts, &mut last_emit, &self.sender, true);
         lock(&self.progress_senders).remove(&self.id);
         lock(&self.jobs).remove(&self.id);
-    }
-
-    fn register_audio(&self, file: &Path, counts: &mut Progress) {
-        let Some((size, mtime)) = size_and_mtime(file) else { return };
-        let path = file.to_string_lossy().to_string();
-        if self.known_audio.get(&path) == Some(&(size, mtime)) {
-            counts.parsed += 1;
-            counts.registered += 1;
-            return;
-        }
-        let stable_key = compute_partial_hash(file, 16).ok();
-        self.db(DBCommand::UpsertFile {
-            path: path.clone(),
-            norm_path: path.clone(),
-            size,
-            mtime,
-            device: None,
-            inode: None,
-            stable_key: stable_key.clone(),
-        });
-        let Some(partial) = stable_key else { return };
-        counts.parsed += 1;
-
-        let (title, artist, album_artist, composer, album) = extract_audio_tags(&file.to_path_buf());
-        let now = unix_now();
-        self.db(DBCommand::UpsertTrack {
-            content_id: path.clone(),
-            title,
-            artist,
-            album_artist,
-            composer,
-            album,
-            canonical_location_id: None,
-            created_at: now,
-        });
-        counts.changed += 1;
-        self.db(DBCommand::UpsertLocation {
-            content_id: path.clone(),
-            path: path.clone(),
-            device: None,
-            inode: None,
-            size,
-            mtime,
-            last_seen: now,
-            preferred: false,
-            available: true,
-        });
-        self.db(DBCommand::UpsertHash {
-            content_id: path,
-            algo: "blake3-partial".to_string(),
-            full_hash: None,
-            partial_hash: Some(partial),
-            computed_at: now,
-        });
-        counts.registered += 1;
     }
 
     /// Returns whether the file is (still) a lyrics entry of the library.
@@ -780,13 +724,7 @@ impl ScanJob {
         }
         counts.parsed += 1;
         let content_id = tracks.find(file);
-        self.db(DBCommand::UpsertLyricsLocation {
-            content_id,
-            path,
-            size,
-            mtime,
-            last_seen: unix_now(),
-        });
+        self.db(vec![ScanWrite::Lyrics { content_id, path, size, mtime, last_seen: unix_now() }]);
         counts.registered += 1;
         counts.changed += 1;
         true

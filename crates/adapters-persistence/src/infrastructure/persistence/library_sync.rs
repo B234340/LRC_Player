@@ -115,7 +115,7 @@ impl MetaCache {
     pub fn sync_after_scan(&self, sync: &ScanSync<'_>) -> anyhow::Result<SyncStats> {
         let conn = self.connection();
         let decide = |table: &str| -> anyhow::Result<(Vec<String>, Vec<String>)> {
-            let mut stmt = conn.prepare(&format!("SELECT path, COALESCE(available, 1) FROM {table}"))?;
+            let mut stmt = conn.prepare_cached(&format!("SELECT path, COALESCE(available, 1) FROM {table}"))?;
             let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))?;
             let (mut remove, mut hide) = (Vec::new(), Vec::new());
             for row in rows {
@@ -134,6 +134,12 @@ impl MetaCache {
             removed: loc_remove.len() + lrc_remove.len(),
             hidden: loc_hide.len() + lrc_hide.len(),
         };
+        // Nothing removed or hidden: no orphans can have appeared either (they come only from
+        // removed locations), so skip the write transaction. A commit would also bump
+        // `PRAGMA data_version` and make every reader reload the library for nothing.
+        if stats.changed() == 0 {
+            return Ok(stats);
+        }
 
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> anyhow::Result<()> {
@@ -143,7 +149,7 @@ impl MetaCache {
                 ("lyrics", &lrc_remove, "DELETE FROM lyrics WHERE path = ?1"),
                 ("lyrics", &lrc_hide, "UPDATE lyrics SET available = 0 WHERE path = ?1"),
             ] {
-                let mut stmt = conn.prepare(sql).with_context(|| format!("syncing {table}"))?;
+                let mut stmt = conn.prepare_cached(sql).with_context(|| format!("syncing {table}"))?;
                 for p in paths {
                     stmt.execute(params![p])?;
                 }
@@ -160,8 +166,6 @@ impl MetaCache {
                      AND content_id NOT IN (SELECT content_id FROM sync_live);
                  DELETE FROM hashes WHERE content_id IS NULL
                      OR content_id NOT IN (SELECT content_id FROM sync_live);
-                 DELETE FROM hashes WHERE id NOT IN
-                     (SELECT MAX(id) FROM hashes GROUP BY content_id, algo);
                  DELETE FROM tracks WHERE content_id NOT IN (SELECT content_id FROM sync_live);
                  DELETE FROM files WHERE path NOT IN (SELECT path FROM locations);
                  DELETE FROM sync_live;",
@@ -192,10 +196,7 @@ mod tests {
         )
         .unwrap();
         c.execute("INSERT INTO files (path, norm_path, size, mtime) VALUES (?1, ?1, 10, 20)", params![path]).unwrap();
-        for _ in 0..2 {
-            c.execute("INSERT INTO hashes (content_id, algo, partial_hash) VALUES (?1, 'p', 'h')", params![path])
-                .unwrap();
-        }
+        c.execute("INSERT INTO hashes (content_id, algo, partial_hash) VALUES (?1, 'p', 'h')", params![path]).unwrap();
     }
 
     fn add_lyrics(db: &MetaCache, path: &str, track: Option<&str>) {
@@ -231,7 +232,7 @@ mod tests {
         assert_eq!(library_paths(&db), ["/m/a.flac"]);
         assert_eq!(count(&db, "SELECT count(*) FROM tracks"), 1);
         assert_eq!(count(&db, "SELECT count(*) FROM files"), 1);
-        // Hashes of the removed track are gone and duplicates of the kept one collapsed.
+        // Hashes of the removed track are gone.
         assert_eq!(count(&db, "SELECT count(*) FROM hashes"), 1);
         // The surviving lyrics lost their (deleted) track and can be re-associated.
         assert_eq!(count(&db, "SELECT count(*) FROM lyrics WHERE content_id IS NULL"), 1);
@@ -282,6 +283,20 @@ mod tests {
         assert_eq!(count(&db, "SELECT count(*) FROM tracks"), 3, "hidden tracks keep their tags");
         // Already hidden rows are not counted again.
         assert_eq!(db.sync_after_scan(&sync).unwrap().changed(), 0);
+    }
+
+    #[test]
+    fn a_scan_that_changes_nothing_does_not_write() {
+        let path = tempfile::tempdir().unwrap();
+        let db = MetaCache::new(path.path().join("library.db")).unwrap();
+        add_track(&db, "/m/a.flac");
+        let reader = MetaCache::new(path.path().join("library.db")).unwrap();
+        let before = reader.data_version().unwrap();
+        let seen: HashSet<String> = ["/m/a.flac".to_string()].into();
+        let roots = [p("/m")];
+        let sync = ScanSync { roots: &roots, unreachable: &[], seen: &seen, prune_outside_roots: true };
+        assert_eq!(db.sync_after_scan(&sync).unwrap().changed(), 0);
+        assert_eq!(reader.data_version().unwrap(), before, "no commit, so readers need not reload");
     }
 
     #[test]
