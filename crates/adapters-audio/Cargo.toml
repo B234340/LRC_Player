@@ -29,3 +29,16 @@ libc = "0.2"
 # hints without opening every PCM (cpal's enumeration opens each device to build it).
 [target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd"))'.dependencies]
 alsa = "0.9"
+
+[features]
+# Exposes `audio::engine::bench_support` (crate-private renderer / filter chain) to the
+# benchmarks. Not for application code.
+bench-internals = []
+
+[dev-dependencies]
+criterion = "0.4"
+
+[[bench]]
+name = "bench_dsp_autoeq"
+harness = false
+required-features = ["bench-internals"]

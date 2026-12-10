@@ -59,3 +59,13 @@ tempfile = "3"
 criterion = "0.4"
 # Headless rendering of the `presentation::ui` component gallery (screenshots via wgpu/lavapipe).
 egui_kittest = { version = "0.35", features = ["wgpu", "snapshot"] }
+
+[features]
+# Exposes `presentation::app::library_bench` (crate-private library index) to the
+# benchmarks. Not for application code.
+bench-internals = []
+
+[[bench]]
+name = "ten_k_tracks"
+harness = false
+required-features = ["bench-internals"]

@@ -698,6 +698,71 @@ impl LibraryIndex {
     }
 }
 
+/// Driver for `benches/` only (feature `bench-internals`; not part of the API): preparing a
+/// loaded library (worker thread) and re-indexing it (UI thread, on every load and every batch
+/// of track details).
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench_support {
+    use super::*;
+    use crate::presentation::ui::views::search::RowKeys;
+
+    /// Rows as the worker hands them to the UI thread (keys already built).
+    pub struct Prepared(LoadedRows);
+
+    /// What the worker does after reading the rows from the database: convert them and build
+    /// their search / collation keys.
+    pub fn prepare(rows: Vec<LibraryTrackRow>) -> Prepared {
+        Prepared(LoadedRows::new(rows))
+    }
+
+    pub struct LibraryBench {
+        index: LibraryIndex,
+    }
+
+    impl Default for LibraryBench {
+        fn default() -> Self {
+            Self { index: LibraryIndex::new(egui::Context::default(), false) }
+        }
+    }
+
+    impl LibraryBench {
+        /// Takes prepared rows as `LibraryIndex::poll` does for a finished load (in database
+        /// order, not yet indexed).
+        pub fn set_loaded(&mut self, prepared: Prepared) {
+            let LoadedRows { rows, owners, owner_tagged, keys, owner_sort } = prepared.0;
+            let ix = &mut self.index;
+            ix.rows = Arc::new(rows);
+            ix.owners = owners;
+            ix.owner_tagged = owner_tagged;
+            ix.keys = Arc::new(keys);
+            ix.owner_sort = owner_sort;
+        }
+
+        /// The UI-thread part of `LibraryIndex::poll`: default order, lookups, albums and
+        /// artists.
+        pub fn reindex(&mut self) {
+            self.index.reindex();
+        }
+
+        pub fn rows(&self) -> &Arc<Vec<TrackRow>> {
+            &self.index.rows
+        }
+
+        pub fn keys(&self) -> &Arc<Vec<RowKeys>> {
+            &self.index.keys
+        }
+
+        pub fn album_count(&self) -> usize {
+            self.index.albums.len()
+        }
+
+        pub fn artist_count(&self) -> usize {
+            self.index.artists.len()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
