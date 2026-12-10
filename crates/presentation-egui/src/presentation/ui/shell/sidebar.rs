@@ -12,6 +12,7 @@ use crate::presentation::ui::{
     icons::{icon_button, paint_icon, Icon},
     theme::{self, metrics, Palette},
     views::track_table::TrackDragPayload,
+    widgets::stepped_spinner,
 };
 
 /// One playlist entry shown under the navigation.
@@ -259,7 +260,7 @@ pub fn sidebar(ui: &mut Ui, props: &SidebarProps<'_>, state: &mut SidebarState) 
         bottom_ui.horizontal(|ui| {
             ui.set_height(SCAN_ROW_H - 4.0);
             ui.add_space(if collapsed { 12.0 } else { 14.0 });
-            ui.add(egui::Spinner::new().size(14.0).color(pal.accent_fg));
+            stepped_spinner(ui, 14.0, pal.accent_fg);
             if !collapsed {
                 let text = if progress.is_finite() {
                     format!("{} {:.0}%", tr.t("nav.scanning"), progress * 100.0)

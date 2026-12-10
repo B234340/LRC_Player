@@ -1,5 +1,6 @@
 //! Sound-quality settings on top of the engine: crossfeed, automatic headroom, dither,
-//! WASAPI exclusive mode and the parametric EQ (with AutoEq import).
+//! WASAPI exclusive mode, the macOS device options (rate matching, physical bit depth) and
+//! the parametric EQ (with AutoEq import).
 //!
 //! | method | effect |
 //! |---|---|
@@ -9,6 +10,8 @@
 //! | [`GuiApp::pick_autoeq_file`] | native `.txt` picker on a worker, then import |
 //! | [`GuiApp::set_crossfeed`], [`GuiApp::set_auto_headroom`], [`GuiApp::set_dither`] | live + saved |
 //! | [`GuiApp::set_exclusive`] | Windows only; failures arrive as `ExclusiveUnavailable` |
+//! | [`GuiApp::set_bypass_system_effects`] | Windows only (WASAPI Raw shared stream); live + saved |
+//! | [`GuiApp::set_match_device_rate`], [`GuiApp::set_raise_device_bit_depth`] | macOS only; live + saved |
 //!
 //! Everything is persisted in `config.json` (see `application::config`) and applied when the
 //! engine is created ([`apply_to_engine`]).
@@ -30,6 +33,10 @@ use crate::presentation::app::GuiApp;
 
 /// Exclusive output exists only on Windows (WASAPI).
 pub(crate) const EXCLUSIVE_SUPPORTED: bool = cfg!(windows);
+
+/// The device options that change Audio MIDI Setup (rate matching, physical bit depth)
+/// exist only on macOS.
+pub(crate) const MAC_DEVICE_OPTIONS_SUPPORTED: bool = cfg!(target_os = "macos");
 
 /// Config writes for continuous edits (PEQ drags) are coalesced this long.
 pub(crate) const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(600);
@@ -143,8 +150,24 @@ pub(crate) fn exclusive_from_config(cfg: &Config) -> bool {
     EXCLUSIVE_SUPPORTED && cfg.exclusive_mode
 }
 
-/// Applies the sound-quality settings of `cfg` to a new engine (exclusive mode is part of
-/// its `EngineConfig`).
+/// Device rate matching as requested from the engine (macOS only).
+pub(crate) fn match_device_rate_from_config(cfg: &Config) -> bool {
+    MAC_DEVICE_OPTIONS_SUPPORTED && cfg.match_device_rate
+}
+
+/// Physical bit-depth raising as requested from the engine (macOS only).
+pub(crate) fn raise_device_bit_depth_from_config(cfg: &Config) -> bool {
+    MAC_DEVICE_OPTIONS_SUPPORTED && cfg.raise_device_bit_depth
+}
+
+/// WASAPI Raw shared output (system effects bypassed) as requested from the engine (Windows
+/// only).
+pub(crate) fn bypass_system_effects_from_config(cfg: &Config) -> bool {
+    EXCLUSIVE_SUPPORTED && cfg.bypass_system_effects
+}
+
+/// Applies the sound-quality settings of `cfg` to a new engine (exclusive mode and the macOS
+/// device options are part of its `EngineConfig`).
 pub(crate) fn apply_to_engine(engine: &AudioEngine, cfg: &Config) {
     engine.set_parametric_eq(peq_from_config(&cfg.parametric_eq));
     engine.set_crossfeed(crossfeed_from_config(cfg));
@@ -416,6 +439,63 @@ impl GuiApp {
         let tr = self.tr();
         self.toast_warning(tr.f("toast.exclusive_unavailable", &[&reason]));
         self.exclusive_unavailable = Some(reason);
+    }
+
+    // ---- Windows audio enhancements (WASAPI Raw) ----
+
+    pub fn bypass_system_effects(&self) -> bool {
+        bypass_system_effects_from_config(&self.config)
+    }
+
+    /// Bypasses the Windows audio enhancements for this player (WASAPI Raw shared stream;
+    /// Windows only, elsewhere a no-op). The engine reopens a shared output now; an
+    /// exclusive one is unaffected.
+    pub fn set_bypass_system_effects(&mut self, on: bool) {
+        if !EXCLUSIVE_SUPPORTED || on == self.config.bypass_system_effects {
+            return;
+        }
+        self.config.bypass_system_effects = on;
+        if let Some(engine) = &self.engine {
+            engine.set_bypass_system_effects(on);
+        }
+        self.save_config();
+    }
+
+    // ---- macOS device options ----
+
+    pub fn match_device_rate(&self) -> bool {
+        match_device_rate_from_config(&self.config)
+    }
+
+    /// Switches the device's sample rate to the track's (macOS only; elsewhere a no-op). The
+    /// engine applies it now when nothing is playing, else from the next track; turning it
+    /// off restores the device's original rate.
+    pub fn set_match_device_rate(&mut self, on: bool) {
+        if !MAC_DEVICE_OPTIONS_SUPPORTED || on == self.config.match_device_rate {
+            return;
+        }
+        self.config.match_device_rate = on;
+        if let Some(engine) = &self.engine {
+            engine.set_match_device_rate(on);
+        }
+        self.save_config();
+    }
+
+    pub fn raise_device_bit_depth(&self) -> bool {
+        raise_device_bit_depth_from_config(&self.config)
+    }
+
+    /// Raises the device's physical bit depth (macOS only; elsewhere a no-op). Applied right
+    /// away; turning it off restores the original format.
+    pub fn set_raise_device_bit_depth(&mut self, on: bool) {
+        if !MAC_DEVICE_OPTIONS_SUPPORTED || on == self.config.raise_device_bit_depth {
+            return;
+        }
+        self.config.raise_device_bit_depth = on;
+        if let Some(engine) = &self.engine {
+            engine.set_raise_device_bit_depth(on);
+        }
+        self.save_config();
     }
 
     /// `DeviceChanged`: an exclusive device clears an earlier "unavailable" notice.
@@ -730,6 +810,48 @@ mod tests {
         assert_eq!(app.peq.right, PeqChannel::default());
         assert!(app.auto_eq.target.is_none() && app.auto_eq.source.is_none());
         assert_eq!(app.auto_eq_options(), lrc_player_application::infrastructure::audio::engine::AutoEqOptions::default());
+    }
+
+    /// The macOS device options reach the config (and the engine command) on macOS only, and
+    /// are never requested from the engine elsewhere.
+    #[test]
+    fn mac_device_options_are_saved_on_macos_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx, dir.path(), false);
+        assert!(!app.match_device_rate() && !app.raise_device_bit_depth(), "off by default");
+        app.set_match_device_rate(true);
+        app.set_raise_device_bit_depth(true);
+        assert_eq!(app.config.match_device_rate, MAC_DEVICE_OPTIONS_SUPPORTED);
+        assert_eq!(app.config.raise_device_bit_depth, MAC_DEVICE_OPTIONS_SUPPORTED);
+        assert_eq!(app.match_device_rate(), MAC_DEVICE_OPTIONS_SUPPORTED);
+        assert_eq!(app.raise_device_bit_depth(), MAC_DEVICE_OPTIONS_SUPPORTED);
+        app.set_match_device_rate(false);
+        app.set_raise_device_bit_depth(false);
+        assert!(!app.config.match_device_rate && !app.config.raise_device_bit_depth);
+        // A config from another OS never turns them on elsewhere.
+        let cfg = Config { match_device_rate: true, raise_device_bit_depth: true, ..Config::default() };
+        assert_eq!(match_device_rate_from_config(&cfg), MAC_DEVICE_OPTIONS_SUPPORTED);
+        assert_eq!(raise_device_bit_depth_from_config(&cfg), MAC_DEVICE_OPTIONS_SUPPORTED);
+        assert!(!match_device_rate_from_config(&Config::default()));
+    }
+
+    /// The WASAPI Raw option reaches the config (and the engine command) on Windows only.
+    #[test]
+    fn bypass_system_effects_is_saved_on_windows_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx, dir.path(), false);
+        assert!(!app.bypass_system_effects(), "off by default");
+        app.set_bypass_system_effects(true);
+        assert_eq!(app.config.bypass_system_effects, EXCLUSIVE_SUPPORTED);
+        assert_eq!(app.bypass_system_effects(), EXCLUSIVE_SUPPORTED);
+        app.set_bypass_system_effects(false);
+        assert!(!app.config.bypass_system_effects);
+        // A config from Windows never turns it on elsewhere.
+        let cfg = Config { bypass_system_effects: true, ..Config::default() };
+        assert_eq!(bypass_system_effects_from_config(&cfg), EXCLUSIVE_SUPPORTED);
+        assert!(!bypass_system_effects_from_config(&Config::default()));
     }
 
     #[test]

@@ -31,6 +31,7 @@ mod engine_thread;
 pub mod loudness;
 mod normalization;
 mod output;
+mod output_coreaudio;
 mod output_wasapi;
 mod peq;
 pub(crate) mod priority;
@@ -93,6 +94,10 @@ pub struct EngineConfig {
     /// Initial output device by name; `None` follows the system default device.
     pub device: Option<String>,
     /// Requested device buffer (cpal `BufferSize::Fixed`), clamped to the device range.
+    /// WASAPI exclusive: the stream is double-buffered, so the period is `buffer_ms / 2`
+    /// (at most 100 ms), but never below the device's default period: `buffer_ms` does not
+    /// lower the exclusive latency below what the driver is tuned for. WASAPI Raw shared
+    /// stream ([`EngineConfig::bypass_system_effects`]): at least 20 ms.
     pub buffer_ms: u32,
     /// Size of the decoder -> callback ring.
     pub ring_ms: u32,
@@ -116,8 +121,31 @@ pub struct EngineConfig {
     pub device_poll_ms: u32,
     /// Windows: open the device in WASAPI exclusive mode (bit-perfect, other apps are muted
     /// while we hold it). Falls back to the shared cpal output automatically, reporting
-    /// [`EngineEvent::ExclusiveUnavailable`]. Ignored (with that event) on other OSes.
+    /// [`EngineEvent::ExclusiveUnavailable`]. Ignored (with that event) on other OSes; macOS
+    /// has no exclusive mode here, but gets the same rate matching from
+    /// [`EngineConfig::match_device_rate`] (and the physical depth from
+    /// [`EngineConfig::raise_device_bit_depth`]).
     pub exclusive: bool,
+    /// macOS: switch the output device's nominal sample rate (Audio MIDI Setup) to the rate
+    /// of the track being played when the device supports it, so nothing is resampled. The
+    /// change affects every app on the device; a track at another rate than the current one
+    /// starts after a short gap (the output is reopened), same-rate tracks stay gapless. The
+    /// original rate is restored on shutdown (unless it was changed by hand meanwhile).
+    /// Ignored on other OSes.
+    pub match_device_rate: bool,
+    /// macOS: raise the device's physical format (Audio MIDI Setup "Format") to its deepest
+    /// mixable integer/float format at the current rate when it is shallower (e.g. a DAC left
+    /// at 16 bit), so the system does not truncate our float stream. Restored on shutdown.
+    /// Ignored on other OSes.
+    pub raise_device_bit_depth: bool,
+    /// Windows, shared mode: open the output as a WASAPI shared stream of category Media
+    /// with `AUDCLNT_STREAMOPTIONS_RAW`, so the system/OEM enhancement effects (Equalizer
+    /// APO, Dolby, Nahimic, Loudness Equalization...) are bypassed for this player. Endpoint
+    /// (always-on) processing, the system mixer and endpoint volume still apply, so this is
+    /// not bit-perfect. Falls back to the plain cpal output when the device refuses it (or
+    /// the mix format is not 32-bit float). Exclusive mode, when it opens, takes precedence.
+    /// Ignored on other OSes.
+    pub bypass_system_effects: bool,
 }
 
 impl Default for EngineConfig {
@@ -133,6 +161,9 @@ impl Default for EngineConfig {
             volume: 1.0,
             device_poll_ms: 1000,
             exclusive: false,
+            match_device_rate: false,
+            raise_device_bit_depth: false,
+            bypass_system_effects: false,
         }
     }
 }
@@ -161,10 +192,25 @@ pub struct DeviceInfo {
     pub follows_default: bool,
     /// The device is held in exclusive mode (WASAPI exclusive; no system mixer in the path).
     pub exclusive: bool,
-    /// TPDF dither is armed: integer format of <= 24 bits and [`DitherMode::Auto`]. It is
+    /// TPDF dither is armed: integer format of <= 24 bits (or, on macOS, a float stream to a
+    /// device whose physical format is 16 bit or less) and [`DitherMode::Auto`]. It is
     /// applied only while the signal is processed (gain, EQ, resampling...), so untouched
     /// audio stays bit-perfect.
     pub dither: bool,
+    /// macOS: integer depth of the device's physical format (Audio MIDI Setup "Format"), the
+    /// format the system converts our stream to. `None` for float physical formats, when it
+    /// cannot be read, and on other OSes.
+    pub physical_bits: Option<u32>,
+    /// macOS: the device offers a deeper mixable physical format at this rate than the one
+    /// in use (Settings' "raise the device bit depth" would switch to it). `false` elsewhere.
+    pub physical_raisable: bool,
+    /// macOS: device latency + safety offset + stream latency (frames at `sample_rate`),
+    /// included in the audible position. `None` on other OSes.
+    pub presentation_latency_frames: Option<u32>,
+    /// Windows shared mode: the stream was opened with `AUDCLNT_STREAMOPTIONS_RAW` and the
+    /// device accepted it (system enhancement effects bypassed; see
+    /// [`EngineConfig::bypass_system_effects`]). Endpoint effects may still apply.
+    pub system_effects_bypassed: bool,
 }
 
 /// Cheap, consistent view of the engine for per-frame UI use.
@@ -393,6 +439,28 @@ impl AudioEngine {
         self.send(Command::SetExclusive(on));
     }
 
+    /// macOS: see [`EngineConfig::match_device_rate`]. Turning it on while stopped or paused
+    /// reopens the output now; while playing it applies from the next track. Turning it off
+    /// restores the device's original rate and reopens the output (a short fade). A no-op on
+    /// other OSes.
+    pub fn set_match_device_rate(&self, on: bool) {
+        self.send(Command::SetMatchDeviceRate(on));
+    }
+
+    /// macOS: see [`EngineConfig::raise_device_bit_depth`]. Applies right away (the output is
+    /// reopened with a short fade); turning it off restores the original physical format. A
+    /// no-op on other OSes.
+    pub fn set_raise_device_bit_depth(&self, on: bool) {
+        self.send(Command::SetRaiseDeviceBitDepth(on));
+    }
+
+    /// Windows: see [`EngineConfig::bypass_system_effects`]. Reopens the output (a short
+    /// fade) only when it is a shared one (Raw or cpal); an exclusive output is unaffected.
+    /// A no-op on other OSes.
+    pub fn set_bypass_system_effects(&self, on: bool) {
+        self.send(Command::SetBypassSystemEffects(on));
+    }
+
     /// Dither policy for integer output formats (see [`DitherMode`]); applies immediately.
     pub fn set_dither(&self, mode: DitherMode) {
         self.send(Command::SetDither(mode));
@@ -578,7 +646,14 @@ fn signal_path(
         crossfeed: dsp.crossfeed,
         normalization_db: e.gain.db,
         normalization_source: e.gain.source,
-        headroom_db: dsp.headroom_db,
+        // A resampled track without a normalization gain also gets the engine's fixed
+        // resample headroom (-1 dB, see `engine_thread::RESAMPLE_HEADROOM`).
+        headroom_db: dsp.headroom_db
+            + if resampled && e.gain.source == GainSource::None {
+                -1.0
+            } else {
+                0.0
+            },
         volume,
         volume_active: volume != 1.0,
         limiter_engaged: limiter_ns != 0 && now_ns.saturating_sub(limiter_ns) < 1_000_000_000,

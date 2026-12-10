@@ -16,15 +16,115 @@ use super::channel_map::ChannelMatrix;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ResamplerKind {
     /// Synchronous FFT resampler (rubato `Fft`): best quality/CPU for fixed integer rate pairs.
+    /// The FFT block is sized from the rate pair (see `FFT_MIN_BLOCK`); very awkward pairs
+    /// fall back to windowed sinc at the default length (`Sinc { sinc_len: 256 }`).
     #[default]
     Fft,
-    /// Windowed-sinc resampler (rubato `Async::new_sinc`) with the given filter length
-    /// (rounded up to a multiple of 8, clamped to 16..=512). Maps the "resampler taps" setting.
+    /// Windowed-sinc resampler (rubato `Async::new_sinc`). Maps the "resampler taps" setting.
+    /// `sinc_len` counts input samples; it is raised to at least `SINC_MIN` (shorter filters
+    /// audibly roll off the treble), doubled when downsampling by 4x or more, capped at
+    /// `SINC_MAX` and rounded up to a multiple of 8.
     Sinc { sinc_len: usize },
 }
 
-/// Input chunk size handed to rubato (frames).
+/// Input chunk size handed to the sinc resampler (frames). The FFT resampler uses its own
+/// block size instead.
 const RESAMPLER_CHUNK: usize = 1024;
+
+/// Minimum FFT block, in frames, on the smaller side of the rate pair. rubato derives the
+/// anti-alias cutoff from that side; 2048 keeps the passband flat (within 0.01 dB) to 20 kHz
+/// for every common pair, including integer-ratio downsampling from hi-res sources.
+const FFT_MIN_BLOCK: usize = 2048;
+/// When either side of the minimal rate-pair block (`rate / gcd`) exceeds this many frames
+/// (exotic or coprime pairs), the FFT blocks would get huge; use windowed sinc instead.
+const FFT_MAX_MIN_BLOCK: usize = 16_384;
+/// Requested sinc length when the FFT resampler falls back to sinc (subject to
+/// `effective_sinc_len`, so it is doubled for 4x downsampling).
+const FFT_FALLBACK_SINC_LEN: usize = 256;
+
+/// Shortest sinc filter (input samples) the converter will use, whatever the setting says.
+const SINC_MIN: usize = 256;
+/// Longest sinc filter (input samples).
+const SINC_MAX: usize = 1024;
+
+fn gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// Effective sinc filter length for a requested length and rate pair.
+fn effective_sinc_len(sinc_len: usize, src_rate: u32, dst_rate: u32) -> usize {
+    // 192k -> 48k gives 4: the narrower relative passband needs a longer filter to stay flat
+    // to 20 kHz (256 leaves about -0.07 dB there, 512 is flat).
+    let ratio_down = (src_rate as usize)
+        .div_ceil((dst_rate as usize).max(1))
+        .max(1);
+    let mult = if ratio_down >= 4 { 2 } else { 1 };
+    (sinc_len.max(SINC_MIN) * mult)
+        .min(SINC_MAX)
+        .next_multiple_of(8)
+}
+
+fn new_sinc_resampler(
+    src_rate: u32,
+    dst_rate: u32,
+    channels: usize,
+    sinc_len: usize,
+) -> Result<Box<dyn Resampler<f64>>> {
+    let len = effective_sinc_len(sinc_len, src_rate, dst_rate);
+    let params = SincInterpolationParameters::new(len, WindowFunction::BlackmanHarris2)
+        .oversampling_factor(256)
+        .interpolation(SincInterpolationType::Cubic);
+    Ok(Box::new(
+        Async::<f64>::new_sinc(
+            dst_rate as f64 / src_rate as f64,
+            1.0,
+            &params,
+            RESAMPLER_CHUNK,
+            channels,
+            FixedAsync::Input,
+        )
+        .map_err(|e| anyhow!("resampler init failed: {e}"))?,
+    ))
+}
+
+fn new_fft_resampler(
+    src_rate: u32,
+    dst_rate: u32,
+    channels: usize,
+) -> Result<Box<dyn Resampler<f64>>> {
+    let (s, d) = (src_rate as usize, dst_rate as usize);
+    if s == 0 || d == 0 {
+        return Err(anyhow!(
+            "resampler init failed: invalid rates {src_rate}->{dst_rate}"
+        ));
+    }
+    let g = gcd(s, d);
+    let (bi, bo) = (s / g, d / g);
+    if bi.max(bo) > FFT_MAX_MIN_BLOCK {
+        tracing::debug!(
+            "FFT resampler block for {src_rate}->{dst_rate} would be too large; using sinc"
+        );
+        return new_sinc_resampler(src_rate, dst_rate, channels, FFT_FALLBACK_SINC_LEN);
+    }
+    let mut blocks = FFT_MIN_BLOCK.div_ceil(bi.min(bo));
+    // Even block count -> even fft_size_out, so output_delay() = fft_size_out / 2 is exact.
+    blocks += blocks % 2;
+    Ok(Box::new(
+        Fft::<f64>::new_custom(
+            s,
+            d,
+            blocks * bi,
+            1,
+            channels,
+            WindowFunction::BlackmanHarris2,
+            FixedSync::Input,
+        )
+        .map_err(|e| anyhow!("resampler init failed: {e}"))?,
+    ))
+}
 
 /// Format of decoded source audio.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,15 +136,21 @@ pub(crate) struct SourceFormat {
 }
 
 /// Stateful band-limited resampler working on interleaved f32.
+///
+/// The resampler core runs in f64 (samples are widened on the way in and narrowed on the way
+/// out). That keeps the resampler's own error at about -160 dBFS RMS (1 kHz at -6 dBFS,
+/// 44.1k -> 48k), i.e. at the f32 I/O quantisation floor. An f32 core measured about
+/// -139 dBFS with 1024-frame FFT blocks and about -121 dBFS with the larger blocks used now.
+/// Measurable, but not audible either way.
 pub(crate) struct StreamResampler {
-    inner: Box<dyn Resampler<f32>>,
+    inner: Box<dyn Resampler<f64>>,
     channels: usize,
     src_rate: u64,
     dst_rate: u64,
     /// Interleaved input accumulator (exactly one rubato chunk when full).
-    in_buf: Vec<f32>,
+    in_buf: Vec<f64>,
     in_frames: usize,
-    out_buf: Vec<f32>,
+    out_buf: Vec<f64>,
     delay_left: usize,
     total_in: u64,
     total_out: u64,
@@ -58,33 +164,10 @@ impl StreamResampler {
         kind: ResamplerKind,
     ) -> Result<Self> {
         let channels = channels.max(1);
-        let inner: Box<dyn Resampler<f32>> = match kind {
-            ResamplerKind::Fft => Box::new(
-                Fft::<f32>::new(
-                    src_rate as usize,
-                    dst_rate as usize,
-                    RESAMPLER_CHUNK,
-                    channels,
-                    FixedSync::Input,
-                )
-                .map_err(|e| anyhow!("resampler init failed: {e}"))?,
-            ),
+        let inner = match kind {
+            ResamplerKind::Fft => new_fft_resampler(src_rate, dst_rate, channels)?,
             ResamplerKind::Sinc { sinc_len } => {
-                let len = sinc_len.clamp(16, 512).next_multiple_of(8);
-                let params = SincInterpolationParameters::new(len, WindowFunction::BlackmanHarris2)
-                    .oversampling_factor(256)
-                    .interpolation(SincInterpolationType::Cubic);
-                Box::new(
-                    Async::<f32>::new_sinc(
-                        dst_rate as f64 / src_rate as f64,
-                        1.0,
-                        &params,
-                        RESAMPLER_CHUNK,
-                        channels,
-                        FixedAsync::Input,
-                    )
-                    .map_err(|e| anyhow!("resampler init failed: {e}"))?,
-                )
+                new_sinc_resampler(src_rate, dst_rate, channels, sinc_len)?
             }
         };
         let in_cap = inner.input_frames_max() * channels;
@@ -133,7 +216,11 @@ impl StreamResampler {
         if let Some(limit) = limit {
             emit = emit.min(limit.saturating_sub(self.total_out) as usize);
         }
-        out.extend_from_slice(&self.out_buf[skip * ch..(skip + emit) * ch]);
+        out.extend(
+            self.out_buf[skip * ch..(skip + emit) * ch]
+                .iter()
+                .map(|&v| v as f32),
+        );
         self.total_out += emit as u64;
         Ok(())
     }
@@ -148,7 +235,12 @@ impl StreamResampler {
                 break;
             }
             let start = self.in_frames * ch;
-            self.in_buf[start..start + take * ch].copy_from_slice(&input[..take * ch]);
+            for (d, s) in self.in_buf[start..start + take * ch]
+                .iter_mut()
+                .zip(&input[..take * ch])
+            {
+                *d = *s as f64;
+            }
             self.in_frames += take;
             self.total_in += take as u64;
             input = &input[take * ch..];
@@ -466,5 +558,199 @@ mod tests {
                 }
             }
         }
+    }
+
+    const HALF_SCALE_RMS_DB: f64 = -9.030_899_869_919_435; // 20*log10(0.5/sqrt(2))
+
+    /// Resamples one second (plus a little) of a 0.5-amplitude stereo sine and returns the
+    /// RMS level, in dBFS, of channel 0 with `skip` frames ignored at each edge.
+    fn tone_level_db(
+        src_rate: u32,
+        dst_rate: u32,
+        freq: f32,
+        kind: ResamplerKind,
+        skip: impl Fn(usize) -> usize,
+    ) -> f64 {
+        let frames = src_rate as usize + src_rate as usize / 4;
+        let src = SourceFormat {
+            rate: src_rate,
+            channels: 2,
+            layout: None,
+        };
+        let input = sine(src_rate, freq, frames, 2, 0.5);
+        let mut conv = Converter::new(src, dst_rate, 2, kind).unwrap();
+        let out = run_chunked(&mut conv, &input, 2, &[1152, 4096, 17, 2048]);
+        let n = out.len() / 2;
+        let skip = skip(n);
+        let range = skip..n - skip;
+        let len = range.len() as f64;
+        let ms = range.map(|i| (out[i * 2] as f64).powi(2)).sum::<f64>() / len;
+        10.0 * ms.log10()
+    }
+
+    fn assert_flat(src_rate: u32, dst_rate: u32, freq: f32, kind: ResamplerKind, skip_edges: bool) {
+        let db = if skip_edges {
+            tone_level_db(src_rate, dst_rate, freq, kind, |_| 4000)
+        } else {
+            tone_level_db(src_rate, dst_rate, freq, kind, |n| n / 4)
+        };
+        let dev = db - HALF_SCALE_RMS_DB;
+        assert!(
+            dev.abs() < 0.1,
+            "{kind:?} {src_rate}->{dst_rate} {freq} Hz: {dev:+.3} dB"
+        );
+    }
+
+    /// The FFT block must be large enough on the small side of the rate pair that rubato's
+    /// anti-alias cutoff stays above 20 kHz. With the old fixed 1024-frame chunk these were
+    /// -10.9, -14.9 and -10.3 dB.
+    #[test]
+    fn fft_passband_flat_hi_res_downsampling() {
+        assert_flat(176_400, 44_100, 18_000.0, ResamplerKind::Fft, false);
+        assert_flat(192_000, 48_000, 20_000.0, ResamplerKind::Fft, false);
+        assert_flat(88_200, 44_100, 20_000.0, ResamplerKind::Fft, false);
+        // Common pairs stay flat too.
+        assert_flat(44_100, 48_000, 20_000.0, ResamplerKind::Fft, false);
+        assert_flat(48_000, 44_100, 20_000.0, ResamplerKind::Fft, false);
+        assert_flat(192_000, 44_100, 20_000.0, ResamplerKind::Fft, false);
+    }
+
+    /// A stored "taps" value of 32 must not roll off the treble: the converter raises it to
+    /// the sinc floor (and doubles it for 4x downsampling).
+    #[test]
+    fn sinc_default_len_is_flat_to_20k() {
+        let kind = ResamplerKind::Sinc { sinc_len: 32 };
+        assert_flat(44_100, 48_000, 20_000.0, kind, true);
+        assert_flat(192_000, 48_000, 20_000.0, kind, true);
+    }
+
+    #[test]
+    fn sinc_len_floor_and_cap() {
+        assert_eq!(effective_sinc_len(16, 44_100, 48_000), 256);
+        assert_eq!(effective_sinc_len(32, 48_000, 44_100), 256);
+        assert_eq!(effective_sinc_len(300, 44_100, 48_000), 304);
+        assert_eq!(effective_sinc_len(512, 44_100, 48_000), 512);
+        assert_eq!(effective_sinc_len(4096, 44_100, 48_000), 1024);
+        // 192k -> 48k (and 176.4k -> 44.1k, 192k -> 44.1k) downsample by 4x or more.
+        assert_eq!(effective_sinc_len(32, 192_000, 48_000), 512);
+        assert_eq!(effective_sinc_len(32, 176_400, 44_100), 512);
+        assert_eq!(effective_sinc_len(32, 192_000, 44_100), 512);
+        assert_eq!(effective_sinc_len(768, 192_000, 48_000), 1024);
+        // 96k -> 48k is only 2x.
+        assert_eq!(effective_sinc_len(32, 96_000, 48_000), 256);
+    }
+
+    #[test]
+    fn fft_blocks_are_sized_from_the_rate_pair() {
+        for (src_rate, dst_rate, fft_in, fft_out) in [
+            (44_100, 48_000, 2058, 2240),
+            (48_000, 44_100, 2240, 2058),
+            (192_000, 48_000, 8192, 2048),
+            (176_400, 44_100, 8192, 2048),
+            (192_000, 44_100, 8960, 2058),
+            (88_200, 44_100, 4096, 2048),
+            (8_000, 48_000, 2048, 12_288),
+        ] {
+            let rs = StreamResampler::new(src_rate, dst_rate, 2, ResamplerKind::Fft).unwrap();
+            assert_eq!(
+                (rs.inner.input_frames_next(), rs.inner.output_frames_max()),
+                (fft_in, fft_out),
+                "{src_rate}->{dst_rate}"
+            );
+            assert_eq!(rs.inner.output_delay(), fft_out / 2);
+        }
+    }
+
+    /// Coprime-ish pairs whose minimal block exceeds the cap fall back to sinc and still
+    /// produce the exact output length.
+    #[test]
+    fn fft_falls_back_to_sinc_for_awkward_pairs() {
+        let (src_rate, dst_rate) = (44_100, 48_001); // gcd 1
+        let rs = StreamResampler::new(src_rate, dst_rate, 2, ResamplerKind::Fft).unwrap();
+        assert_eq!(rs.inner.input_frames_next(), RESAMPLER_CHUNK);
+        let src = SourceFormat {
+            rate: src_rate,
+            channels: 2,
+            layout: None,
+        };
+        let frames = 10_000;
+        let mut conv = Converter::new(src, dst_rate, 2, ResamplerKind::Fft).unwrap();
+        let out = run_chunked(
+            &mut conv,
+            &sine(src_rate, 1000.0, frames, 2, 0.5),
+            2,
+            &[333],
+        );
+        let expected = (frames as u64 * dst_rate as u64 + src_rate as u64 / 2) / src_rate as u64;
+        assert_eq!((out.len() / 2) as u64, expected);
+        // A zero rate is an error, not a panic.
+        assert!(StreamResampler::new(0, 48_000, 2, ResamplerKind::Fft).is_err());
+        assert!(StreamResampler::new(48_000, 0, 2, ResamplerKind::Fft).is_err());
+    }
+
+    /// RMS (dBFS) of channel 0 minus a 0.5-amplitude 1 kHz sine at 48 kHz delayed by `shift`
+    /// output frames, over frames 2000..len-2000.
+    fn residual_dbfs(out: &[f32], shift: f64) -> f64 {
+        let n = out.len() / 2;
+        let range = 2000..n - 2000;
+        let len = range.len() as f64;
+        let ms = range
+            .map(|i| {
+                let t = (i as f64 + shift) / 48_000.0;
+                let ideal = 0.5 * (2.0 * std::f64::consts::PI * 1000.0 * t).sin();
+                (out[i * 2] as f64 - ideal).powi(2)
+            })
+            .sum::<f64>()
+            / len;
+        10.0 * ms.log10()
+    }
+
+    fn upsample_1k(kind: ResamplerKind) -> Vec<f32> {
+        let frames = 44_100 * 3;
+        let src = SourceFormat {
+            rate: 44_100,
+            channels: 2,
+            layout: None,
+        };
+        let input = sine(44_100, 1000.0, frames, 2, 0.5);
+        let mut conv = Converter::new(src, 48_000, 2, kind).unwrap();
+        run_chunked(&mut conv, &input, 2, &[1152, 4096, 17, 2048])
+    }
+
+    /// The f64 resampler core keeps the resampler's own error near the f32 I/O quantisation
+    /// floor (about -160 dBFS RMS). An f32 core measured about -121 dBFS with the current
+    /// FFT block sizes (-139 dBFS with the old 1024-frame blocks).
+    #[test]
+    fn fft_resampler_noise_floor_below_f32_core() {
+        let out = upsample_1k(ResamplerKind::Fft);
+        // The FFT resampler's delay is exact: no alignment search.
+        let db = residual_dbfs(&out, 0.0);
+        assert!(db < -152.0, "FFT residual {db:.1} dBFS");
+    }
+
+    #[test]
+    fn sinc_resampler_noise_floor_below_f32_core() {
+        let out = upsample_1k(ResamplerKind::Sinc { sinc_len: 128 });
+        // The sinc resampler reports an integer delay: find the sub-sample alignment, first
+        // on a coarse grid (as in check_upsample), then by golden-section refinement.
+        let mut best = (-100..=100)
+            .map(|i| i as f64 / 100.0)
+            .min_by(|a, b| residual_dbfs(&out, *a).total_cmp(&residual_dbfs(&out, *b)))
+            .unwrap();
+        let (mut lo, mut hi) = (best - 0.01, best + 0.01);
+        let phi = (5f64.sqrt() - 1.0) / 2.0;
+        for _ in 0..60 {
+            let a = hi - phi * (hi - lo);
+            let b = lo + phi * (hi - lo);
+            if residual_dbfs(&out, a) < residual_dbfs(&out, b) {
+                hi = b;
+            } else {
+                lo = a;
+            }
+            best = (lo + hi) / 2.0;
+        }
+        // f64 core: about -160 dBFS; an f32 core measured about -111 dBFS.
+        let db = residual_dbfs(&out, best);
+        assert!(db < -150.0, "Sinc residual {db:.1} dBFS (shift {best})");
     }
 }

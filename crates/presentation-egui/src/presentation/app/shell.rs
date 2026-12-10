@@ -10,7 +10,7 @@ use lrc_player_application::dto::{volume_to_linear, RepeatMode as DtoRepeat};
 use lrc_player_application::infrastructure::audio::engine::{EngineState, SignalPath};
 use lrc_player_domain::model::PlaybackState;
 
-use crate::presentation::app::{library_index::file_title, lyrics::lyric_lines, playlists, GuiApp, Modal};
+use crate::presentation::app::{library_index::file_title, lyrics::lyric_lines, playlists, scan, GuiApp, Modal};
 use crate::presentation::ui::{
     format::format_duration_opt,
     i18n::Tr,
@@ -31,7 +31,8 @@ use crate::presentation::ui::{
 #[derive(Default)]
 pub(crate) struct QueueRowsCache {
     paths: Vec<String>,
-    library_revision: u64,
+    /// `(revision, extra_revision)` of the library the rows were resolved with.
+    library_revision: (u64, u64),
     pub(crate) rows: Vec<TrackRow>,
 }
 
@@ -66,12 +67,13 @@ impl GuiApp {
 
     pub(crate) fn refresh_queue_rows(&mut self) {
         let cache = &self.queue_rows;
-        if cache.paths == self.queue && cache.library_revision == self.library.revision {
+        let library_revision = (self.library.revision, self.library.extra_revision);
+        if cache.paths == self.queue && cache.library_revision == library_revision {
             return;
         }
         self.library.ensure_probed(self.queue.iter());
         let rows = self.queue.iter().map(|p| self.library.display_row(p)).collect();
-        self.queue_rows = QueueRowsCache { paths: self.queue.clone(), library_revision: self.library.revision, rows };
+        self.queue_rows = QueueRowsCache { paths: self.queue.clone(), library_revision, rows };
     }
 
     pub(crate) fn draw_shell(&mut self, ui: &mut egui::Ui) {
@@ -134,7 +136,15 @@ impl GuiApp {
         {
             let entries = playlist_entries(&self.playlists, &tr);
             let active_playlist = (self.ui.page == Page::Playlists).then_some(self.ui.playlist_detail.as_deref()).flatten();
-            let scanning = self.scanning.then_some(f32::NAN);
+            // Quiet (automatic) scans show the row only after a second; wake up then.
+            let hide_for = self
+                .scanning
+                .then(|| scan::quiet_scan_row_delay(self.scan_quiet, self.scan_started_at.map(|t| t.elapsed())))
+                .flatten();
+            if let Some(d) = hide_for {
+                ui.ctx().request_repaint_after(d);
+            }
+            let scanning = (self.scanning && hide_for.is_none()).then_some(f32::NAN);
             let mut sidebar_state = self.ui.sidebar.clone();
             let page = self.ui.page;
             Panel::left("sidebar")

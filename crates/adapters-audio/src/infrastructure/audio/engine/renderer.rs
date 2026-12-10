@@ -13,9 +13,11 @@
 //! bookkeeping, and the spectrum tap.
 //!
 //! Per-sample chain: `x * norm` -> graphic EQ (+preamp) -> parametric EQ (+preamp) ->
-//! crossfeed -> auto headroom -> `* fade envelope * volume` -> limiter (soft knee whenever
-//! anything can boost, else a hard clamp that is the identity inside ±1). With every stage
-//! off/unity the samples pass bit-exactly.
+//! crossfeed -> auto headroom -> `* fade envelope * volume` -> limiter (a linked, zero-latency
+//! peak limiter whenever anything can boost or the track was resampled, else a hard clamp;
+//! both are the identity inside ±1). With every stage off/unity the samples pass bit-exactly.
+//! Content that starts at its first frame (a load or seek to 0:00) is not faded in, so its
+//! opening transient stays intact; seeks into a track still fade in.
 //!
 //! Click protection: every transport change is a gain ramp on the real signal (pause, resume,
 //! flush, starvation, priming). Where audio stops before a ramp can complete (the ring ran dry
@@ -32,7 +34,7 @@ use std::time::Instant;
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use super::crossfeed::CrossfeedCoeffs;
-use super::dsp::{hard_limit, soft_limit, soft_limit_engaged, ChainCoeffs, ChainState, EqCoeffs};
+use super::dsp::{hard_limit, ChainCoeffs, ChainState, EqCoeffs};
 use super::peq::PeqCoeffs;
 
 /// Positional marker. `at` is an absolute index into the sample stream (in samples, i.e.
@@ -65,8 +67,8 @@ impl Marker {
 }
 
 /// Immediate command for the renderer.
-// The filter coefficients travel by value (~0.5 KB) on purpose: boxing them would allocate on
-// the engine thread and free in the audio callback.
+// The filter coefficients travel by value (~1.7 KB, f64 parametric-EQ coefficients) on
+// purpose: boxing them would allocate on the engine thread and free in the audio callback.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum RtCommand {
@@ -212,10 +214,20 @@ impl Clock {
     }
 }
 
+/// Samples kept free between the oldest sample a latency-compensated read copies and the
+/// write index (capped at a quarter of the tap): larger than any callback block, so the
+/// callback storing its next block never overwrites a window being read.
+const TAP_GUARD: usize = 16384;
+
 pub(crate) struct TapInner {
     buf: Box<[AtomicU32]>,
     write: AtomicU64,
     rate: AtomicU32,
+    /// The engine epoch ([`RtShared`]'s), the time base of `anchor_ns`.
+    epoch: Instant,
+    /// Time (ns since `epoch`) at which sample `write` will be heard (output latency
+    /// included). Stored before `write`.
+    anchor_ns: AtomicU64,
 }
 
 /// Lock-free tap of the most recent post-gain mono samples (for a spectrum visualizer).
@@ -226,7 +238,7 @@ pub struct SpectrumTap {
 }
 
 impl SpectrumTap {
-    pub(crate) fn new(capacity_pow2: usize) -> Self {
+    pub(crate) fn new(capacity_pow2: usize, epoch: Instant) -> Self {
         let cap = capacity_pow2.next_power_of_two().max(1024);
         let buf: Vec<AtomicU32> = (0..cap).map(|_| AtomicU32::new(0)).collect();
         Self {
@@ -234,6 +246,8 @@ impl SpectrumTap {
                 buf: buf.into_boxed_slice(),
                 write: AtomicU64::new(0),
                 rate: AtomicU32::new(0),
+                epoch,
+                anchor_ns: AtomicU64::new(0),
             }),
         }
     }
@@ -257,9 +271,47 @@ impl SpectrumTap {
     /// newest last). Returns the number of samples copied; if fewer samples than requested
     /// have ever been written, the copy is right-aligned and the front is zero-filled.
     pub fn read_latest(&self, out: &mut [f32]) -> usize {
+        let w = self.inner.write.load(Ordering::Acquire);
+        self.read_ending_at(w, out)
+    }
+
+    /// Index (in [`SpectrumTap::total_written`] units) just after the newest sample that is
+    /// audible now, for a reader of `window` samples: the write index minus the samples still
+    /// in the output latency (as reported by the device; none when that is unknown). The lag
+    /// is capped so a `window` ending there is still in the tap, with a guard band (more
+    /// than any callback block) left between its oldest sample and the slots the audio
+    /// callback overwrites next.
+    pub fn audible_written(&self, window: usize) -> u64 {
+        let w = self.inner.write.load(Ordering::Acquire);
+        let now_ns = self.inner.epoch.elapsed().as_nanos() as u64;
+        self.audible_end(w, now_ns, window)
+    }
+
+    fn audible_end(&self, w: u64, now_ns: u64, window: usize) -> u64 {
+        let anchor = self.inner.anchor_ns.load(Ordering::Relaxed);
+        let rate = self.inner.rate.load(Ordering::Relaxed) as u128;
+        let cap = self.inner.buf.len();
+        // Keep the window clear of the slots the callback is (re)writing right now.
+        let guard = TAP_GUARD.min(cap / 4);
+        let max_lag = cap.saturating_sub(window.min(cap)).saturating_sub(guard) as u128;
+        let lag = (anchor.saturating_sub(now_ns) as u128 * rate / 1_000_000_000).min(max_lag);
+        w.saturating_sub(lag as u64)
+    }
+
+    /// Like [`SpectrumTap::read_latest`], but the window ends at the sample being heard now
+    /// ([`SpectrumTap::audible_written`]) rather than at the newest one rendered, so a display
+    /// is not ahead of the sound by the output latency.
+    pub fn read_audible(&self, out: &mut [f32]) -> usize {
+        let w = self.inner.write.load(Ordering::Acquire);
+        let now_ns = self.inner.epoch.elapsed().as_nanos() as u64;
+        let end = self.audible_end(w, now_ns, out.len());
+        self.read_ending_at(end, out)
+    }
+
+    /// Copies the `min(out.len(), capacity)` samples before index `w` (see `read_latest`).
+    fn read_ending_at(&self, w: u64, out: &mut [f32]) -> usize {
         let cap = self.inner.buf.len();
         let n = out.len().min(cap);
-        let w = self.inner.write.load(Ordering::Acquire);
         let avail = (w as usize).min(n);
         let start = out.len() - avail;
         out[..start].iter_mut().for_each(|s| *s = 0.0);
@@ -300,8 +352,9 @@ pub(crate) struct RtShared {
 
 impl RtShared {
     pub(crate) fn new(volume: f32) -> Self {
+        let epoch = Instant::now();
         Self {
-            epoch: Instant::now(),
+            epoch,
             volume_bits: AtomicU32::new(volume.to_bits()),
             muted: AtomicBool::new(false),
             underruns: AtomicU64::new(0),
@@ -311,7 +364,10 @@ impl RtShared {
             primed_gen: AtomicU64::new(0),
             ended_gen: AtomicU64::new(0),
             ended_at: AtomicU64::new(0),
-            tap: SpectrumTap::new(8192),
+            // 256 Ki samples (1 MiB, allocated once here): a 16384-point window plus the
+            // write guard and ~5 s of output latency at 48 kHz (AirPlay reports ~2 s), or
+            // ~1.2 s at 192 kHz.
+            tap: SpectrumTap::new(1 << 18, epoch),
             processing_active: AtomicBool::new(false),
             limiter_ns: AtomicU64::new(0),
         }
@@ -578,6 +634,10 @@ pub(crate) fn new_pair(cfg: RenderConfig, shared: Arc<RtShared>) -> (Feeder, Ren
         resampled: false,
         touched: false,
         limited: false,
+        lim_gain: 1.0,
+        // ~150 ms release time constant.
+        lim_rel: (-1.0 / (0.15 * cfg.rate.max(1) as f64)).exp(),
+        fade_in: true,
         track_seq: 0,
         base: 0,
         track_pos: 0,
@@ -636,6 +696,16 @@ pub struct Renderer {
     touched: bool,
     /// The limiter changed some sample of this callback.
     limited: bool,
+    /// Gain of the linked peak limiter (1.0 = idle), shared by every channel. f64: in f32 the
+    /// release step near unity (`(1 - gain) / (0.15 * rate)`) drops below half an ulp at
+    /// `1 - gain` ~ 2e-4 and the gain would freeze there instead of reaching rest.
+    lim_gain: f64,
+    /// Per-frame release coefficient of `lim_gain` towards 1.0.
+    lim_rel: f64,
+    /// The next Priming -> Playing transition fades in. Cleared when the segment about to
+    /// play starts at the first frame of its track (nothing to declick: the content starts
+    /// there), set again by a flush and by an underrun.
+    fade_in: bool,
     track_seq: u64,
     base: u64,
     track_pos: u64,
@@ -865,6 +935,8 @@ impl Renderer {
         self.local.drop_older_than(gen);
         self.mode = Mode::Priming;
         self.env = 0.0;
+        self.fade_in = true;
+        self.lim_gain = 1.0;
         self.shared.active_gen.store(gen, Ordering::Release);
     }
 
@@ -882,7 +954,10 @@ impl Renderer {
             self.local.pop();
             match m {
                 Marker::TrackStart {
-                    seq, base_frames, ..
+                    seq,
+                    base_frames,
+                    at,
+                    ..
                 } => {
                     self.track_seq = seq;
                     self.base = base_frames;
@@ -890,6 +965,13 @@ impl Renderer {
                     self.enter_track(seq);
                     if self.mode == Mode::Ended {
                         self.mode = Mode::Priming;
+                    }
+                    // A segment that starts at the first frame of its track (load or seek to
+                    // 0:00, or the next track after the output was reopened) plays from its
+                    // first sample: no fade-in to cut the opening transient. Gapless starts
+                    // (while Playing) are not fades in the first place.
+                    if base_frames == 0 && self.mode == Mode::Priming && self.read_total == at {
+                        self.fade_in = false;
                     }
                     changed = true;
                 }
@@ -941,6 +1023,39 @@ impl Renderer {
             }
         }
         false
+    }
+
+    /// Linked, zero-latency peak limiter with a threshold of 1.0 on one frame (in place).
+    /// One gain for all channels (the stereo image holds): instant attack to exactly the gain
+    /// that brings the frame's peak to 1.0, ~150 ms exponential release. Frames at or below
+    /// 1.0 with the gain at rest pass bit-exactly. Returns true when the frame was changed
+    /// (or would have been clipped).
+    #[inline]
+    fn limit_frame(&mut self, frame: &mut [f32]) -> bool {
+        let p = frame.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        // A non-finite sample (corrupt float input) is only clamped, as before: a gain of
+        // 1/inf = 0 would turn it into NaN and mute everything for the whole release.
+        let t = if p > 1.0 && p.is_finite() {
+            1.0 / p as f64
+        } else {
+            1.0
+        };
+        if t < self.lim_gain {
+            self.lim_gain = t;
+        } else if self.lim_gain != 1.0 {
+            self.lim_gain = 1.0 - (1.0 - self.lim_gain) * self.lim_rel;
+            if 1.0 - self.lim_gain < 1.0e-6 {
+                self.lim_gain = 1.0;
+            }
+            self.lim_gain = self.lim_gain.min(t);
+        }
+        if self.lim_gain != 1.0 {
+            let g = self.lim_gain as f32;
+            frame.iter_mut().for_each(|s| *s *= g);
+        }
+        // Backstop against rounding (`p * (1 / p)` can land a hair above 1.0).
+        frame.iter_mut().for_each(|s| *s = hard_limit(*s));
+        self.lim_gain != 1.0 || p > 1.0
     }
 
     #[inline]
@@ -1029,12 +1144,10 @@ impl Renderer {
                 self.fx_old.process_frame(old);
                 self.fx.process_frame(frame);
                 for (s, yo) in frame.iter_mut().zip(old.iter()) {
-                    let x = (yo + (*s - yo) * a) * g;
-                    limited |= soft_limit_engaged(x);
-                    let y = soft_limit(x);
-                    *s = y;
-                    mono += y;
+                    *s = (yo + (*s - yo) * a) * g;
                 }
+                limited |= self.limit_frame(frame);
+                mono = frame.iter().sum();
                 self.fx_xfade_left -= 1;
                 if self.fx_xfade_left == 0 {
                     self.update_chain();
@@ -1044,25 +1157,26 @@ impl Renderer {
                     frame.iter_mut().for_each(|s| *s *= pre);
                 }
                 self.fx.process_frame(frame);
-                for s in frame.iter_mut() {
-                    let x = *s * g;
-                    limited |= soft_limit_engaged(x);
-                    let y = soft_limit(x);
-                    *s = y;
-                    mono += y;
-                }
+                frame.iter_mut().for_each(|s| *s *= g);
+                limited |= self.limit_frame(frame);
+                mono = frame.iter().sum();
+            } else if soft || self.resampled || self.lim_gain != 1.0 {
+                // Something may push the signal over full scale (a gain > 1, or a resampler's
+                // inter-sample overs): linked limiting instead of clipping. Identity (bit-exact)
+                // while nothing exceeds 1.0. Also runs while a previous over is still
+                // releasing, so the gain recovers smoothly instead of jumping back to 1.
+                // `g * 1.0 == g` exactly: unity normalization keeps this path bit-exact.
+                let g = g * pre;
+                frame.iter_mut().for_each(|s| *s *= g);
+                limited |= self.limit_frame(frame);
+                mono = frame.iter().sum();
             } else {
                 // `g * 1.0 == g` exactly: unity normalization keeps this path bit-exact.
                 let g = g * pre;
                 for s in frame.iter_mut() {
                     let x = *s * g;
-                    let y = if soft {
-                        limited |= soft_limit_engaged(x);
-                        soft_limit(x)
-                    } else {
-                        limited |= x.abs() > 1.0;
-                        hard_limit(x)
-                    };
+                    limited |= x.abs() > 1.0;
+                    let y = hard_limit(x);
                     *s = y;
                     mono += y;
                 }
@@ -1125,7 +1239,20 @@ impl Renderer {
                 Mode::Priming => {
                     if self.prime_ready() {
                         self.mode = Mode::Playing;
-                        self.env = 0.0;
+                        // Content start: full level from the first frame, unless paused (the
+                        // resume fades in) or a declick tail of the previous audio is still
+                        // being mixed in (a full-level start on top of it could step).
+                        let declicking = self.tail_left > 0 || self.cut_at.is_some();
+                        if self.fade_in || self.paused || declicking {
+                            self.env = 0.0;
+                        } else {
+                            self.env = 1.0;
+                            // The filters still hold the previous audio (a fade-in used to
+                            // mask its ring-out): start them from silence, as the content does.
+                            self.fx.clear_state();
+                            self.fx_old.clear_state();
+                        }
+                        self.fade_in = true;
                         self.shared.primed_gen.store(self.gen, Ordering::Release);
                         continue;
                     }
@@ -1168,6 +1295,7 @@ impl Renderer {
                         } else if to_marker != Some(0) {
                             self.shared.underruns.fetch_add(1, Ordering::Relaxed);
                             self.mode = Mode::Priming;
+                            self.fade_in = true;
                             self.mark_cut(out, k);
                         }
                         continue;
@@ -1206,11 +1334,16 @@ impl Renderer {
                 .limiter_ns
                 .store(now_ns.max(1), Ordering::Relaxed);
         }
-        self.shared
-            .tap
-            .inner
-            .write
-            .store(self.tap_w, Ordering::Release);
+        // When sample `tap_w` (just after this callback's last frame) will be heard; stored
+        // before `write` so a reader that sees the new write index also sees this anchor.
+        let tap_anchor_ns = if self.realtime_clock {
+            now_ns + latency_ns + (frames as u64 * 1_000_000_000 / self.rate.max(1) as u64)
+        } else {
+            now_ns
+        };
+        let tap = &self.shared.tap.inner;
+        tap.anchor_ns.store(tap_anchor_ns, Ordering::Relaxed);
+        tap.write.store(self.tap_w, Ordering::Release);
 
         if track_k_end.is_some() || clock_dirty {
             let anchor_ns = match track_k_end {
@@ -1596,5 +1729,258 @@ mod tests {
         assert_eq!(guard.apply(key, raw), paused_pos);
         // A new segment resets the guard.
         assert_eq!(guard.apply(Some((c.gen + 1, c.track_seq)), 5), 5);
+    }
+
+    fn set_params(f: &mut Feeder, seq: u64, gain: f32, resampled: bool) {
+        assert!(f.command(RtCommand::SetTrackParams {
+            seq,
+            gain,
+            resampled,
+        }));
+    }
+
+    /// Content that starts at its first frame plays from its first sample at full level (no
+    /// fade-in cutting the opening transient); a segment that starts mid-track fades in.
+    #[test]
+    fn content_start_is_not_faded_in_but_a_seek_is() {
+        let (mut f, mut r, shared) = pair(64, 64);
+        start(&mut f, 1, 1, 0);
+        let input: Vec<f32> = (0..4000)
+            .flat_map(|i| {
+                let v = if (i / 20) % 2 == 0 { 0.99 } else { -0.99 };
+                [v, -v]
+            })
+            .collect();
+        f.push(&input);
+        let mut buf = vec![0.0f32; 2 * 512];
+        r.render(&mut buf, 0);
+        assert!(buf.iter().zip(&input).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert!(!shared.processing_active.load(Ordering::Relaxed));
+        // A segment that starts mid-track (seek) fades in.
+        let (mut f, mut r, _shared) = pair(64, 64);
+        start(&mut f, 1, 1, 48_000);
+        f.push(&vec![0.5; 2 * 4000]);
+        r.render(&mut buf, 0);
+        let l = left(&buf);
+        assert!(l[0] <= 0.5 / 64.0 + 1e-6, "{}", l[0]);
+        assert!(max_abs_step(&l) <= 0.5 / 64.0 + 1e-6);
+        assert_eq!(l[100], 0.5);
+        // A load at 0:00 while paused waits for the resume, which fades in.
+        let (mut f, mut r, _shared) = pair(64, 64);
+        assert!(f.command(RtCommand::SetPaused(true)));
+        start(&mut f, 1, 1, 0);
+        f.push(&input);
+        r.render(&mut buf, 0);
+        assert!(buf.iter().all(|&s| s == 0.0), "played while paused");
+        assert!(f.command(RtCommand::SetPaused(false)));
+        r.render(&mut buf, 0);
+        for (k, v) in left(&buf).iter().take(64).enumerate() {
+            assert!(v.abs() <= (k + 1) as f32 * 0.99 / 64.0 + 1e-6, "frame {k}: {v}");
+        }
+    }
+
+    /// A start at 0:00 resets the filter memories (they still hold the previous audio, which a
+    /// fade-in used to mask).
+    #[test]
+    fn content_start_clears_the_filter_state() {
+        use super::super::dsp::EqSettings;
+        let (mut f, mut r, _shared) = pair(64, 32);
+        let mut eq = EqSettings {
+            enabled: true,
+            preamp_db: -6.0,
+            ..Default::default()
+        };
+        eq.bands_db[0] = 6.0;
+        f.command(RtCommand::SetEq(EqCoeffs::from_settings(&eq, 48_000)));
+        start(&mut f, 1, 1, 0);
+        f.push(&vec![0.5; 2 * 20_000]);
+        let mut buf = vec![0.0f32; 2 * 4800];
+        for _ in 0..3 {
+            r.render(&mut buf, 0);
+        }
+        // Stop (flush), then load a track that starts in silence.
+        start(&mut f, 2, 2, 0);
+        f.push(&vec![0.0; 2 * 20_000]);
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            r.render(&mut buf, 0);
+            out.extend_from_slice(&buf);
+        }
+        // After the declick tail of the old audio, the new (silent) content is silent: no ring
+        // out of the old audio from the 31 Hz band's memory.
+        let tail = &out[2 * 200..];
+        let peak = tail.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak < 1e-6, "ring-out {peak}");
+    }
+
+    #[test]
+    fn limiter_is_identity_up_to_full_scale() {
+        let (_f, mut r, _shared) = pair(64, 32);
+        let mut frame = [0.99f32, -1.0, 0.25];
+        let copy = frame;
+        assert!(!r.limit_frame(&mut frame));
+        assert_eq!(frame.map(f32::to_bits), copy.map(f32::to_bits));
+        assert_eq!(r.lim_gain, 1.0);
+        // A non-finite sample is clamped; it neither produces NaN nor mutes the other channels.
+        let mut frame = [f32::INFINITY, 0.5, f32::NEG_INFINITY];
+        assert!(r.limit_frame(&mut frame));
+        assert_eq!(frame, [1.0, 0.5, -1.0]);
+        assert_eq!(r.lim_gain, 1.0);
+    }
+
+    /// One gain for all channels: an over on one channel lowers the other by the same ratio
+    /// (the stereo image holds), then the gain recovers.
+    #[test]
+    fn limiter_is_linked_across_channels() {
+        let (mut f, mut r, shared) = pair(64, 32);
+        // A gain > 1 routes the audio through the limiter.
+        set_params(&mut f, 1, 2.0, false);
+        start(&mut f, 1, 1, 0);
+        let input: Vec<f32> = (0..9600)
+            .flat_map(|i| {
+                let ph = 2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 48_000.0;
+                [0.8 * ph.sin(), 0.3 * (ph + 0.5).sin()]
+            })
+            .collect();
+        f.push(&input);
+        let mut out = vec![0.0f32; 2 * 9600];
+        r.render(&mut out, 0);
+        assert!(shared.limiter_ns.load(Ordering::Relaxed) != 0);
+        assert!(out.iter().all(|v| v.abs() <= 1.0));
+        let mut reduced = 0;
+        for (o, i) in out.chunks(2).zip(input.chunks(2)) {
+            let (gl, gr) = (o[0] / (2.0 * i[0]), o[1] / (2.0 * i[1]));
+            if i[0].abs() > 0.05 && i[1].abs() > 0.05 {
+                assert!((gl - gr).abs() < 1e-5, "L gain {gl} R gain {gr}");
+                reduced += usize::from(gl < 0.999);
+            }
+        }
+        assert!(reduced > 1000, "limiter never reduced the gain");
+        // The loud channel peaks at full scale, never above.
+        let peak = out.iter().step_by(2).fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak <= 1.0 && peak > 0.999, "{peak}");
+    }
+
+    /// A resampled track's inter-sample overs get linked gain reduction instead of a clip.
+    #[test]
+    fn resampled_overs_are_limited_not_clipped() {
+        let (mut f, mut r, shared) = pair(64, 32);
+        set_params(&mut f, 1, 1.0, true);
+        start(&mut f, 1, 1, 0);
+        let mut input = vec![0.5f32; 2 * 1000];
+        input[2 * 500] = 1.25;
+        f.push(&input);
+        let mut out = vec![0.0f32; 2 * 1000];
+        r.render(&mut out, 0);
+        // Before the over: untouched.
+        assert!(out[..2 * 500].iter().all(|&v| v == 0.5));
+        // At the over: both channels scaled by 1/1.25 (a clip would leave R at 0.5).
+        assert_eq!(out[2 * 500], 1.0);
+        assert!((out[2 * 500 + 1] - 0.4).abs() < 1e-6, "{}", out[2 * 500 + 1]);
+        // Then a smooth release (no jump back to 0.5).
+        let r_ch: Vec<f32> = out.iter().skip(1).step_by(2).copied().collect();
+        assert!(r_ch[501] < 0.41 && r_ch[999] < 0.5);
+        assert!(r_ch[500..].windows(2).all(|w| w[1] >= w[0]));
+        assert!(shared.limiter_ns.load(Ordering::Relaxed) != 0);
+        // A flush resets the limiter.
+        start(&mut f, 2, 1, 0);
+        f.push(&vec![0.5f32; 2 * 1000]);
+        r.render(&mut out, 0);
+        assert_eq!(r.lim_gain, 1.0);
+        assert_eq!(out[out.len() - 1], 0.5);
+    }
+
+    /// After an over the limiter releases all the way back to rest (no freeze just below
+    /// unity), so later audio passes bit-exactly and stops counting as limited.
+    #[test]
+    fn limiter_release_returns_to_rest_without_flush() {
+        let (mut f, mut r, shared) = pair(64, 32);
+        set_params(&mut f, 1, 1.0, true);
+        start(&mut f, 1, 1, 0);
+        let mut first = vec![0.5f32; 2 * 4800];
+        first[2 * 100] = 1.25;
+        f.push(&first);
+        let mut buf = vec![0.0f32; 2 * 4800];
+        r.render(&mut buf, 0);
+        assert!(r.lim_gain < 1.0);
+        // 3 s of 0.5 at 48 kHz (> ~1.8 s to release from 0.8 to the 1e-6 snap).
+        for _ in 0..30 {
+            f.push(&vec![0.5f32; 2 * 4800]);
+            r.render(&mut buf, 0);
+        }
+        assert_eq!(r.lim_gain, 1.0);
+        assert!(buf.iter().all(|&v| v == 0.5));
+        // Later callbacks no longer report the limiter.
+        let before = shared.limiter_ns.load(Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        f.push(&vec![0.5f32; 2 * 4800]);
+        r.render(&mut buf, 0);
+        assert!(!r.limited);
+        assert_eq!(shared.limiter_ns.load(Ordering::Relaxed), before);
+        assert!(buf.iter().all(|&v| v == 0.5));
+    }
+
+    /// The tap's audible window ends `latency * rate` samples before the newest sample.
+    #[test]
+    fn spectrum_tap_read_audible_compensates_latency() {
+        let (mut f, mut r, shared) = pair(16, 1);
+        start(&mut f, 1, 1, 0);
+        let input: Vec<f32> = (0..10_000).flat_map(|i| [i as f32 / 16_384.0; 2]).collect();
+        f.push(&input);
+        let mut buf = vec![0.0f32; 2 * 10_000];
+        r.render(&mut buf, 0);
+        let tap = &shared.tap;
+        let w = tap.total_written();
+        assert_eq!(w, 10_000);
+        // Latency unknown (anchor in the past): same as read_latest.
+        let mut a = vec![0.0f32; 64];
+        let mut b = vec![0.0f32; 64];
+        tap.inner.anchor_ns.store(0, Ordering::Relaxed);
+        tap.read_audible(&mut a);
+        tap.read_latest(&mut b);
+        assert_eq!(a, b);
+        // Heard 100 ms from now at 48 kHz: the window ends 4800 samples earlier.
+        let now = shared.now_ns();
+        tap.inner
+            .anchor_ns
+            .store(now + 100_000_000, Ordering::Relaxed);
+        assert_eq!(tap.audible_end(w, now, 64), w - 4800);
+        tap.read_audible(&mut a);
+        let end_read = (a[63] * 16_384.0).round() as u64 + 1;
+        let end = tap.audible_written(64);
+        // Time passes between `now` and the reads, shrinking the lag: both ends lie between
+        // the lag at `now` (4800 samples) and the lag left at `later`.
+        let later = shared.now_ns();
+        let hi = tap.audible_end(w, later, 64);
+        assert!((w - 4800..=hi).contains(&end_read), "{end_read} not in {}..={hi}", w - 4800);
+        assert!((w - 4800..=hi).contains(&end), "{end} not in {}..={hi}", w - 4800);
+        assert!(end_read <= end);
+        // The lag is capped so the window stays inside the tap.
+        tap.inner
+            .anchor_ns
+            .store(now + 60_000_000_000, Ordering::Relaxed);
+        assert_eq!(
+            tap.audible_end(w, now, 1024),
+            w.saturating_sub((tap.capacity() - 1024 - TAP_GUARD) as u64)
+        );
+    }
+
+    /// At the latency cap the window's oldest sample stays more than a callback block
+    /// ahead of the slot the writer overwrites next.
+    #[test]
+    fn spectrum_tap_capped_window_keeps_clear_of_the_writer() {
+        let tap = SpectrumTap::new(1 << 18, Instant::now());
+        tap.inner.rate.store(48_000, Ordering::Relaxed);
+        tap.inner.anchor_ns.store(u64::MAX / 2, Ordering::Relaxed);
+        let cap = tap.capacity() as u64;
+        let w = 10 * cap;
+        for n in [64usize, 4096, 16384] {
+            let end = tap.audible_end(w, 0, n);
+            // Oldest sample read is `end - n`; the writer's next slot aliases `w - cap`.
+            assert!(end - n as u64 >= w - cap + TAP_GUARD as u64, "n = {n}");
+        }
+        // 2 s of latency at 48 kHz fits without hitting the cap.
+        tap.inner.anchor_ns.store(2_000_000_000, Ordering::Relaxed);
+        assert_eq!(tap.audible_end(w, 0, 16384), w - 96_000);
     }
 }

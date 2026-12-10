@@ -3,23 +3,28 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use cpal::traits::StreamTrait;
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 
 use super::convert::Converter;
 use super::crossfeed::CrossfeedCoeffs;
 use super::device_watch::{DeviceWatch, PresentPolicy};
 use super::dither::{DitherControl, DitherMode};
 use super::dsp::{auto_headroom_db, db_to_linear, EqCoeffs, EqSettings};
-use super::normalization::{resolve_gain, TrackGain};
+use super::normalization::{resolve_gain, GainSource, TrackGain};
 use super::output;
-use super::output_wasapi::{self, ExclusivePolicy, Plan};
+#[cfg(target_os = "macos")]
+use super::output_coreaudio;
+use super::output_coreaudio::DeviceRestore;
+use super::output_wasapi::{self, ExclusivePolicy, Plan, SourceHint};
 use super::peq::PeqCoeffs;
 use super::priority;
 use super::renderer::{new_pair, Feeder, Marker, RenderConfig, Renderer, RtCommand, RtShared};
+use super::signal;
 use super::source::{TrackMeta, TrackSource};
 use super::{Crossfeed, LoudnessHint, Normalization, ParametricEq};
 use super::{DeviceInfo, EngineConfig, EngineEvent, EngineState, EventSink, OutputMode};
@@ -43,6 +48,9 @@ pub(crate) enum Command {
     SetAutoHeadroom(bool),
     SetDevice(Option<String>),
     SetExclusive(bool),
+    SetMatchDeviceRate(bool),
+    SetRaiseDeviceBitDepth(bool),
+    SetBypassSystemEffects(bool),
     SetDither(DitherMode),
     Shutdown,
     /// Test hook: answered once every earlier command was handled and published.
@@ -96,6 +104,13 @@ pub(crate) struct Entry {
     pub(crate) gain: TrackGain,
 }
 
+/// The gapless successor being opened on an `lrc-open` thread (a slow disk/NAS/cloud file
+/// must not stall the engine thread while the ring drains).
+struct PendingOpen {
+    path: PathBuf,
+    rx: Receiver<anyhow::Result<TrackSource>>,
+}
+
 struct Decoding {
     src: TrackSource,
     conv: Option<Converter>,
@@ -105,10 +120,15 @@ struct Decoding {
 }
 
 enum Backend {
-    Cpal(#[allow(dead_code)] cpal::Stream),
+    Cpal(cpal::Stream),
     /// WASAPI exclusive stream (see `output_wasapi`).
     #[cfg(windows)]
     Wasapi(output_wasapi::ExclusiveStream),
+    /// WASAPI shared stream of category Media with the Raw option (see
+    /// `EngineConfig::bypass_system_effects`). Runs at the mix format like cpal: never part
+    /// of the exclusive rate/format reopen logic.
+    #[cfg(windows)]
+    WasapiShared(#[allow(dead_code)] output_wasapi::SharedStream), // held for its Drop
     Manual,
 }
 
@@ -116,6 +136,20 @@ struct Output {
     feeder: Feeder,
     info: DeviceInfo,
     backend: Backend,
+    /// Rates the device's nominal rate can be switched to (macOS cpal output; else empty).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    rate_caps: Vec<u32>,
+    /// CoreAudio device id (macOS cpal output; else `None`).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    device_id: Option<u32>,
+    /// macOS: a nominal-rate switch the HAL accepted but had not completed at open (the
+    /// device reaching it later is our own switch finishing, not a user change).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pending_rate: Option<u32>,
+    /// cpal float stream: the physical depth it pre-dithers for (0 = none), see
+    /// `output::CpalOutput::phys_bits`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    phys_live: Option<Arc<AtomicU32>>,
 }
 
 pub(crate) struct EngineThread {
@@ -154,6 +188,8 @@ pub(crate) struct EngineThread {
     dec: Option<Decoding>,
     next_path: Option<PathBuf>,
     next_src: Option<TrackSource>,
+    /// `next_path` being opened in the background (its result goes to `next_src`).
+    opening: Option<PendingOpen>,
     /// Ring index of the `End` marker of the last track (no next queued).
     end_index: Option<u64>,
     last: Option<Entry>,
@@ -172,9 +208,42 @@ pub(crate) struct EngineThread {
     excl: ExclusivePolicy,
     /// Source rate of the audible track: the rate an exclusive output is opened at.
     rate_hint: Option<u32>,
-    /// Exclusive output only: the gapless successor runs at another rate, so instead of being
-    /// spliced it starts after the current track ended and the output was reopened at its rate.
+    /// Source channel count of the audible track (exclusive: see
+    /// `output_wasapi::target_channels`).
+    channels_hint: Option<u16>,
+    /// Integer bit depth of the audible track and whether it decodes to floats (exclusive:
+    /// the encoding order, see `output_wasapi::encoding_preference`).
+    bits_hint: Option<u32>,
+    float_hint: bool,
+    /// The last reason the Raw shared stream could not be opened (logged once per reason).
+    raw_failed: Option<String>,
+    /// When the running Raw shared stream was opened, and until when the Raw shared stream
+    /// is skipped after one failed right away (a flaky device must not cause a reopen loop).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    raw_opened_at: Option<Instant>,
+    raw_suppressed_until: Option<Instant>,
+    /// Exclusive output (or macOS device rate matching): the gapless successor runs at
+    /// another rate, so instead of being spliced it starts after the current track ended and
+    /// the output was reopened at its rate.
     rate_switch_next: Option<TrackSource>,
+    /// macOS: what this process changed on each device (nominal rate, physical format),
+    /// kept across reopens and put back on shutdown or when the option is switched off.
+    mac_restore: Vec<DeviceRestore>,
+    /// Restore (rate, physical format) of every device in `mac_restore` before the next
+    /// open (an option was switched off; the old stream is gone by then).
+    pending_restore: (bool, bool),
+    /// The device rate was changed outside the app during this track: do not match it back
+    /// until the next track (the user's Audio MIDI Setup choice wins).
+    user_rate_override: bool,
+    /// Since when the transport has been idle (paused or stopped); `None` while it plays.
+    idle_since: Option<Instant>,
+    /// The output stream is paused because the transport was idle (cpal; see `idle_action`).
+    suspended: bool,
+    /// The output was closed because the transport was idle (WASAPI exclusive, or not opened
+    /// yet at launch in exclusive mode); reopened by play/load/seek.
+    closed_idle: bool,
+    /// The device last used, still reported while the output is closed for idleness.
+    closed_info: Option<DeviceInfo>,
     #[cfg(test)]
     sync_waiters: Vec<Sender<()>>,
 }
@@ -186,6 +255,30 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(3);
 /// the end".
 const MAX_POSITION_MS: u64 = 1 << 36;
 const MAX_PUMP_SLICE: Duration = Duration::from_millis(20);
+/// Loop cadence while a background open is pending, and the shortest idle-pause wait.
+const OPEN_POLL: Duration = Duration::from_millis(20);
+/// Longest loop wait while paused with a full ring (commands still wake the loop at once).
+const IDLE_PAUSE_WAIT: Duration = Duration::from_millis(500);
+/// Longest wait in `take_next_source` for a successor still being opened.
+const OPEN_WAIT_MAX: Duration = Duration::from_millis(500);
+/// Headroom for the inter-sample overs a band-limited resampler reconstructs (-1 dB), applied
+/// to resampled tracks that have no normalization gain.
+pub(crate) const RESAMPLE_HEADROOM: f32 = 0.891_250_9; // 10^(-1/20)
+/// Idle output policy (see `idle_action`).
+const IDLE_SUSPEND_PAUSED: Duration = Duration::from_secs(10);
+const IDLE_SUSPEND_STOPPED: Duration = Duration::from_secs(1);
+const IDLE_CLOSE_PAUSED: Duration = Duration::from_secs(60);
+/// "Immediately" once stopped, but after the stop's fade-out and the last track's tail have
+/// left the device buffer (dropping a stream discards what is still buffered).
+const IDLE_CLOSE_STOPPED: Duration = Duration::from_millis(500);
+/// Most of the output's presentation latency a user-driven drain (stop, seek, new track,
+/// device change, quit) sleeps for: a long one (AirPlay ~2 s) would stall the engine.
+const DRAIN_LATENCY_CAP: Duration = Duration::from_millis(500);
+/// Upper bound of the presentation latency waited for where the tail must be heard (the end
+/// of a track before a rate-switch reopen, the idle suspend after a stop).
+const TAIL_LATENCY_MAX: Duration = Duration::from_secs(5);
+/// Margin on top of the drained tail before an idle stopped stream is paused/closed.
+const IDLE_TAIL_MARGIN: Duration = Duration::from_millis(200);
 /// Loudness hints kept (an arbitrary one is forgotten beyond this).
 const MAX_HINTS: usize = 4096;
 
@@ -241,6 +334,7 @@ impl EngineThread {
             dec: None,
             next_path: None,
             next_src: None,
+            opening: None,
             end_index: None,
             last: None,
             scratch: Vec::with_capacity(32 * 1024),
@@ -251,7 +345,20 @@ impl EngineThread {
             dither,
             excl: ExclusivePolicy::default(),
             rate_hint: None,
+            channels_hint: None,
+            bits_hint: None,
+            float_hint: false,
+            raw_failed: None,
+            raw_opened_at: None,
+            raw_suppressed_until: None,
             rate_switch_next: None,
+            mac_restore: Vec::new(),
+            pending_restore: (false, false),
+            user_rate_override: false,
+            idle_since: None,
+            suspended: false,
+            closed_idle: false,
+            closed_info: None,
             #[cfg(test)]
             sync_waiters: Vec::new(),
         }
@@ -259,10 +366,18 @@ impl EngineThread {
 
     pub(crate) fn run(mut self) {
         priority::promote_decoder_thread();
-        self.open_output();
+        if self.cfg.exclusive && output_wasapi::SUPPORTED && self.cfg.output == OutputMode::Cpal {
+            // Exclusive mode holds the DAC (and silences other apps): open it on the first
+            // load instead of at launch.
+            self.closed_idle = true;
+        } else {
+            self.open_output();
+        }
         self.publish();
         let mut batch: Vec<Command> = Vec::with_capacity(16);
         'outer: loop {
+            #[cfg(test)]
+            test_hooks::with_engine(&self.rt, |h| h.loop_iters += 1);
             let timeout = self.wait_timeout();
             let first = if timeout.is_zero() {
                 self.cmd_rx.try_recv().ok()
@@ -327,6 +442,34 @@ impl EngineThread {
     }
 
     fn wait_timeout_inner(&self) -> Duration {
+        let t = self.wait_timeout_base();
+        if self.opening.is_some() {
+            // Poll the background open often enough to splice its result in time.
+            return t.min(OPEN_POLL);
+        }
+        let idle_paused = self.paused
+            && self.state == EngineState::Paused
+            && !self.awaiting_prime
+            // Zero: the ring still has room to fill; keep the normal cadence until it is full.
+            && !t.is_zero()
+            && self.output.as_ref().is_some_and(|o| !o.feeder.has_pending());
+        if idle_paused {
+            // Nothing to do until a command arrives (cmd_rx wakes the loop at once); device
+            // probes keep their schedule, and errors/late events are handled within the cap.
+            return self
+                .watch
+                .until_due(Instant::now())
+                .unwrap_or(IDLE_PAUSE_WAIT)
+                .clamp(OPEN_POLL, IDLE_PAUSE_WAIT);
+        }
+        t
+    }
+
+    fn wait_timeout_base(&self) -> Duration {
+        if self.closed_idle && self.output.is_none() {
+            // Closed on purpose: no device probes until play/load/seek reopens it.
+            return IDLE_PAUSE_WAIT;
+        }
         let Some(out) = self.output.as_ref() else {
             // Nothing to pump: sleep until the next device probe (or a command), but wake at
             // least once a second.
@@ -366,6 +509,13 @@ impl EngineThread {
     }
 
     fn rt_cmd(&mut self, c: RtCommand) {
+        // A stream paused by the idle policy does not drain its command queue: a burst of
+        // commands (e.g. a dragged EQ slider while paused) would overflow it and force a
+        // needless output rebuild. Run it again; the idle timer pauses it again later.
+        // (Never reopened inline: callers such as `splice` are mid-update.)
+        if self.suspended && !self.restart_suspended_stream() {
+            self.needs_rebuild = true;
+        }
         if let Some(out) = self.output.as_mut() {
             if !out.feeder.command(c) {
                 tracing::warn!("renderer command queue full; rebuilding output");
@@ -427,11 +577,13 @@ impl EngineThread {
                 self.reopen_output(true);
             }
             Command::SetExclusive(on) => self.set_exclusive(on),
+            Command::SetMatchDeviceRate(on) => self.set_match_device_rate(on),
+            Command::SetRaiseDeviceBitDepth(on) => self.set_raise_device_bit_depth(on),
+            Command::SetBypassSystemEffects(on) => self.set_bypass_system_effects(on),
             Command::SetDither(mode) => {
                 self.dither.set_mode(mode);
                 if let Some(out) = self.output.as_mut() {
-                    let bits = output::format_effective_bits(&out.info.sample_format);
-                    out.info.dither = self.dither.armed(bits);
+                    out.info.dither = self.dither.armed(output::dither_bits(&out.info));
                 }
             }
             Command::Shutdown => return false,
@@ -444,7 +596,8 @@ impl EngineThread {
     // ----- transport -------------------------------------------------------------------
 
     fn load(&mut self, path: PathBuf, start_ms: u64, autoplay: bool) {
-        let src = match TrackSource::open(&path) {
+        self.resume_suspended_stream();
+        let src = match open_track(&path) {
             Ok(s) => s,
             Err(e) => {
                 self.emit(EngineEvent::Error {
@@ -480,6 +633,7 @@ impl EngineThread {
         self.last = Some(entry.clone());
         self.next_path = None;
         self.next_src = None;
+        self.opening = None;
         self.dec = None;
         self.end_index = None;
         self.rate_switch_next = None;
@@ -489,7 +643,14 @@ impl EngineThread {
             duration_ms: entry.duration_ms,
         });
         self.set_state(EngineState::Loading);
-        self.prepare_exclusive_for(src.info().sample_rate);
+        // A new track: match the device rate again even if it was changed by hand.
+        self.user_rate_override = false;
+        self.note_source_depth(src.meta());
+        self.prepare_output_for(src.info().sample_rate, src.info().channels);
+        if self.closed_idle {
+            // Closed while idle: open now, at this track's rate (`rate_hint`).
+            self.open_output();
+        }
         self.restart_front(Some(src));
     }
 
@@ -510,12 +671,15 @@ impl EngineThread {
         let Some(mut front) = self.entries.front().cloned() else {
             return;
         };
+        // A new segment primes from here: the idle timer starts over once it is idle again.
+        self.idle_since = None;
         // A reused source (seek within the playing track) sits wherever decoding got to, so it
-        // must be repositioned even for 0. Restarting from the beginning reopens the file
-        // instead: exactly the state of a first play (including encoder-delay trimming).
+        // must be repositioned even for 0. Restarting from the beginning uses a source that was
+        // just opened and never decoded (load), or reopens the file: exactly the state of a
+        // first play (including encoder-delay trimming).
         let mut src = match src {
-            Some(s) if front.base_ms > 0 => s,
-            _ => match TrackSource::open(&front.path) {
+            Some(s) if front.base_ms > 0 || s.is_pristine() => s,
+            _ => match open_track(&front.path) {
                 Ok(s) => s,
                 Err(e) => {
                     self.emit(EngineEvent::Error {
@@ -543,7 +707,7 @@ impl EngineThread {
         let gen = self.gen;
         let paused = self.paused;
         let out = self.output.as_mut().expect("output");
-        let params = track_params(&front, out.feeder.rate());
+        let params = track_params(&front, &out.info);
         let ok = out.feeder.flush(gen)
             && out.feeder.command(RtCommand::SetPaused(paused))
             && out.feeder.command(params);
@@ -584,7 +748,14 @@ impl EngineThread {
             }
             self.rate_switch_next = None;
         }
-        if path.is_some() && path == self.next_path && self.next_src.is_some() {
+        if path.is_some()
+            && path == self.next_path
+            && (self.next_src.is_some()
+                || self
+                    .opening
+                    .as_ref()
+                    .is_some_and(|o| Some(&o.path) == path.as_ref()))
+        {
             return;
         }
         // The successor was already spliced into the ring (the current track hit EOF) but is
@@ -595,15 +766,74 @@ impl EngineThread {
         {
             self.next_src = None;
             self.next_path = None;
+            self.opening = None;
             return;
         }
         self.next_src = None;
+        self.opening = None;
         self.next_path = path;
         let Some(path) = self.next_path.clone() else {
             return;
         };
-        // Preopen to surface errors early and make the splice instant.
-        match TrackSource::open(&path) {
+        // Preopen (in the background) to surface errors early and make the splice instant.
+        self.start_open(path);
+    }
+
+    /// Opens `path` (the queued successor) on a detached `lrc-open` thread; the result is
+    /// picked up by `poll_open` (housekeeping) or waited for in `take_next_source`. The thread
+    /// is never joined: a hung network open must not block anything (dropping `opening`
+    /// cancels it; its late result is discarded).
+    fn start_open(&mut self, path: PathBuf) {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let p = path.clone();
+        let spawned = std::thread::Builder::new()
+            .name("lrc-open".into())
+            .spawn(move || {
+                let _ = tx.send(open_track(&p));
+            });
+        match spawned {
+            Ok(_) => self.opening = Some(PendingOpen { path, rx }),
+            Err(e) => {
+                // `next_path` stays queued: `take_next_source` opens it synchronously at EOF.
+                tracing::warn!("cannot spawn the track opener ({e}); opening at EOF");
+                self.opening = None;
+            }
+        }
+    }
+
+    /// Queues `path` again as the successor (its spliced decode was discarded) and starts
+    /// opening it.
+    fn requeue_next(&mut self, path: PathBuf) {
+        self.next_src = None;
+        self.opening = None;
+        self.next_path = Some(path.clone());
+        self.start_open(path);
+    }
+
+    /// Housekeeping: takes a finished background open.
+    fn poll_open(&mut self) {
+        let Some(o) = self.opening.as_ref() else {
+            return;
+        };
+        match o.rx.try_recv() {
+            Ok(res) => {
+                let o = self.opening.take().expect("opening");
+                self.on_next_opened(o.path, res);
+            }
+            // (`open_track` is panic-guarded; should the thread die anyway, the successor is
+            // opened synchronously at EOF.)
+            Err(TryRecvError::Disconnected) => self.opening = None,
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+
+    /// The background open of the successor `path` finished.
+    fn on_next_opened(&mut self, path: PathBuf, res: anyhow::Result<TrackSource>) {
+        if self.next_path.as_ref() != Some(&path) || self.next_src.is_some() {
+            // Superseded (set_next/load/stop/seek changed the queue meanwhile).
+            return;
+        }
+        match res {
             Ok(src) => self.next_src = Some(src),
             Err(e) => {
                 self.emit(EngineEvent::Error {
@@ -630,13 +860,58 @@ impl EngineThread {
         }
     }
 
+    /// How long `take_next_source` may wait for a successor still being opened: what the ring
+    /// holds beyond the prebuffer, less a 100 ms margin, at most `OPEN_WAIT_MAX`.
+    #[cfg_attr(test, allow(dead_code))]
+    fn open_wait_budget(&self) -> Duration {
+        let Some(out) = self.output.as_ref() else {
+            return Duration::ZERO;
+        };
+        let ch = out.feeder.channels().max(1) as u64;
+        let rate = out.feeder.rate().max(1) as u64;
+        let queued = out.feeder.capacity().saturating_sub(out.feeder.free()) as u64;
+        let fill_ms = queued / ch * 1000 / rate;
+        open_wait_budget(fill_ms, self.cfg.prebuffer_ms as u64)
+    }
+
     fn take_next_source(&mut self) -> Option<TrackSource> {
         if let Some(src) = self.next_src.take() {
             self.next_path = None;
+            self.opening = None;
             return Some(src);
         }
+        if let Some(o) = self.opening.as_ref() {
+            // Tests wait for the opener (deterministic splices); a real output waits only as
+            // long as the ring can cover, then the successor is spliced late at the End index
+            // (`on_next_opened`) when the open completes.
+            #[cfg(test)]
+            let got = o.rx.recv().map_err(|_| RecvTimeoutError::Disconnected);
+            #[cfg(not(test))]
+            let got = o.rx.recv_timeout(self.open_wait_budget());
+            match got {
+                Ok(res) => {
+                    self.opening = None;
+                    let path = self.next_path.take()?;
+                    return match res {
+                        Ok(src) => Some(src),
+                        Err(e) => {
+                            self.emit(EngineEvent::Error {
+                                path: Some(path),
+                                message: format!("{e:#}"),
+                            });
+                            None
+                        }
+                    };
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    tracing::debug!("next track still opening at EOF; splicing it late");
+                    return None;
+                }
+                Err(RecvTimeoutError::Disconnected) => self.opening = None,
+            }
+        }
         let path = self.next_path.take()?;
-        match TrackSource::open(&path) {
+        match open_track(&path) {
             Ok(s) => Some(s),
             Err(e) => {
                 self.emit(EngineEvent::Error {
@@ -664,8 +939,8 @@ impl EngineThread {
             meta,
         };
         // The gain must reach the renderer before the marker that starts the track.
-        if let Some(rate) = self.output.as_ref().map(|o| o.feeder.rate()) {
-            self.rt_cmd(track_params(&entry, rate));
+        if let Some(params) = self.output.as_ref().map(|o| track_params(&entry, &o.info)) {
+            self.rt_cmd(params);
         }
         self.rt_marker(Marker::TrackStart {
             gen,
@@ -685,11 +960,13 @@ impl EngineThread {
     fn play(&mut self) {
         match self.state {
             EngineState::Paused => {
+                self.wake_output();
                 self.paused = false;
                 self.rt_cmd(RtCommand::SetPaused(false));
                 self.set_state(EngineState::Playing);
             }
             EngineState::Loading => {
+                self.wake_output();
                 self.paused = false;
                 self.rt_cmd(RtCommand::SetPaused(false));
             }
@@ -734,6 +1011,7 @@ impl EngineThread {
         self.dec = None;
         self.next_path = None;
         self.next_src = None;
+        self.opening = None;
         self.end_index = None;
         self.rate_switch_next = None;
         self.set_state(EngineState::Stopped);
@@ -746,6 +1024,7 @@ impl EngineThread {
             }
             return;
         }
+        self.wake_output();
         let front_seq = self.entries[0].seq;
         let src = match self.dec.take() {
             Some(d) if d.seq == front_seq => Some(d.src),
@@ -753,8 +1032,7 @@ impl EngineThread {
         };
         if self.entries.len() > 1 {
             // We were already decoding the gapless successor; queue it again.
-            self.next_path = Some(self.entries[1].path.clone());
-            self.next_src = None;
+            self.requeue_next(self.entries[1].path.clone());
         }
         self.entries.truncate(1);
         self.entries[0].base_ms = ms;
@@ -904,9 +1182,15 @@ impl EngineThread {
         if std::mem::take(&mut self.needs_rebuild) && self.output.is_some() {
             self.reopen_output(false);
         }
+        self.poll_open();
         let mut err = None;
         while let Ok(e) = self.err_rx.try_recv() {
             err = Some(e);
+        }
+        if self.closed_idle && self.output.is_none() {
+            // A late error of the stream closed for idleness: nothing to reopen until
+            // play/load/seek wants the device again.
+            err = None;
         }
         if let Some(e) = err {
             self.emit(EngineEvent::Error {
@@ -941,7 +1225,7 @@ impl EngineThread {
             self.last_callbacks = (self.rt.callbacks.load(Ordering::Relaxed), now);
         }
 
-        if self.cfg.output == OutputMode::Cpal && self.watch.is_due(now) {
+        if self.cfg.output == OutputMode::Cpal && !self.closed_idle && self.watch.is_due(now) {
             match self.output.as_ref() {
                 None => {
                     // Backed-off retry; open_output() reschedules the next one on failure.
@@ -961,21 +1245,163 @@ impl EngineThread {
                             .device_pref
                             .as_deref()
                             .is_some_and(output::output_device_exists);
+                    let default_changed =
+                        if !pref_back && policy.follow_default && policy.cheap_probes {
+                            output::default_output_device_name().filter(|c| *c != name)
+                        } else {
+                            None
+                        };
                     if pref_back {
                         tracing::info!("preferred output device {:?} is back", self.device_pref);
                         self.reopen_output(true);
-                    } else if policy.follow_default && policy.cheap_probes {
-                        let current = output::default_output_device_name();
-                        if current.is_some() && current.as_deref() != Some(name.as_str()) {
-                            tracing::info!("default output device changed to {:?}", current);
-                            self.reopen_output(true);
-                        }
+                    } else if let Some(current) = default_changed {
+                        tracing::info!("default output device changed to {current:?}");
+                        self.reopen_output(true);
+                    } else {
+                        #[cfg(target_os = "macos")]
+                        self.check_external_rate_change();
                     }
                 }
             }
         }
 
         self.track_progress();
+        self.apply_idle_policy(now);
+    }
+
+    /// The transport is idle (paused or stopped): after a while the output stream is paused
+    /// (cpal: no more IO callbacks, the system may sleep) or closed (WASAPI exclusive: the DAC
+    /// is released for other apps). `wake_output` undoes it on play/load/seek.
+    fn apply_idle_policy(&mut self, now: Instant) {
+        let idle = match self.state {
+            EngineState::Stopped => Some(EngineState::Stopped),
+            EngineState::Paused if self.entries.is_empty() => Some(EngineState::Stopped),
+            EngineState::Paused => Some(EngineState::Paused),
+            EngineState::Playing | EngineState::Loading => None,
+        };
+        let Some(idle_state) = idle else {
+            self.idle_since = None;
+            return;
+        };
+        let since = *self.idle_since.get_or_insert(now);
+        // A fresh segment must reach the renderer first (priming needs IO callbacks).
+        if self.suspended
+            || self.closed_idle
+            || (self.awaiting_prime && idle_state == EngineState::Paused)
+        {
+            return;
+        }
+        let Some(kind) = self.backend_kind() else {
+            return;
+        };
+        #[allow(unused_mut)]
+        let mut idle_for = now.saturating_duration_since(since);
+        #[cfg(test)]
+        {
+            let scale = test_hooks::with_engine(&self.rt, |h| h.idle_time_scale).max(1);
+            idle_for *= scale;
+        }
+        // A stopped output still plays out its tail (the last track's end or the stop's
+        // fade-out) through the presentation latency (AirPlay ~2 s): not before that.
+        let stopped_tail = self.drain_wait_tail().unwrap_or_default() + IDLE_TAIL_MARGIN;
+        match idle_action(idle_state, kind, idle_for, stopped_tail) {
+            IdleAction::None => {}
+            IdleAction::PauseStream => {
+                let paused = match self.output.as_ref().map(|o| &o.backend) {
+                    Some(Backend::Cpal(stream)) => stream.pause().map_err(|e| e.to_string()),
+                    _ => Ok(()),
+                };
+                match paused {
+                    Ok(()) => {
+                        tracing::debug!("output idle for {idle_for:?}: stream paused");
+                        self.suspended = true;
+                    }
+                    Err(e) => {
+                        // Some backends (ALSA plugs) cannot pause: keep the stream running and
+                        // try again after another idle period.
+                        tracing::debug!("pausing the idle output failed: {e}");
+                        self.idle_since = Some(now);
+                    }
+                }
+            }
+            IdleAction::CloseOutput => self.close_output_idle(),
+        }
+    }
+
+    /// What `idle_action` is decided for (the current output's backend).
+    fn backend_kind(&self) -> Option<BackendKind> {
+        let kind = match &self.output.as_ref()?.backend {
+            Backend::Cpal(_) => BackendKind::Cpal,
+            #[cfg(windows)]
+            Backend::Wasapi(_) => BackendKind::Wasapi,
+            #[cfg(windows)]
+            Backend::WasapiShared(_) => BackendKind::WasapiShared,
+            Backend::Manual => BackendKind::Manual,
+        };
+        #[cfg(test)]
+        if let Some(k) = test_hooks::with_engine(&self.rt, |h| h.idle_backend) {
+            return Some(k);
+        }
+        Some(kind)
+    }
+
+    /// Closes the output of an idle transport (see `apply_idle_policy`); the audible track
+    /// stays queued at its audible position and resumes from there on wake.
+    fn close_output_idle(&mut self) {
+        tracing::info!("output idle: closing the device until playback resumes");
+        let info = self.output.as_ref().map(|o| o.info.clone());
+        let src = self.release_output();
+        // Keep the front track's decoder: the reopen seeks it instead of reopening the file.
+        if let (Some(src), Some(front)) = (src, self.entries.front()) {
+            self.dec = Some(Decoding {
+                src,
+                conv: None,
+                seq: front.seq,
+                origin: 0,
+            });
+        }
+        self.closed_idle = true;
+        self.closed_info = info;
+    }
+
+    /// Undoes an idle suspend/close before the transport plays or moves again.
+    fn wake_output(&mut self) {
+        self.idle_since = None;
+        self.resume_suspended_stream();
+        if self.closed_idle {
+            // Reopens and restarts the front track at the position it was closed at.
+            self.reopen_output(false);
+            self.last_callbacks = (self.rt.callbacks.load(Ordering::Relaxed), Instant::now());
+        }
+    }
+
+    /// Restarts a stream paused by the idle policy (reopens the output if that fails).
+    fn resume_suspended_stream(&mut self) {
+        if !self.restart_suspended_stream() {
+            self.reopen_output(false);
+        }
+    }
+
+    /// `resume_suspended_stream` without the reopen: `false` when the stream would not run
+    /// again (the caller reopens the output, now or through `needs_rebuild`).
+    fn restart_suspended_stream(&mut self) -> bool {
+        self.idle_since = None;
+        if !std::mem::take(&mut self.suspended) {
+            return true;
+        }
+        let resumed = match self.output.as_ref().map(|o| &o.backend) {
+            Some(Backend::Cpal(stream)) => stream.play().map_err(|e| e.to_string()),
+            _ => Ok(()),
+        };
+        // The stall watchdog must not count the suspended time as a stall.
+        self.last_callbacks = (self.rt.callbacks.load(Ordering::Relaxed), Instant::now());
+        match resumed {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("resuming the idle output failed ({e}); reopening it");
+                false
+            }
+        }
     }
 
     fn track_progress(&mut self) {
@@ -1038,6 +1464,9 @@ impl EngineThread {
             follow_default: info.follows_default,
             preferred_missing: self.device_pref.as_ref().is_some_and(|p| *p != info.name),
             cheap_probes: !output::ALSA_HOST,
+            // CoreAudio: an external change of the device's nominal rate (Audio MIDI Setup)
+            // makes AUHAL resample silently; it is noticed by this periodic check.
+            watch_rate: cfg!(target_os = "macos"),
         }
     }
 
@@ -1061,6 +1490,10 @@ impl EngineThread {
     }
 
     fn open_output(&mut self) -> bool {
+        // Any open means a device is wanted now: a failure falls back to the device retry.
+        self.suspended = false;
+        self.closed_idle = false;
+        self.closed_info = None;
         let opened = match self.cfg.output.clone() {
             OutputMode::Manual {
                 sample_rate,
@@ -1074,19 +1507,33 @@ impl EngineThread {
                 if let Ok(mut slot) = self.manual_slot.lock() {
                     *slot = Some(renderer);
                 }
+                #[allow(unused_mut)]
+                let mut info = DeviceInfo {
+                    name: "manual".into(),
+                    sample_rate,
+                    channels,
+                    sample_format: "F32".into(),
+                    buffer_frames: None,
+                    follows_default: false,
+                    exclusive: false,
+                    dither: false,
+                    ..Default::default()
+                };
+                #[cfg(test)]
+                if let Some((fmt, phys)) =
+                    test_hooks::with_engine(&self.rt, |h| h.manual_format.clone())
+                {
+                    info.sample_format = fmt;
+                    info.physical_bits = phys;
+                }
                 Some(Output {
                     feeder,
-                    info: DeviceInfo {
-                        name: "manual".into(),
-                        sample_rate,
-                        channels,
-                        sample_format: "F32".into(),
-                        buffer_frames: None,
-                        follows_default: false,
-                        exclusive: false,
-                        dither: false,
-                    },
+                    info,
                     backend: Backend::Manual,
+                    rate_caps: Vec::new(),
+                    device_id: None,
+                    pending_rate: None,
+                    phys_live: None,
                 })
             }
             OutputMode::Cpal => {
@@ -1106,6 +1553,9 @@ impl EngineThread {
                     feeder_slot = Some(f);
                     renderer
                 };
+                // An option was switched off: put the devices back before opening again (the
+                // old stream is already gone).
+                self.run_pending_restore();
                 // Exclusive first when wanted; any failure falls back to the shared output.
                 #[cfg_attr(not(windows), allow(unused_mut))]
                 let mut exclusive: Option<(Backend, DeviceInfo)> = None;
@@ -1124,7 +1574,7 @@ impl EngineThread {
                         match output_wasapi::open_exclusive(
                             self.device_pref.as_deref(),
                             self.cfg.buffer_ms,
-                            self.rate_hint,
+                            self.source_hint(),
                             &mut make,
                             self.err_tx.clone(),
                             &self.dither,
@@ -1144,25 +1594,83 @@ impl EngineThread {
                         }
                     }
                 }
+                // Not exclusive: the Raw shared stream when asked for (cpal if it fails).
+                #[cfg(windows)]
+                if exclusive.is_none() && self.raw_shared_wanted(now) {
+                    match output_wasapi::open_shared_raw(
+                        self.device_pref.as_deref(),
+                        self.cfg.buffer_ms,
+                        &mut make,
+                        self.err_tx.clone(),
+                    ) {
+                        Ok((stream, info)) => {
+                            self.raw_failed = None;
+                            self.raw_opened_at = Some(now);
+                            exclusive = Some((Backend::WasapiShared(stream), info));
+                        }
+                        Err(reason) => {
+                            if self.raw_failed.as_deref() != Some(reason.as_str()) {
+                                tracing::warn!(
+                                    "WASAPI Raw shared output failed, using the cpal output: \
+                                     {reason}"
+                                );
+                            } else {
+                                tracing::debug!("WASAPI Raw shared output failed: {reason}");
+                            }
+                            self.raw_failed = Some(reason);
+                        }
+                    }
+                }
+                let mac = output::MacOpenOpts {
+                    target_rate: self.rate_hint,
+                    match_rate: self.cfg.match_device_rate && !self.user_rate_override,
+                    raise_depth: self.cfg.raise_device_bit_depth,
+                };
                 let result = match exclusive {
-                    Some(opened) => Ok(opened),
+                    Some((backend, info)) => Ok((backend, info, Vec::new(), None, None, None)),
                     None => output::open_cpal(
                         self.device_pref.as_deref(),
                         self.cfg.buffer_ms,
                         &mut make,
                         self.err_tx.clone(),
                         &self.dither,
+                        mac,
                     )
-                    .map(|(stream, info)| (Backend::Cpal(stream), info)),
+                    .map(|o| {
+                        if let Some(r) = o.restore {
+                            self.note_device_changes(r);
+                        }
+                        (
+                            Backend::Cpal(o.stream),
+                            o.info,
+                            o.rate_caps,
+                            o.device_id,
+                            o.pending_rate,
+                            Some(o.phys_bits),
+                        )
+                    }),
                 };
                 match result {
-                    Ok((backend, info)) => {
+                    Ok((backend, info, rate_caps, device_id, pending_rate, phys_live)) => {
                         let policy = self.present_policy(&info);
                         self.watch.opened(Instant::now(), policy);
+                        // The device in use changed (SetDevice, default device, fallback):
+                        // put back what we changed on the devices no longer used.
+                        #[cfg(target_os = "macos")]
+                        if let Some(new_id) = device_id {
+                            self.restore_other_devices(
+                                new_id,
+                                output_coreaudio::device_uid(new_id).as_deref(),
+                            );
+                        }
                         Some(Output {
                             feeder: feeder_slot.expect("feeder"),
                             info,
                             backend,
+                            rate_caps,
+                            device_id,
+                            pending_rate,
+                            phys_live,
                         })
                     }
                     Err(e) => {
@@ -1202,18 +1710,37 @@ impl EngineThread {
 
     /// Rebuilds the output (device change/error) and resumes the audible track where it was.
     /// `graceful`: the old device still works, so fade out before tearing it down.
-    /// Time for a fade-out sent now to have left the device (fade + device buffer + margin);
-    /// `None` when there is no cpal stream to wait for.
+    /// Time for a fade-out sent now to have left the device (fade + device buffer + margin +
+    /// at most `DRAIN_LATENCY_CAP` of the presentation latency); `None` when there is no
+    /// cpal stream to wait for.
     fn drain_wait(&self) -> Option<Duration> {
+        self.drain_wait_with(DRAIN_LATENCY_CAP)
+    }
+
+    /// Like `drain_wait`, but until the last rendered sample has reached the speaker (the
+    /// whole presentation latency, at most `TAIL_LATENCY_MAX`): for a track's natural end.
+    fn drain_wait_tail(&self) -> Option<Duration> {
+        self.drain_wait_with(TAIL_LATENCY_MAX)
+    }
+
+    fn drain_wait_with(&self, latency_cap: Duration) -> Option<Duration> {
         match self.output.as_ref() {
             Some(Output { backend, info, .. }) if !matches!(backend, Backend::Manual) => {
+                let rate = info.sample_rate.max(1) as u64;
                 // Unknown (default) buffer: assume a generous 50 ms.
                 let buffer_ms = info
                     .buffer_frames
-                    .map(|f| f as u64 * 1000 / info.sample_rate.max(1) as u64)
+                    .map(|f| f as u64 * 1000 / rate)
                     .unwrap_or(50);
-                Some(Duration::from_millis(
-                    self.cfg.fade_ms as u64 + buffer_ms + 20,
+                let latency_ms = info
+                    .presentation_latency_frames
+                    .map_or(0, |f| f as u64 * 1000 / rate)
+                    .min(latency_cap.as_millis() as u64);
+                Some(drain_wait_for(
+                    info.exclusive,
+                    buffer_ms,
+                    self.cfg.fade_ms,
+                    latency_ms,
                 ))
             }
             _ => None,
@@ -1231,6 +1758,44 @@ impl EngineThread {
                 std::thread::sleep(wait);
             }
         }
+        let src = self.release_output();
+        if self.cfg.exclusive || self.cfg.match_device_rate {
+            // An exclusive (or rate-matched) output reopens at the audible track's rate.
+            let probed = self
+                .entries
+                .front()
+                // Only when the decoder cannot tell (as before: no extra file read otherwise).
+                .filter(|_| src.as_ref().and_then(|s| s.info().sample_rate).is_none())
+                .and_then(|front| super::source::probe_track(&front.path).ok());
+            self.rate_hint = src
+                .as_ref()
+                .and_then(|s| s.info().sample_rate)
+                .or_else(|| probed.as_ref()?.sample_rate)
+                .or(self.rate_hint);
+            self.channels_hint = src
+                .as_ref()
+                .and_then(|s| s.info().channels)
+                .or_else(|| probed.as_ref()?.channels)
+                .or(self.channels_hint);
+            // The probe reads no bit depth: keep the hint of the load in that case.
+            if let Some(s) = src.as_ref() {
+                self.note_source_depth(s.meta());
+            }
+        }
+        if self.open_output() && !self.entries.is_empty() {
+            self.restart_front(src);
+            if self.state == EngineState::Playing {
+                // Brief re-prime; report Loading until audio flows again.
+                self.set_state(EngineState::Loading);
+            }
+        }
+        // On failure open_output() already reported Error + DeviceChanged{None}; the device
+        // poll retries and resumes the front entry when an output becomes available.
+    }
+
+    /// Drops the output and rewinds the queue to the audible track at its audible position
+    /// (a spliced successor is queued again). Returns the front track's decoder, if any.
+    fn release_output(&mut self) -> Option<TrackSource> {
         let resume_ms = self.entries.front().map(|front| {
             let clock = self.rt.clock.read();
             if self.output.is_some() && clock.track_seq == front.seq && clock.gen >= front.gen {
@@ -1249,42 +1814,35 @@ impl EngineThread {
             Some(d) if Some(d.seq) == front_seq => Some(d.src),
             _ => None,
         };
-        if self.cfg.exclusive {
-            // An exclusive output reopens at the audible track's rate.
-            let probed = || {
-                let front = self.entries.front()?;
-                super::source::probe_track(&front.path).ok()?.sample_rate
-            };
-            self.rate_hint = src
-                .as_ref()
-                .and_then(|s| s.info().sample_rate)
-                .or_else(probed)
-                .or(self.rate_hint);
-        }
         if self.entries.len() > 1 {
-            self.next_path = Some(self.entries[1].path.clone());
-            self.next_src = None;
+            self.requeue_next(self.entries[1].path.clone());
         }
         self.entries.truncate(1);
         if let (Some(front), Some(ms)) = (self.entries.front_mut(), resume_ms) {
             front.base_ms = ms;
         }
         self.end_index = None;
-        if self.open_output() && !self.entries.is_empty() {
-            self.restart_front(src);
-            if self.state == EngineState::Playing {
-                // Brief re-prime; report Loading until audio flows again.
-                self.set_state(EngineState::Loading);
-            }
-        }
-        // On failure open_output() already reported Error + DeviceChanged{None}; the device
-        // poll retries and resumes the front entry when an output becomes available.
+        src
     }
 
     // ----- DSP / normalization ------------------------------------------------------------
 
     fn track_gain(&self, path: &std::path::Path, meta: &TrackMeta) -> TrackGain {
-        resolve_gain(&self.norm, &meta.replay_gain, self.hints.get(path))
+        let mut hint = self.hints.get(path).copied();
+        let dev_ch = self.output.as_ref().map_or(2, |o| o.feeder.channels());
+        if let Some(h) = hint.as_mut().filter(|_| meta.channels == 1 && dev_ch >= 2) {
+            // A mono file is measured with one channel's weight, but plays on (at least) two
+            // speakers: as loud as a stereo file with L = R, i.e. +3.01 dB. Lowering the gain
+            // is always peak-safe. It is lowered before the peak cap, so a quiet mono track
+            // whose gain is capped by its peak ends up exactly where the stereo file would.
+            // (Tag gains are left alone, scanners differ on this: `resolve_gain` prefers tags
+            // over the hint.)
+            h.track_gain_db -= MONO_ON_STEREO_DB;
+            if let Some(a) = h.album_gain_db.as_mut() {
+                *a -= MONO_ON_STEREO_DB;
+            }
+        }
+        resolve_gain(&self.norm, &meta.replay_gain, hint.as_ref())
     }
 
     /// Recomputes every queued entry's gain and sends the changed ones (the renderer ramps the
@@ -1294,7 +1852,7 @@ impl EngineThread {
     /// track already being heard, which would be an audible volume jump shortly after the start.
     /// Settings changes (`only == None`) apply to it with a ramp.
     fn refresh_gains(&mut self, only: Option<&std::path::Path>) {
-        let rate = self.output.as_ref().map(|o| o.feeder.rate());
+        let dev = self.output.as_ref().map(|o| o.info.clone());
         let keep_front = only.is_some() && self.front_was_heard();
         let mut cmds: Vec<RtCommand> = Vec::new();
         for i in 0..self.entries.len() {
@@ -1305,8 +1863,8 @@ impl EngineThread {
             let g = self.track_gain(&e.path, &e.meta);
             if g != e.gain {
                 self.entries[i].gain = g;
-                if let Some(rate) = rate {
-                    cmds.push(track_params(&self.entries[i], rate));
+                if let Some(dev) = dev.as_ref() {
+                    cmds.push(track_params(&self.entries[i], dev));
                 }
             }
         }
@@ -1461,6 +2019,227 @@ impl EngineThread {
         }
     }
 
+    /// The source format of the audible track, as known to the exclusive negotiation.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn source_hint(&self) -> SourceHint {
+        SourceHint {
+            rate: self.rate_hint,
+            channels: self.channels_hint,
+            bits: self.bits_hint,
+            is_float: self.float_hint,
+        }
+    }
+
+    /// Records the bit depth / float-ness of the track an exclusive output opens for.
+    fn note_source_depth(&mut self, meta: &TrackMeta) {
+        self.float_hint = output_wasapi::source_is_float(meta.codec);
+        self.bits_hint = if self.float_hint { None } else { meta.bits };
+    }
+
+    // ----- WASAPI Raw shared output -----------------------------------------------------
+
+    /// Whether the next shared open should try the WASAPI Raw shared stream.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn raw_shared_wanted(&mut self, now: Instant) -> bool {
+        if !self.cfg.bypass_system_effects || !output_wasapi::SUPPORTED {
+            return false;
+        }
+        match self.raw_suppressed_until {
+            Some(until) if now < until => false,
+            _ => {
+                self.raw_suppressed_until = None;
+                true
+            }
+        }
+    }
+
+    fn set_bypass_system_effects(&mut self, on: bool) {
+        if self.cfg.bypass_system_effects == on {
+            return;
+        }
+        self.cfg.bypass_system_effects = on;
+        // An explicit user choice: try (and report) again.
+        self.raw_failed = None;
+        self.raw_suppressed_until = None;
+        if !output_wasapi::SUPPORTED || self.cfg.output != OutputMode::Cpal {
+            return;
+        }
+        // Only a shared output changes; an exclusive one (or none yet) picks it up when it
+        // is next opened as shared.
+        let shared = match self.output.as_ref().map(|o| &o.backend) {
+            Some(Backend::Cpal(_)) => true,
+            #[cfg(windows)]
+            Some(Backend::WasapiShared(_)) => true,
+            _ => false,
+        };
+        if shared {
+            self.reopen_output(true);
+        }
+    }
+
+    // ----- macOS device options ---------------------------------------------------------
+
+    fn set_match_device_rate(&mut self, on: bool) {
+        // An explicit user choice: match from now on, whatever happened before.
+        self.user_rate_override = false;
+        if self.cfg.match_device_rate == on {
+            return;
+        }
+        self.cfg.match_device_rate = on;
+        if !cfg!(target_os = "macos") || self.cfg.output != OutputMode::Cpal {
+            return;
+        }
+        if on {
+            // Stopped/paused: switch now (to the front track's rate). While playing, the
+            // next track (load or gapless boundary) switches.
+            let playing =
+                !self.paused && matches!(self.state, EngineState::Playing | EngineState::Loading);
+            if !playing && !self.entries.is_empty() {
+                self.reopen_output(true);
+            }
+        } else {
+            self.pending_restore.0 = true;
+            self.reopen_output(true);
+        }
+    }
+
+    fn set_raise_device_bit_depth(&mut self, on: bool) {
+        if self.cfg.raise_device_bit_depth == on {
+            return;
+        }
+        self.cfg.raise_device_bit_depth = on;
+        if !cfg!(target_os = "macos") || self.cfg.output != OutputMode::Cpal {
+            return;
+        }
+        if !on {
+            self.pending_restore.1 = true;
+        }
+        self.reopen_output(true);
+    }
+
+    /// Records what an open changed on a device (merged per device, so the original state
+    /// is the one from before the first change).
+    fn note_device_changes(&mut self, r: DeviceRestore) {
+        match self
+            .mac_restore
+            .iter_mut()
+            .find(|x| x.is_device(r.id, r.uid.as_deref()))
+        {
+            Some(x) => x.merge(r),
+            None => self.mac_restore.push(r),
+        }
+    }
+
+    /// An output was opened on the device `id` (UID `uid`): puts back what this process
+    /// changed on every other device (the previous one after a device switch). A device
+    /// that is not present keeps its record (restored when it is used again, or on quit).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn restore_other_devices(&mut self, id: u32, uid: Option<&str>) {
+        self.mac_restore
+            .retain_mut(|r| r.is_device(id, uid) || !r.restore());
+    }
+
+    /// Runs the restores requested by switching an option off (see `pending_restore`).
+    fn run_pending_restore(&mut self) {
+        let (rate, phys) = std::mem::take(&mut self.pending_restore);
+        if !rate && !phys {
+            return;
+        }
+        for r in &mut self.mac_restore {
+            if rate {
+                r.restore_rate();
+            }
+            if phys {
+                r.restore_physical();
+            }
+        }
+        self.mac_restore.retain(|r| !r.is_empty());
+    }
+
+    /// macOS: the device's nominal rate was changed outside the app (Audio MIDI Setup,
+    /// another app): AUHAL now resamples behind our back and `DeviceInfo` is stale. Reopen
+    /// at the new rate; with rate matching on, keep it for the rest of this track.
+    #[cfg(target_os = "macos")]
+    fn check_external_rate_change(&mut self) {
+        let Some(Output {
+            backend: Backend::Cpal(_),
+            info,
+            device_id: Some(id),
+            ..
+        }) = self.output.as_ref()
+        else {
+            return;
+        };
+        let nominal = output_coreaudio::nominal_rate(*id);
+        if !output_coreaudio::rate_changed(info.sample_rate, nominal) {
+            self.check_physical_format_change();
+            return;
+        }
+        if nominal.is_some() && nominal == self.output.as_ref().and_then(|o| o.pending_rate) {
+            // Our own switch (accepted, but slower than `set_nominal_rate` waited) completed:
+            // reopen at it, matching stays on.
+            tracing::info!(
+                "{}: device finished switching to {:?} Hz; reopening",
+                info.name,
+                nominal
+            );
+            self.reopen_output(true);
+            return;
+        }
+        tracing::info!(
+            "{}: device rate changed outside the app ({} -> {:?} Hz); reopening",
+            info.name,
+            info.sample_rate,
+            nominal
+        );
+        if self.cfg.match_device_rate {
+            self.user_rate_override = true;
+        }
+        self.reopen_output(true);
+    }
+
+    /// macOS: the device's physical format changed after the open (Audio MIDI Setup, or a
+    /// raise that settled late): follow it without a reopen (the stream's pre-dither depth,
+    /// `DeviceInfo`, and the requantization flag of the queued tracks).
+    #[cfg(target_os = "macos")]
+    fn check_physical_format_change(&mut self) {
+        let Some(out) = self.output.as_mut() else {
+            return;
+        };
+        let (Backend::Cpal(_), Some(id)) = (&out.backend, out.device_id) else {
+            return;
+        };
+        let phys = output_coreaudio::physical_bits(id);
+        let raisable = output_coreaudio::physical_raisable(id);
+        if phys == out.info.physical_bits && raisable == out.info.physical_raisable {
+            return;
+        }
+        tracing::info!(
+            "{}: physical format changed ({:?} -> {:?} bit)",
+            out.info.name,
+            out.info.physical_bits,
+            phys
+        );
+        out.info.physical_bits = phys;
+        out.info.physical_raisable = raisable;
+        if let Some(live) = out.phys_live.as_ref() {
+            if out.info.sample_format == "F32" {
+                live.store(phys.unwrap_or(0), Ordering::Relaxed);
+            }
+        }
+        out.info.dither = self.dither.armed(output::dither_bits(&out.info));
+        // The snapshot (`publish`) carries the new `DeviceInfo` to the signal-path view.
+        let info = out.info.clone();
+        let cmds: Vec<RtCommand> = self
+            .entries
+            .iter()
+            .map(|e| track_params(e, &info))
+            .collect();
+        for c in cmds {
+            self.rt_cmd(c);
+        }
+    }
+
     /// The running stream failed (error/stall); feeds the exclusive fallback policy.
     fn note_stream_failure(&mut self, reason: &str) {
         #[cfg(windows)]
@@ -1470,12 +2249,32 @@ impl EngineThread {
         ) {
             self.excl.stream_failed(reason, Instant::now());
         }
+        #[cfg(windows)]
+        if matches!(
+            self.output.as_ref().map(|o| &o.backend),
+            Some(Backend::WasapiShared(_))
+        ) {
+            let now = Instant::now();
+            if self
+                .raw_opened_at
+                .take()
+                .is_some_and(|t| now.saturating_duration_since(t) < output_wasapi::QUICK_FAILURE)
+            {
+                tracing::warn!(
+                    "the WASAPI Raw shared stream failed right after starting ({reason}); using \
+                     the cpal output for {:?}",
+                    output_wasapi::SUPPRESS_FOR
+                );
+                self.raw_suppressed_until = Some(now + output_wasapi::SUPPRESS_FOR);
+            }
+        }
         #[cfg(not(windows))]
         let _ = reason;
     }
 
     /// Whether `src` (the gapless successor) cannot be spliced because the exclusive output
-    /// has to be reopened at its sample rate.
+    /// has to be reopened at its sample rate or channel count (or, on macOS with
+    /// `match_device_rate`, the device at its sample rate).
     fn needs_rate_switch(&self, src: &TrackSource) -> bool {
         #[cfg(windows)]
         if let Some(Output {
@@ -1485,42 +2284,93 @@ impl EngineThread {
         }) = self.output.as_ref()
         {
             return self.cfg.exclusive
+                && output_wasapi::needs_format_reopen(
+                    info.sample_rate,
+                    info.channels,
+                    src.info().sample_rate,
+                    output_wasapi::target_channels(src.info().channels, stream.mix_channels),
+                    &stream.supported,
+                );
+        }
+        // macOS: the device's nominal rate follows the track (rates the device takes only).
+        #[cfg(target_os = "macos")]
+        if let Some(Output {
+            backend: Backend::Cpal(_),
+            info,
+            rate_caps,
+            ..
+        }) = self.output.as_ref()
+        {
+            return self.cfg.match_device_rate
                 && output_wasapi::needs_rate_reopen(
                     info.sample_rate,
                     src.info().sample_rate,
-                    &stream.supported_rates,
+                    rate_caps,
                 );
         }
         let _ = src;
         false
     }
 
-    /// Before a track at `rate` starts (load): reopens an exclusive output at that rate, or
-    /// retries exclusive mode after an earlier fallback (at most every `RETRY_AFTER`).
-    fn prepare_exclusive_for(&mut self, rate: Option<u32>) {
+    /// Before a track at `rate` Hz with `channels` channels starts (load): reopens an
+    /// exclusive output at that format, or retries exclusive mode after an earlier fallback
+    /// (at most every `RETRY_AFTER`). On macOS with `match_device_rate`, reopens the shared
+    /// output so that the device switches to that rate.
+    fn prepare_output_for(&mut self, rate: Option<u32>, channels: Option<u16>) {
         if rate.is_some() {
             self.rate_hint = rate;
+        }
+        // A new track: its own channel count (unknown means stereo, not the previous one's).
+        self.channels_hint = channels;
+        #[cfg(target_os = "macos")]
+        if self.cfg.output == OutputMode::Cpal && self.cfg.match_device_rate {
+            let reopen = match self.output.as_ref() {
+                Some(Output {
+                    backend: Backend::Cpal(_),
+                    info,
+                    rate_caps,
+                    ..
+                }) => output_wasapi::needs_rate_reopen(info.sample_rate, rate, rate_caps),
+                _ => false,
+            };
+            if reopen {
+                tracing::info!(
+                    "reopening the output for a {rate:?} Hz track (device rate matching)"
+                );
+                if let Some(wait) = self.drain_wait() {
+                    self.rt_cmd(RtCommand::SetPaused(true));
+                    std::thread::sleep(wait);
+                }
+                // The old stream goes before the device changes its rate.
+                self.output = None;
+                self.open_output();
+            }
+            return;
         }
         if self.cfg.output != OutputMode::Cpal || !self.cfg.exclusive || !output_wasapi::SUPPORTED {
             return;
         }
+        #[cfg(windows)]
         let now = Instant::now();
-        let reopen = match self
-            .output
-            .as_ref()
-            .map(|o| (&o.backend, o.info.sample_rate))
-        {
+        let reopen = match self.output.as_ref().map(|o| (&o.backend, &o.info)) {
             #[cfg(windows)]
-            Some((Backend::Wasapi(stream), current)) => {
-                output_wasapi::needs_rate_reopen(current, rate, &stream.supported_rates)
-            }
-            Some((Backend::Cpal(_), _)) => self.excl.retry_due(now),
+            Some((Backend::Wasapi(stream), info)) => output_wasapi::needs_format_reopen(
+                info.sample_rate,
+                info.channels,
+                rate,
+                output_wasapi::target_channels(channels, stream.mix_channels),
+                &stream.supported,
+            ),
+            #[cfg(windows)]
+            Some((Backend::Cpal(_) | Backend::WasapiShared(_), _)) => self.excl.retry_due(now),
             _ => false,
         };
         if !reopen {
             return;
         }
-        tracing::info!("reopening the output for a {rate:?} Hz track (exclusive mode)");
+        tracing::info!(
+            "reopening the output for a {rate:?} Hz {channels:?} ch track (exclusive mode)"
+        );
         if let Some(wait) = self.drain_wait() {
             self.rt_cmd(RtCommand::SetPaused(true));
             std::thread::sleep(wait);
@@ -1533,7 +2383,8 @@ impl EngineThread {
     /// marker was rendered); drain the device, reopen at the successor's rate and start it.
     /// Reported like a gapless advance, but with a short silence in between.
     fn advance_with_reopen(&mut self, src: TrackSource) {
-        if let Some(wait) = self.drain_wait() {
+        // The outgoing track's end must be heard: wait out the whole presentation latency.
+        if let Some(wait) = self.drain_wait_tail() {
             std::thread::sleep(wait);
         }
         self.seq += 1;
@@ -1547,10 +2398,16 @@ impl EngineThread {
             gain: self.track_gain(src.path(), &meta),
             meta,
         };
+        let reason = if self.output.as_ref().is_some_and(|o| o.info.exclusive) {
+            "exclusive mode"
+        } else {
+            "device rate matching"
+        };
         tracing::info!(
-            "exclusive mode: {:?} needs {:?} Hz; reopening the output between tracks",
+            "{reason}: {:?} needs {:?} Hz {:?} ch; reopening the output between tracks",
             entry.path,
-            src.info().sample_rate
+            src.info().sample_rate,
+            src.info().channels
         );
         self.entries.clear();
         self.entries.push_back(entry.clone());
@@ -1561,6 +2418,10 @@ impl EngineThread {
             duration_ms: entry.duration_ms,
         });
         self.rate_hint = src.info().sample_rate;
+        self.channels_hint = src.info().channels;
+        self.note_source_depth(src.meta());
+        // A new track: an external rate change of the previous one no longer holds it back.
+        self.user_rate_override = false;
         self.output = None;
         if self.open_output() {
             self.restart_front(Some(src));
@@ -1581,7 +2442,11 @@ impl EngineThread {
         info.entries
             .extend(self.entries.iter().map(EntryInfo::from));
         info.last = self.last.as_ref().map(EntryInfo::from);
-        info.device = self.output.as_ref().map(|o| o.info.clone());
+        info.device = self
+            .output
+            .as_ref()
+            .map(|o| o.info.clone())
+            .or_else(|| self.closed_info.clone());
         info.dsp = self.dsp_info();
     }
 
@@ -1596,9 +2461,34 @@ impl EngineThread {
         }
         self.dec = None;
         self.next_src = None;
+        self.opening = None;
         self.output = None;
         if let Ok(mut slot) = self.manual_slot.lock() {
             slot.take();
+        }
+        // The stream is gone: put the devices back the way the user had them.
+        for mut r in self.mac_restore.drain(..) {
+            r.restore();
+        }
+        #[cfg(test)]
+        test_hooks::forget_engine(&self.rt);
+    }
+}
+
+impl Drop for EngineThread {
+    /// A panic unwinding out of `run` skips `shutdown`: still put the devices back (the
+    /// stream first, as in `shutdown`), or the device would keep the app's rate/format
+    /// system-wide. A no-op after `shutdown`.
+    fn drop(&mut self) {
+        if self.mac_restore.is_empty() {
+            return;
+        }
+        self.dec = None;
+        self.next_src = None;
+        self.opening = None;
+        self.output = None;
+        for mut r in self.mac_restore.drain(..) {
+            r.restore();
         }
     }
 }
@@ -1615,11 +2505,288 @@ fn dsp_setting_kind(c: &Command) -> Option<u8> {
     }
 }
 
-/// The renderer's per-track parameters for `e` on an output at `rate`.
-fn track_params(e: &Entry, rate: u32) -> RtCommand {
+/// Gain correction of a mono track on a multichannel output (see `track_gain`).
+const MONO_ON_STEREO_DB: f32 = 3.0103;
+
+/// The renderer's per-track parameters for `e` on the output `out`.
+///
+/// `resampled` tells the renderer the track is *altered*: resampled, or requantized because
+/// the device cannot hold its samples (`signal::source_fits_device`). It keeps
+/// `processing_active` set, which arms the output stage's dither for it; it switches
+/// sample-exactly at the track's gapless boundary (keyed by `seq`).
+fn track_params(e: &Entry, out: &DeviceInfo) -> RtCommand {
+    let resampled = e.meta.sample_rate != 0 && e.meta.sample_rate != out.sample_rate;
+    let requant = !signal::source_fits_device(
+        e.meta.codec,
+        e.meta.bits,
+        &out.sample_format,
+        out.physical_bits,
+    );
+    // With normalization the gain is already peak-capped (and usually far below 0 dB).
+    let gain = if resampled && e.gain.source == GainSource::None {
+        e.gain.linear * RESAMPLE_HEADROOM
+    } else {
+        e.gain.linear
+    };
     RtCommand::SetTrackParams {
         seq: e.seq,
-        gain: e.gain.linear,
-        resampled: e.meta.sample_rate != 0 && e.meta.sample_rate != rate,
+        gain,
+        resampled: resampled || requant,
+    }
+}
+
+/// Opens a track (counted per path in tests).
+fn open_track(path: &std::path::Path) -> anyhow::Result<TrackSource> {
+    #[cfg(test)]
+    test_hooks::before_open(path);
+    TrackSource::open(path)
+}
+
+/// `take_next_source`'s wait for a successor still opening: the ring's fill beyond the
+/// prebuffer, less a 100 ms margin, at most `OPEN_WAIT_MAX` (zero: do not wait).
+pub(crate) fn open_wait_budget(ring_fill_ms: u64, prebuffer_ms: u64) -> Duration {
+    Duration::from_millis(ring_fill_ms.saturating_sub(prebuffer_ms + 100)).min(OPEN_WAIT_MAX)
+}
+
+/// Time for a fade-out sent now to have left the device: the fade, what the device buffers
+/// (`buffer_ms`) and a 20 ms margin. An exclusive stream is double-buffered (two periods of
+/// `buffer_ms` each are queued) plus a little device latency.
+/// `latency_ms`: the device's presentation latency after its buffer (macOS: device latency
+/// + safety offset + stream latency; AirPlay ~2 s), still to play out.
+pub(crate) fn drain_wait_for(
+    exclusive: bool,
+    buffer_ms: u64,
+    fade_ms: u32,
+    latency_ms: u64,
+) -> Duration {
+    let queued_ms = if exclusive {
+        2 * buffer_ms + 10
+    } else {
+        buffer_ms
+    };
+    Duration::from_millis(queued_ms + latency_ms + fade_ms as u64 + 20)
+}
+
+/// Output backend, as far as the idle policy is concerned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BackendKind {
+    Cpal,
+    /// WASAPI exclusive.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    Wasapi,
+    /// WASAPI Raw shared stream (no pause API: closed instead, on the cpal schedule).
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    WasapiShared,
+    Manual,
+}
+
+/// What to do with the output stream of an idle transport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IdleAction {
+    None,
+    /// Stop the IO callbacks (cpal `Stream::pause`: AudioOutputUnitStop / IAudioClient::Stop),
+    /// so the system can idle and sleep. The ring and renderer state survive.
+    PauseStream,
+    /// Drop the output (WASAPI exclusive: releases the DAC for other apps).
+    CloseOutput,
+}
+
+/// The idle policy: `state` is `Paused` or `Stopped` (no queued track counts as stopped) and
+/// has been for `idle_for`.
+/// - cpal: pause the stream after 10 s paused or 1 s stopped;
+/// - WASAPI exclusive: close it after 60 s paused, or once stopped (after a short grace for
+///   the buffered tail);
+/// - WASAPI Raw shared stream: close it on the cpal schedule (it has no pause);
+/// - manual output: never.
+///
+/// `stopped_tail`: the time a stopped output still needs to play out what it holds (buffer,
+/// fade, presentation latency); a stopped stream is never paused/closed before it.
+pub(crate) fn idle_action(
+    state: EngineState,
+    backend: BackendKind,
+    idle_for: Duration,
+    stopped_tail: Duration,
+) -> IdleAction {
+    let (after, action) = match (backend, state) {
+        (BackendKind::Cpal, EngineState::Paused) => (IDLE_SUSPEND_PAUSED, IdleAction::PauseStream),
+        (BackendKind::Cpal, EngineState::Stopped) => {
+            (IDLE_SUSPEND_STOPPED, IdleAction::PauseStream)
+        }
+        (BackendKind::Wasapi, EngineState::Paused) => (IDLE_CLOSE_PAUSED, IdleAction::CloseOutput),
+        (BackendKind::Wasapi, EngineState::Stopped) => {
+            (IDLE_CLOSE_STOPPED, IdleAction::CloseOutput)
+        }
+        (BackendKind::WasapiShared, EngineState::Paused) => {
+            (IDLE_SUSPEND_PAUSED, IdleAction::CloseOutput)
+        }
+        (BackendKind::WasapiShared, EngineState::Stopped) => {
+            (IDLE_SUSPEND_STOPPED, IdleAction::CloseOutput)
+        }
+        _ => return IdleAction::None,
+    };
+    let after = if state == EngineState::Stopped {
+        after.max(stopped_tail)
+    } else {
+        after
+    };
+    if idle_for >= after {
+        action
+    } else {
+        IdleAction::None
+    }
+}
+
+/// Test-only hooks: per-path open counts and delays, and per-engine (keyed by the address of
+/// its `RtShared`) loop counters and output overrides. Keyed so parallel tests never see each
+/// other's settings.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use super::{BackendKind, RtShared};
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct EngineHooks {
+        /// Engine loop iterations so far.
+        pub(crate) loop_iters: u64,
+        /// Manual output: report this sample format and physical depth.
+        pub(crate) manual_format: Option<(String, Option<u32>)>,
+        /// Apply the idle policy of this backend (a manual output emulates it).
+        pub(crate) idle_backend: Option<BackendKind>,
+        /// Idle time runs this many times faster (0/1: real time).
+        pub(crate) idle_time_scale: u32,
+    }
+
+    static ENGINES: Mutex<Option<HashMap<usize, EngineHooks>>> = Mutex::new(None);
+    static OPENS: Mutex<Option<HashMap<PathBuf, usize>>> = Mutex::new(None);
+    static OPEN_DELAYS: Mutex<Option<HashMap<PathBuf, u64>>> = Mutex::new(None);
+
+    fn key(rt: &Arc<RtShared>) -> usize {
+        Arc::as_ptr(rt) as usize
+    }
+
+    pub(crate) fn with_engine<R>(rt: &Arc<RtShared>, f: impl FnOnce(&mut EngineHooks) -> R) -> R {
+        let mut g = ENGINES.lock().unwrap_or_else(|p| p.into_inner());
+        f(g.get_or_insert_with(HashMap::new)
+            .entry(key(rt))
+            .or_default())
+    }
+
+    /// Called at engine shutdown (a later engine may reuse the address).
+    pub(crate) fn forget_engine(rt: &Arc<RtShared>) {
+        let mut g = ENGINES.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(m) = g.as_mut() {
+            m.remove(&key(rt));
+        }
+    }
+
+    pub(crate) fn before_open(path: &Path) {
+        {
+            let mut g = OPENS.lock().unwrap_or_else(|p| p.into_inner());
+            *g.get_or_insert_with(HashMap::new)
+                .entry(path.to_path_buf())
+                .or_default() += 1;
+        }
+        let delay = OPEN_DELAYS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|m| m.get(path).copied());
+        if let Some(ms) = delay {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+    }
+
+    /// How often the engine opened `path` (`TrackSource::open`).
+    pub(crate) fn open_count(path: &Path) -> usize {
+        OPENS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|m| m.get(path).copied())
+            .unwrap_or(0)
+    }
+
+    /// Every open of `path` takes `ms` longer (a slow disk / network share).
+    pub(crate) fn set_open_delay(path: &Path, ms: u64) {
+        let mut g = OPEN_DELAYS.lock().unwrap_or_else(|p| p.into_inner());
+        g.get_or_insert_with(HashMap::new)
+            .insert(path.to_path_buf(), ms);
+    }
+}
+
+#[cfg(test)]
+mod wasapi_policy_tests {
+    use super::*;
+
+    #[test]
+    fn raw_shared_stream_closes_on_the_cpal_idle_schedule() {
+        let k = BackendKind::WasapiShared;
+        let s = Duration::from_secs;
+        assert_eq!(idle_action(EngineState::Paused, k, s(9), Duration::ZERO), IdleAction::None);
+        assert_eq!(
+            idle_action(EngineState::Paused, k, s(10), Duration::ZERO),
+            IdleAction::CloseOutput
+        );
+        assert_eq!(
+            idle_action(EngineState::Stopped, k, Duration::from_millis(900), Duration::ZERO),
+            IdleAction::None
+        );
+        assert_eq!(
+            idle_action(EngineState::Stopped, k, s(1), Duration::ZERO),
+            IdleAction::CloseOutput
+        );
+        for st in [EngineState::Playing, EngineState::Loading] {
+            assert_eq!(idle_action(st, k, s(3600), Duration::ZERO), IdleAction::None);
+        }
+    }
+
+    #[test]
+    fn exclusive_drain_waits_for_two_periods() {
+        // Shared: fade + buffer + margin (unchanged).
+        assert_eq!(drain_wait_for(false, 50, 10, 0), Duration::from_millis(80));
+        // Exclusive, 25 ms period: both queued periods + 10 ms, fade, margin.
+        assert_eq!(drain_wait_for(true, 25, 10, 0), Duration::from_millis(90));
+        // Exclusive, 10 ms period (old default): still longer than before (40 ms).
+        assert_eq!(drain_wait_for(true, 10, 10, 0), Duration::from_millis(60));
+        // A presentation latency (AirPlay ~2 s) still has to play out.
+        assert_eq!(
+            drain_wait_for(false, 50, 10, 2000),
+            Duration::from_millis(2080)
+        );
+    }
+
+    /// A stopped stream is not paused/closed while its tail (the last track's end or the
+    /// stop's fade-out) is still in a long output latency.
+    #[test]
+    fn idle_stop_waits_for_the_audible_tail() {
+        let s = Duration::from_millis;
+        // Wired output: the usual 1 s (cpal) / 500 ms (exclusive).
+        let tail = s(300);
+        assert_eq!(
+            idle_action(EngineState::Stopped, BackendKind::Cpal, s(999), tail),
+            IdleAction::None
+        );
+        assert_eq!(
+            idle_action(EngineState::Stopped, BackendKind::Cpal, s(1000), tail),
+            IdleAction::PauseStream
+        );
+        assert_eq!(
+            idle_action(EngineState::Stopped, BackendKind::Wasapi, s(500), tail),
+            IdleAction::CloseOutput
+        );
+        // AirPlay: ~2 s latency + buffer + fade + margin.
+        let tail = drain_wait_for(false, 50, 10, 2000) + IDLE_TAIL_MARGIN;
+        for k in [BackendKind::Cpal, BackendKind::WasapiShared] {
+            assert_eq!(idle_action(EngineState::Stopped, k, s(1500), tail), IdleAction::None);
+            assert_ne!(idle_action(EngineState::Stopped, k, tail, tail), IdleAction::None);
+        }
+        // Paused keeps its own (longer) schedule.
+        assert_eq!(
+            idle_action(EngineState::Paused, BackendKind::Cpal, s(10_000), tail),
+            IdleAction::PauseStream
+        );
     }
 }

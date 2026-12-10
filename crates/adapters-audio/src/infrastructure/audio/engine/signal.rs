@@ -40,7 +40,10 @@ pub struct SignalPath {
     /// The output limiter changed samples within the last second.
     pub limiter_engaged: bool,
     /// The device receives the decoded samples unchanged: equal rate and channels, every
-    /// stage off/unity, volume exactly 1.0, and a device format at least as wide as the source.
+    /// stage off/unity, volume exactly 1.0, and a device that holds every source sample (see
+    /// `source_fits_device`): an integer source of at most 24 bits (what the engine's f32 path
+    /// carries exactly) no wider than the device format, or an f32/lossy source on a float
+    /// device.
     pub bit_perfect: bool,
 }
 
@@ -63,19 +66,62 @@ fn format_bits(fmt: &str) -> Option<u32> {
     }
 }
 
+/// Integer bits the engine carries exactly: every source is decoded into f32 (24-bit
+/// mantissa), so deeper integer sources are already rounded before they reach the device.
+const ENGINE_INT_BITS: u32 = 24;
+
+/// Lossy codecs (symphonia short names): their decoded samples are arbitrary floats.
+fn is_lossy(codec: &str) -> bool {
+    matches!(codec, "mp1" | "mp2" | "mp3" | "aac" | "vorbis" | "opus")
+}
+
+/// Whether a device carries every decoded sample of a source exactly, i.e. the output stage
+/// neither rounds nor clips it (the one bit-depth rule behind both [`SignalPath::bit_perfect`]
+/// and the dither gate).
+///
+/// - `codec`/`source_bits`: the source ([`super::source::TrackMeta`]);
+/// - `device_fmt`: the stream format ("F32", "I16", "I24in32", ...);
+/// - `physical_bits`: macOS, the integer depth the system converts a float stream to.
+///
+/// f64 sources are already rounded to f32 by the decoder; f32 sources fit only a float
+/// device; integer sources fit when they are no wider than the device and at most 24 bits;
+/// sources without a depth fit a float device, and an integer device unless lossy (ADPCM and
+/// lossless codecs of unknown depth count as fitting).
+pub(crate) fn source_fits_device(
+    codec: &str,
+    source_bits: Option<u32>,
+    device_fmt: &str,
+    physical_bits: Option<u32>,
+) -> bool {
+    let fmt = device_fmt.trim().to_ascii_uppercase();
+    let float_dev = (fmt == "F32" || fmt == "F64") && physical_bits.is_none();
+    if codec.starts_with("pcm_f64") {
+        return false;
+    }
+    if codec.starts_with("pcm_f") {
+        return float_dev;
+    }
+    let dev_bits = match (format_bits(&fmt), physical_bits) {
+        (Some(d), Some(p)) => Some(d.min(p)),
+        (d, None) => d,
+        (None, p) => p,
+    };
+    match (source_bits, dev_bits) {
+        (Some(s), Some(d)) => s <= d.min(ENGINE_INT_BITS),
+        (None, _) => float_dev || !is_lossy(codec),
+        (Some(_), None) => false,
+    }
+}
+
 impl SignalPath {
-    /// The device format can carry every source sample exactly. Integer sources need an
-    /// integer or float format at least as wide; float sources (`pcm_f32le`, ...) are exact
-    /// only in a float format (converting to integers rounds and clips).
+    /// The device format can carry every source sample exactly (see [`source_fits_device`]).
     fn device_holds_source(&self) -> bool {
-        let device = self.output.sample_format.trim().to_ascii_uppercase();
-        if self.codec.starts_with("pcm_f") {
-            return if self.codec.starts_with("pcm_f64") { device == "F64" } else { device == "F32" || device == "F64" };
-        }
-        match (self.source_bits, format_bits(&device)) {
-            (Some(src), Some(dev)) => dev >= src,
-            _ => true,
-        }
+        source_fits_device(
+            &self.codec,
+            self.source_bits,
+            &self.output.sample_format,
+            self.output.physical_bits,
+        )
     }
 
     /// Recomputes [`SignalPath::bit_perfect`] from the other fields.
@@ -154,7 +200,59 @@ mod tests {
         s.output.sample_format = "I16".into();
         assert!(s.compute_bit_perfect(), "16-bit source on a 16-bit device");
         s.source_bits = None;
-        assert!(s.compute_bit_perfect(), "unknown source depth");
+        assert!(s.compute_bit_perfect(), "unknown source depth (lossless)");
+
+        // A lossy decode is arbitrary f32: exact on a float device only.
+        let mut m = plain();
+        m.codec = "mp3".into();
+        m.source_bits = None;
+        m.output.sample_format = "I16".into();
+        assert!(!m.compute_bit_perfect(), "mp3 on I16");
+        m.output.sample_format = "I32".into();
+        assert!(!m.compute_bit_perfect(), "mp3 on I32");
+        m.output.sample_format = "F32".into();
+        assert!(m.compute_bit_perfect(), "mp3 on F32");
+        // ... but not when the system converts the float stream to 16-bit integers (macOS).
+        m.output.physical_bits = Some(16);
+        assert!(
+            !m.compute_bit_perfect(),
+            "mp3 on F32 with a 16-bit physical format"
+        );
+    }
+
+    #[test]
+    fn source_fits_device_follows_the_f32_engine_path() {
+        let fits = |codec: &str, bits: Option<u32>, fmt: &str, phys: Option<u32>| {
+            source_fits_device(codec, bits, fmt, phys)
+        };
+        // 32-bit integers are rounded to 24 bits by the f32 decode.
+        assert!(!fits("pcm_s32le", Some(32), "I32", None));
+        assert!(!fits("pcm_s32le", Some(32), "F64", None));
+        assert!(fits("flac", Some(24), "I32", None));
+        assert!(fits("flac", Some(24), "I24in32", None));
+        assert!(!fits("flac", Some(24), "I16", None));
+        assert!(fits("flac", Some(16), "I16", None));
+        // macOS: a float stream to a device with an integer physical format.
+        assert!(!fits("flac", Some(24), "F32", Some(16)));
+        assert!(fits("flac", Some(16), "F32", Some(16)));
+        assert!(fits("flac", Some(24), "F32", Some(32)));
+        assert!(fits("flac", Some(24), "F32", Some(24)));
+        // Float sources.
+        assert!(fits("pcm_f32le", Some(32), "F32", None));
+        assert!(!fits("pcm_f32le", Some(32), "F32", Some(24)));
+        assert!(!fits("pcm_f32le", Some(32), "I32", None));
+        assert!(!fits("pcm_f64le", Some(64), "F64", None));
+        // No depth: lossy needs a float device; ADPCM / unknown lossless count as fitting.
+        for lossy in ["mp3", "aac", "vorbis", "opus", "mp2", "mp1"] {
+            assert!(!fits(lossy, None, "I16", None), "{lossy}");
+            assert!(!fits(lossy, None, "I24", None), "{lossy}");
+            assert!(fits(lossy, None, "F32", None), "{lossy}");
+        }
+        assert!(fits("adpcm_ima_wav", None, "I16", None));
+        assert!(fits("flac", None, "I16", None));
+        // Unknown device format: an integer source cannot be shown to fit.
+        assert!(!fits("flac", Some(16), "weird", None));
+        assert!(fits("flac", Some(16), "weird", Some(24)));
     }
 
     #[test]
@@ -193,6 +291,16 @@ mod tests {
         f.output.sample_format = "F32".into();
         assert!(!f.compute_bit_perfect(), "f64 to f32 loses precision");
         f.output.sample_format = "F64".into();
-        assert!(f.compute_bit_perfect());
+        assert!(!f.compute_bit_perfect(), "f64 source is decoded to f32");
+
+        // A 32-bit integer source is rounded to 24 bits by the f32 engine path.
+        let mut i = plain();
+        i.codec = "pcm_s32le".into();
+        i.source_bits = Some(32);
+        i.output.sample_format = "I32".into();
+        assert!(!i.compute_bit_perfect(), "32-bit int source on I32");
+        i.codec = "flac".into();
+        i.source_bits = Some(24);
+        assert!(i.compute_bit_perfect(), "24-bit on I32");
     }
 }

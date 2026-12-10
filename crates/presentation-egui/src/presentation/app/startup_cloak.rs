@@ -1,4 +1,5 @@
-//! Hides the window from the screen until its first frames are drawn (Windows).
+//! Hides the window from the screen until its first frames are drawn (Windows), and makes the
+//! main window opaque again after it was created transparent (Windows, macOS: `keep_opaque`).
 //!
 //! eframe shows the window after painting the first frame, but on Windows the OpenGL image is
 //! not on screen yet at that moment, so DWM first shows the window's empty (white) client area,
@@ -26,8 +27,18 @@ pub(crate) fn ready(frames: u64, stable_frames: u64, elapsed: Duration) -> bool 
 #[cfg(windows)]
 pub(crate) use imp::{cloak, expect_maximized, keep_opaque, reveal_when_ready};
 
-/// No-op off Windows.
-#[cfg(not(windows))]
+/// macOS: the main window is created transparent only so eframe picks an OpenGL config with
+/// alpha (for the desktop-lyrics window). Mark the NSWindow opaque again (winit's
+/// `set_transparent(false)`: `setOpaque(true)` and the normal window background colour), so
+/// WindowServer no longer blends it with what is behind it and can skip the windows it covers.
+/// The GL config and the GL surface's opacity are unchanged, so the overlay stays see-through.
+#[cfg(target_os = "macos")]
+pub(crate) fn keep_opaque(cc: &eframe::CreationContext<'_>) {
+    cc.egui_ctx.send_viewport_cmd_to(eframe::egui::ViewportId::ROOT, eframe::egui::ViewportCommand::Transparent(false));
+}
+
+/// No-op on other non-Windows platforms.
+#[cfg(not(any(windows, target_os = "macos")))]
 pub(crate) fn keep_opaque(_cc: &eframe::CreationContext<'_>) {}
 
 /// No-op off Windows (other platforms do not show an empty white window).

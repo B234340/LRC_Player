@@ -810,7 +810,11 @@ fn overlay_ui(ui: &mut egui::Ui, class: ViewportClass, shared: &Arc<Mutex<Shared
     if wake_main {
         ctx.request_repaint_of(ViewportId::ROOT);
     }
-    // Paused while a locked window passes clicks through (no frames until the pointer leaves).
+    // Paused while a locked window passes clicks through (no frames until the pointer leaves),
+    // and while the session is locked or the display is off (Windows): unlocking invalidates
+    // the window, which redraws it. Not the main window's virtual-desktop cloak: the topmost
+    // overlay normally stays visible across desktops.
+    let paused = paused || crate::presentation::app::window_scale::session_hidden();
     let next = (!paused)
         .then(|| next_repaint(feed.playing && feed.sample.advancing, karaoke_line, to_next))
         .flatten()

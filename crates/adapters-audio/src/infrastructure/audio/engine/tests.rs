@@ -696,7 +696,7 @@ fn eq_near_zero_gain_is_near_identity_and_boost_is_limited() {
     let mut max_err = 0.0f32;
     for n in 0..48_000 {
         let x = 0.5 * (2.0 * std::f32::consts::PI * 440.0 * n as f32 / 48_000.0).sin();
-        let y = st.process(0, x);
+        let y = st.process(0, x as f64) as f32;
         if n > 4800 {
             max_err = max_err.max((y - x).abs());
         }
@@ -1220,4 +1220,616 @@ fn huge_seek_and_load_offsets_do_not_kill_the_engine() {
         }
     }
     assert!(heard);
+}
+
+// ---------- requantization, headroom, normalization, open/idle behaviour ------------------
+
+use super::engine_thread::{idle_action, test_hooks, BackendKind, IdleAction};
+
+/// Writes a 24-bit PCM WAV.
+fn write_wav24(path: &Path, rate: u32, channels: u16, samples: &[i32]) {
+    let data_len = (samples.len() * 3) as u32;
+    let mut b = Vec::with_capacity(44 + data_len as usize);
+    b.extend_from_slice(b"RIFF");
+    b.extend_from_slice(&(36 + data_len).to_le_bytes());
+    b.extend_from_slice(b"WAVE");
+    b.extend_from_slice(b"fmt ");
+    b.extend_from_slice(&16u32.to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&channels.to_le_bytes());
+    b.extend_from_slice(&rate.to_le_bytes());
+    b.extend_from_slice(&(rate * channels as u32 * 3).to_le_bytes());
+    b.extend_from_slice(&(channels * 3).to_le_bytes());
+    b.extend_from_slice(&24u16.to_le_bytes());
+    b.extend_from_slice(b"data");
+    b.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        b.extend_from_slice(&s.to_le_bytes()[..3]);
+    }
+    std::fs::write(path, b).unwrap();
+}
+
+fn rms(x: impl Iterator<Item = f32>) -> f64 {
+    let (mut sum, mut n) = (0.0f64, 0usize);
+    for v in x {
+        sum += v as f64 * v as f64;
+        n += 1;
+    }
+    (sum / n.max(1) as f64).sqrt()
+}
+
+fn db(ratio: f64) -> f64 {
+    20.0 * ratio.log10()
+}
+
+/// Renders `frames` frames in blocks (paced by the decoder, see `render`).
+fn render_frames(engine: &AudioEngine, channels: usize, frames: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(frames * channels);
+    while out.len() < frames * channels {
+        out.extend(render(engine, channels, 960));
+    }
+    out
+}
+
+/// A manual engine whose output reports `format` (and a macOS physical depth).
+fn manual_engine_with_format(
+    rate: u32,
+    channels: u16,
+    format: &str,
+    phys: Option<u32>,
+) -> AudioEngine {
+    let engine = manual_engine(rate, channels);
+    test_hooks::with_engine(&engine.rt, |h| {
+        h.manual_format = Some((format.into(), phys))
+    });
+    // Reopen the (manual) output so that it picks the format up.
+    engine.set_output_device(None);
+    engine.sync();
+    assert_eq!(
+        engine.snapshot().device.map(|d| d.sample_format),
+        Some(format.to_string())
+    );
+    engine
+}
+
+#[test]
+fn requantized_sources_keep_processing_active_on_a_16_bit_device() {
+    let dir = TempDir::new("requant");
+    let p24 = dir.file("a24.wav");
+    let p16 = dir.file("a16.wav");
+    let frames = 48_000 * 2;
+    let s24: Vec<i32> = (0..frames)
+        .flat_map(|n| {
+            let v = (0.3
+                * (2.0 * std::f64::consts::PI * 440.0 * n as f64 / 48_000.0).sin()
+                * 8_388_607.0)
+                .round() as i32
+                | 1; // odd values: never representable in 16 bits
+            [v, -v]
+        })
+        .collect();
+    write_wav24(&p24, 48_000, 2, &s24);
+    write_wav(&p16, 48_000, 2, &offset_sine(48_000, 440.0, 0, frames));
+    let engine = manual_engine_with_format(48_000, 2, "I16", None);
+
+    let check = |path: &PathBuf, expect_altered: bool| {
+        engine.load(path.clone(), 0, true);
+        render_frames(&engine, 2, 48_000 / 2);
+        wait_state(&engine, EngineState::Playing);
+        render_frames(&engine, 2, 4_800);
+        let s = engine.snapshot().signal.expect("signal path");
+        assert_eq!(
+            engine.rt.processing_active.load(Ordering::Relaxed),
+            expect_altered,
+            "processing_active for {}: {s:?}",
+            s.codec
+        );
+        assert_eq!(s.bit_perfect, !expect_altered, "{s:?}");
+        s
+    };
+    let s = check(&p24, true);
+    assert_eq!((s.codec.as_str(), s.source_bits), ("pcm_s24le", Some(24)));
+    let s = check(&p16, false);
+    assert_eq!((s.codec.as_str(), s.source_bits), ("pcm_s16le", Some(16)));
+    // And back: the flag follows the track.
+    check(&p24, true);
+}
+
+/// fs/4 sine at 44.1 kHz with a sample peak of 1.0 and a true peak `1 / max(|sin φ|, |cos φ|)`.
+fn quarter_rate_sine(frames: usize, phase_deg: f64) -> (Vec<i16>, f64) {
+    let ph = phase_deg.to_radians();
+    let amp = 1.0 / ph.sin().abs().max(ph.cos().abs());
+    let s = (0..frames)
+        .flat_map(|n| {
+            let v = q(amp * (std::f64::consts::FRAC_PI_2 * n as f64 + ph).sin());
+            [v, v]
+        })
+        .collect();
+    (s, amp)
+}
+
+#[test]
+fn resample_headroom_absorbs_inter_sample_overs_and_native_rate_stays_exact() {
+    let dir = TempDir::new("rs_headroom");
+    let frames = 44_100 * 2;
+    // +0.8 dBTP (phase 24°): the -1 dB headroom keeps the resampled peaks below full scale, so
+    // the limiter never has to act.
+    let p = dir.file("tp08.wav");
+    let (s, amp) = quarter_rate_sine(frames, 24.0);
+    write_wav(&p, 44_100, 2, &s);
+    let engine = manual_engine(48_000, 2);
+    engine.set_normalization(Normalization::default());
+    engine.load(p.clone(), 0, true);
+    let (out, _) = render_until_finished(&engine, 2, 960, 48_000 * 4);
+    let peak = out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(peak < 1.0, "peak {peak}");
+    // Steady state (away from the abrupt start/end, where the band-limited reconstruction
+    // rings a little higher): the true peak lowered by 1 dB.
+    let first = first_nonzero_frame(&out, 2);
+    let mid = &out[(first + 4_800) * 2..(first + 72_000) * 2];
+    let steady = mid.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    let expected = amp * 0.891_250_9 * 32_767.0 / 32_768.0;
+    assert!(
+        (steady as f64 / expected - 1.0).abs() < 0.005,
+        "steady peak {steady} vs {expected}: the headroom is -1 dB"
+    );
+    assert_eq!(
+        engine.rt.limiter_ns.load(Ordering::Relaxed),
+        0,
+        "limiter engaged"
+    );
+    assert_eq!(engine.snapshot().underruns, 0);
+
+    // +3 dBTP (phase 45°, every sample at ±1.0): -1 dB cannot absorb it; the limiter does
+    // the rest and nothing exceeds full scale.
+    let p = dir.file("tp3.wav");
+    let (s, _) = quarter_rate_sine(frames, 45.0);
+    write_wav(&p, 44_100, 2, &s);
+    engine.load(p, 0, true);
+    let (out, _) = render_until_finished(&engine, 2, 960, 48_000 * 4);
+    let peak = out.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(peak <= 1.0 && peak > 0.9, "peak {peak}");
+
+    // The same signal at the device rate is untouched: bit-exact, unity gain.
+    let p48 = dir.file("tp3_48.wav");
+    let (s, _) = quarter_rate_sine(48_000 * 2, 45.0);
+    write_wav(&p48, 48_000, 2, &s);
+    let reference = decode_all(&p48);
+    engine.load(p48, 0, true);
+    let (out, _) = render_until_finished(&engine, 2, 960, 48_000 * 4);
+    let first = first_nonzero_frame(&out, 2);
+    let played = &out[first * 2..first * 2 + reference.len()];
+    assert!(
+        played
+            .iter()
+            .zip(&reference)
+            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "native-rate playback is not bit-exact"
+    );
+}
+
+#[test]
+fn resampled_track_with_a_tag_gain_plays_at_the_tag_gain() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sine_2s.mp3");
+    let dir = TempDir::new("rs_tag_gain");
+    let plain = dir.file("plain.mp3");
+    let tagged = dir.file("tagged.mp3");
+    std::fs::copy(&fixture, &plain).unwrap();
+    let mut bytes = std::fs::read(&fixture).unwrap();
+    bytes.extend(ape_tag(&[("REPLAYGAIN_TRACK_GAIN", "+4.00 dB")]));
+    std::fs::write(&tagged, bytes).unwrap();
+    let reference = decode_all(&plain);
+    // Source RMS over 0.3..1.5 s (44.1 kHz stereo; a stationary two-tone signal).
+    let src_rms = rms(reference[44_100 * 3 / 10 * 2..44_100 * 3 / 2 * 2]
+        .iter()
+        .copied());
+
+    let engine = manual_engine(48_000, 2);
+    engine.set_normalization(Normalization {
+        mode: NormalizationMode::Track,
+        ..Default::default()
+    });
+    let level = |path: &PathBuf| {
+        engine.load(path.clone(), 0, true);
+        let (out, _) = render_until_finished(&engine, 2, 960, 48_000 * 4);
+        let first = first_nonzero_frame(&out, 2);
+        let a = (first + 48_000 * 3 / 10) * 2;
+        let b = (first + 48_000 * 3 / 2) * 2;
+        db(rms(out[a..b].iter().copied()) / src_rms)
+    };
+    let g = level(&tagged);
+    assert!((g - 4.0).abs() < 0.1, "tag gain rendered at {g:.2} dB");
+    let s = engine.snapshot().signal;
+    assert!(
+        s.is_none_or(|s| s.headroom_db == 0.0),
+        "no resample headroom on a tag gain"
+    );
+    assert_eq!(engine.rt.limiter_ns.load(Ordering::Relaxed), 0);
+    // Without loudness data: the resample headroom (-1 dB), shown in the signal path.
+    engine.load(plain.clone(), 0, true);
+    render_frames(&engine, 2, 48_000 / 2);
+    let s = engine.snapshot().signal.expect("signal path");
+    assert!(s.resampled && s.normalization_source == GainSource::None);
+    assert_eq!(s.headroom_db, -1.0);
+    let g = level(&plain);
+    assert!(
+        (g + 1.0).abs() < 0.1,
+        "untagged resampled track at {g:.2} dB"
+    );
+}
+
+/// APEv2 tag (footer only) with text items.
+fn ape_tag(items: &[(&str, &str)]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for (key, value) in items {
+        body.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(key.as_bytes());
+        body.push(0);
+        body.extend_from_slice(value.as_bytes());
+    }
+    let size = (body.len() + 32) as u32;
+    let mut out = body;
+    out.extend_from_slice(b"APETAGEX");
+    out.extend_from_slice(&2000u32.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&[0u8; 8]);
+    out
+}
+
+#[test]
+fn mono_and_stereo_at_the_same_level_normalize_to_the_same_loudness() {
+    let dir = TempDir::new("mono_norm");
+    let mono = dir.file("mono.wav");
+    let stereo = dir.file("stereo.wav");
+    let frames = 48_000 * 3;
+    let tone: Vec<i16> = (0..frames)
+        .map(|n| q(0.1 * (2.0 * std::f64::consts::PI * 1000.0 * n as f64 / 48_000.0).sin()))
+        .collect();
+    write_wav(&mono, 48_000, 1, &tone);
+    let lr: Vec<i16> = tone.iter().flat_map(|&v| [v, v]).collect();
+    write_wav(&stereo, 48_000, 2, &lr);
+
+    let engine = manual_engine(48_000, 2);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    for p in [&mono, &stereo] {
+        let l = loudness::measure_loudness(p, &cancel).unwrap();
+        engine.set_loudness_hint(
+            p.clone(),
+            Some(LoudnessHint {
+                track_gain_db: l.gain_db(),
+                track_peak: l.true_peak,
+                album_gain_db: None,
+                album_peak: None,
+            }),
+        );
+    }
+    engine.set_normalization(Normalization {
+        mode: NormalizationMode::Track,
+        ..Default::default()
+    });
+    engine.sync();
+    let level = |p: &PathBuf| {
+        engine.load(p.clone(), 0, true);
+        let out = render_frames(&engine, 2, 48_000 * 2);
+        let s = engine.snapshot().signal.expect("signal path");
+        assert_eq!(s.normalization_source, GainSource::Hint);
+        let first = first_nonzero_frame(&out, 2);
+        let (a, b) = ((first + 24_000) * 2, (first + 72_000) * 2);
+        let l = rms(out[a..b].iter().step_by(2).copied());
+        let r = rms(out[a + 1..b].iter().step_by(2).copied());
+        assert!((db(l / r)).abs() < 0.01);
+        (db(l), s.normalization_db)
+    };
+    let (m, m_gain) = level(&mono);
+    let (s, s_gain) = level(&stereo);
+    assert!(
+        (m - s).abs() < 0.1,
+        "mono {m:.2} dB vs stereo {s:.2} dB (gains {m_gain:.2} / {s_gain:.2})"
+    );
+}
+
+/// The mono correction comes before the peak cap: a quiet mono track whose gain is capped by
+/// its peak gets the same (capped) gain as the equivalent stereo file, not 3 dB less.
+#[test]
+fn mono_correction_is_applied_before_the_peak_cap() {
+    let dir = TempDir::new("mono_cap");
+    let mono = dir.file("mono.wav");
+    let tone: Vec<i16> = (0..48_000).map(|n| q(0.1 * (n as f64 * 0.13).sin())).collect();
+    write_wav(&mono, 48_000, 1, &tone);
+    let engine = manual_engine(48_000, 2);
+    engine.set_normalization(Normalization {
+        mode: NormalizationMode::Track,
+        ..Default::default()
+    });
+    let gain_for = |track_gain_db: f32, track_peak: f32| {
+        engine.set_loudness_hint(
+            mono.clone(),
+            Some(LoudnessHint {
+                track_gain_db,
+                track_peak,
+                album_gain_db: None,
+                album_peak: None,
+            }),
+        );
+        engine.load(mono.clone(), 0, false);
+        engine.sync();
+        render_frames(&engine, 2, 4_800);
+        let s = engine.snapshot().signal.expect("signal path");
+        assert_eq!(s.normalization_source, GainSource::Hint);
+        s.normalization_db
+    };
+    // Uncapped: the measured gain less 3.01 dB.
+    let g = gain_for(8.0, 0.1);
+    assert!((g - (8.0 - 3.0103)).abs() < 1e-3, "{g}");
+    // Capped by a -3 dBFS peak (+3 dB at most): the stereo file (+4.99 dB) is capped to
+    // +3 dB as well.
+    let g = gain_for(8.0, 0.707_946);
+    assert!((g - 3.0).abs() < 1e-3, "capped mono gain {g}");
+}
+
+#[test]
+fn load_opens_the_file_once() {
+    let dir = TempDir::new("open_once");
+    let a = dir.file("a.wav");
+    let b = dir.file("b.wav");
+    write_wav(&a, 48_000, 2, &offset_sine(48_000, 300.0, 0, 48_000));
+    write_wav(&b, 48_000, 2, &offset_sine(48_000, 300.0, 0, 48_000));
+    let engine = manual_engine(48_000, 2);
+    engine.load(a.clone(), 0, true);
+    engine.sync();
+    render_frames(&engine, 2, 4_800);
+    assert_eq!(
+        test_hooks::open_count(&a),
+        1,
+        "load(path, 0) probes the file twice"
+    );
+    // A start position seeks the source that was opened, too.
+    engine.load(b.clone(), 500, true);
+    engine.sync();
+    render_frames(&engine, 2, 4_800);
+    assert_eq!(test_hooks::open_count(&b), 1);
+}
+
+#[test]
+fn idle_action_truth_table() {
+    use EngineState::*;
+    let s = Duration::from_secs;
+    let ms = Duration::from_millis;
+    let cases = [
+        (Paused, BackendKind::Cpal, s(9), IdleAction::None),
+        (Paused, BackendKind::Cpal, s(10), IdleAction::PauseStream),
+        (Stopped, BackendKind::Cpal, ms(900), IdleAction::None),
+        (Stopped, BackendKind::Cpal, s(1), IdleAction::PauseStream),
+        (Paused, BackendKind::Wasapi, s(59), IdleAction::None),
+        (Paused, BackendKind::Wasapi, s(60), IdleAction::CloseOutput),
+        (Stopped, BackendKind::Wasapi, ms(100), IdleAction::None),
+        (
+            Stopped,
+            BackendKind::Wasapi,
+            ms(500),
+            IdleAction::CloseOutput,
+        ),
+        (Paused, BackendKind::Manual, s(3600), IdleAction::None),
+        (Stopped, BackendKind::Manual, s(3600), IdleAction::None),
+    ];
+    for (state, backend, idle_for, expected) in cases {
+        assert_eq!(
+            idle_action(state, backend, idle_for, Duration::ZERO),
+            expected,
+            "{state:?} {backend:?} {idle_for:?}"
+        );
+    }
+    for backend in [BackendKind::Cpal, BackendKind::Wasapi, BackendKind::Manual] {
+        for state in [Playing, Loading] {
+            assert_eq!(idle_action(state, backend, s(3600), Duration::ZERO), IdleAction::None);
+        }
+    }
+}
+
+#[test]
+fn idle_pause_with_a_full_ring_barely_wakes_the_engine() {
+    let dir = TempDir::new("idle_pause");
+    let path = dir.file("a.wav");
+    write_wav(&path, 48_000, 2, &offset_sine(48_000, 300.0, 0, 48_000 * 6));
+    let engine = manual_engine(48_000, 2);
+    engine.load(path, 0, true);
+    render_frames(&engine, 2, 4_800);
+    wait_state(&engine, EngineState::Playing);
+    render_frames(&engine, 2, 9_600);
+    engine.pause();
+    engine.sync();
+    render_frames(&engine, 2, 960);
+    // Let the engine top the ring up (it keeps decoding while paused).
+    std::thread::sleep(Duration::from_millis(300));
+    engine.sync();
+    let iters = || test_hooks::with_engine(&engine.rt, |h| h.loop_iters);
+    let before = iters();
+    std::thread::sleep(Duration::from_secs(1));
+    let n = iters() - before;
+    assert!(n < 5, "{n} engine loop iterations in 1 s of idle pause");
+    // Still responsive: play resumes at once.
+    engine.play();
+    engine.sync();
+    assert_eq!(engine.snapshot().state, EngineState::Playing);
+    let out = render_frames(&engine, 2, 4_800);
+    assert!(out.iter().any(|&v| v != 0.0));
+    assert_eq!(engine.snapshot().underruns, 0);
+}
+
+/// Frame index encoded by `index_ramp_value` (frames < 32000).
+fn ramp_index(v: f32) -> i64 {
+    (v as f64 * 32_768.0).round() as i64 + 16_000
+}
+
+#[test]
+fn idle_close_while_paused_then_play_resumes_at_the_same_position() {
+    let dir = TempDir::new("idle_close");
+    let path = dir.file("ramp.wav");
+    let rate = 8_000u32;
+    let s: Vec<i16> = (0..rate as usize * 3).map(index_ramp_value).collect();
+    write_wav(&path, rate, 1, &s);
+    let engine = manual_engine(rate, 1);
+    engine.load(path.clone(), 0, true);
+    let mut out = Vec::new();
+    for _ in 0..10 {
+        out.extend(render(&engine, 1, 400));
+    }
+    wait_state(&engine, EngineState::Playing);
+    for _ in 0..10 {
+        out.extend(render(&engine, 1, 400));
+    }
+    engine.pause();
+    engine.sync();
+    for _ in 0..4 {
+        out.extend(render(&engine, 1, 400));
+    }
+    assert_eq!(*out.last().unwrap(), 0.0);
+    let paused_frames = engine.rt.clock.read().pos_end;
+    let paused_ms = engine.snapshot().position_ms;
+    // Emulate WASAPI exclusive with idle time running 1000x faster: closes after 60 ms.
+    test_hooks::with_engine(&engine.rt, |h| {
+        h.idle_backend = Some(BackendKind::Wasapi);
+        h.idle_time_scale = 1000;
+    });
+    let t = Instant::now();
+    while engine.manual_available().is_some() {
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "the idle output was never closed"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let snap = engine.snapshot();
+    assert_eq!(snap.state, EngineState::Paused);
+    assert_eq!(snap.position_ms, paused_ms);
+    assert!(snap.device.is_some(), "the closed device is still reported");
+
+    engine.play();
+    engine.sync();
+    assert!(
+        engine.manual_available().is_some(),
+        "play did not reopen the output"
+    );
+    let mut resumed = Vec::new();
+    for _ in 0..10 {
+        resumed.extend(render(&engine, 1, 400));
+    }
+    // After the fade-in, the audio continues where it was paused (to the millisecond the
+    // position is kept at: 8 frames at 8 kHz).
+    let fade = rate as usize * 5 / 1000;
+    let start = first_nonzero_frame(&resumed, 1);
+    let at = ramp_index(resumed[start + fade]) - fade as i64;
+    assert!(
+        (at - paused_frames as i64).abs() <= 8,
+        "resumed at frame {at}, paused at {paused_frames}"
+    );
+    for k in fade..fade + 1000 {
+        assert_eq!(ramp_index(resumed[start + k]), at + k as i64, "frame {k}");
+    }
+    assert_eq!(engine.snapshot().underruns, 0);
+    assert_eq!(engine.snapshot().state, EngineState::Playing);
+}
+
+#[test]
+fn slow_next_track_open_neither_blocks_nor_breaks_gapless() {
+    let dir = TempDir::new("slow_open");
+    let a = dir.file("a.wav");
+    let b = dir.file("b.wav");
+    let rate = 48_000u32;
+    let (na, nb) = (rate as usize * 5, rate as usize);
+    write_wav(&a, rate, 2, &offset_sine(rate, 997.0, 0, na));
+    write_wav(&b, rate, 2, &offset_sine(rate, 997.0, na, nb));
+    let mut reference = decode_all(&a);
+    reference.extend(decode_all(&b));
+    test_hooks::set_open_delay(&b, 3_000);
+
+    let engine = manual_engine(rate, 2);
+    engine.load(a.clone(), 0, true);
+    // Realtime-paced rendering (10 ms blocks), as a device would pull.
+    let mut out: Vec<f32> = Vec::new();
+    let mut events = Vec::new();
+    let t0 = Instant::now();
+    let mut blocks = 0u32;
+    let mut step = |engine: &AudioEngine, out: &mut Vec<f32>, events: &mut Vec<EngineEvent>| {
+        let mut buf = vec![0.0f32; 480 * 2];
+        assert!(engine.render_manual(&mut buf));
+        out.extend_from_slice(&buf);
+        while let Some(ev) = engine.try_recv_event() {
+            events.push(ev);
+        }
+        blocks += 1;
+        let due = t0 + Duration::from_millis(10) * blocks;
+        if let Some(wait) = due.checked_duration_since(Instant::now()) {
+            std::thread::sleep(wait);
+        }
+    };
+    wait_available(&engine, 48_000 / 5 * 2);
+    for _ in 0..20 {
+        step(&engine, &mut out, &mut events);
+    }
+    engine.set_next(Some(b.clone()));
+    // Repeated set_next while the open is pending: no second open.
+    engine.set_next(Some(b.clone()));
+    let t = Instant::now();
+    engine.sync();
+    assert!(
+        t.elapsed() < Duration::from_millis(500),
+        "set_next blocked the engine"
+    );
+    for _ in 0..20 {
+        step(&engine, &mut out, &mut events);
+    }
+    // A pause during the slow open is handled at once.
+    engine.pause();
+    let t = Instant::now();
+    engine.sync();
+    assert!(
+        t.elapsed() < Duration::from_millis(500),
+        "pause waited for the open"
+    );
+    assert_eq!(engine.snapshot().state, EngineState::Paused);
+    for _ in 0..20 {
+        step(&engine, &mut out, &mut events);
+    }
+    engine.play();
+    let limit = (na + nb) * 2 + 48_000 * 2 * 3;
+    while out.len() < limit
+        && !events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::TrackFinished { .. }))
+    {
+        step(&engine, &mut out, &mut events);
+    }
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::TrackFinished { path } if *path == b)),
+        "B never finished: {events:?}"
+    );
+    let advanced: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e, EngineEvent::AdvancedToNext { .. }))
+        .collect();
+    assert_eq!(advanced.len(), 1, "{events:?}");
+    assert_eq!(engine.snapshot().underruns, 0);
+    assert_eq!(test_hooks::open_count(&b), 1);
+    // The A -> B boundary is an exact concatenation (200 frames each side).
+    let join = &reference[(na - 200) * 2..(na + 200) * 2];
+    let found = out
+        .windows(join.len())
+        .step_by(2)
+        .any(|w| w.iter().zip(join).all(|(x, y)| x.to_bits() == y.to_bits()));
+    assert!(found, "the A -> B join is not gapless");
+}
+
+#[test]
+fn open_wait_budget_keeps_the_prebuffer() {
+    use super::engine_thread::open_wait_budget;
+    assert_eq!(open_wait_budget(1_000, 100), Duration::from_millis(500));
+    assert_eq!(open_wait_budget(500, 100), Duration::from_millis(300));
+    assert_eq!(open_wait_budget(150, 100), Duration::ZERO);
+    assert_eq!(open_wait_budget(0, 100), Duration::ZERO);
 }

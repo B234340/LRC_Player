@@ -6,7 +6,12 @@
 //! files that are new or changed (headers only, no decoding). Results arrive in batches and
 //! are applied on the UI thread, which bumps [`LibraryIndex::revision`] so the track table
 //! re-filters. The worker also probes paths outside the library on request (queue items,
-//! dropped files) so they get titles and durations too.
+//! dropped files) so they get titles and durations too ([`LibraryIndex::extra_revision`]).
+//!
+//! The search and collation keys of every row ([`RowKeys`], plus the album-artist key) are
+//! built once per load on the worker: title, artist and album never change while details
+//! stream in, so a details batch only patches the genre key, re-sorts on the prebuilt keys
+//! and hands the same keys to the library track table.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -22,7 +27,8 @@ use lrc_player_application::infrastructure::library_tracks::{
 use lrc_player_application::infrastructure::persistence::MetaCache;
 
 use crate::presentation::app::ArtistViewMode;
-use crate::presentation::ui::collate::{collate, SortKey};
+use crate::presentation::ui::collate::SortKey;
+use crate::presentation::ui::views::search::{build_keys, RowKeys};
 use crate::presentation::ui::views::{AlbumItem, TrackRow};
 
 /// Batch size / interval for detail updates sent to the UI.
@@ -60,6 +66,40 @@ fn row_from_db(r: LibraryTrackRow) -> (TrackRow, String) {
     )
 }
 
+/// Collation key of the album owner when it differs from the track artist (`None`: sort by the
+/// track artist's key, `RowKeys::artist_sort`). A blank owner means the track artist, as in
+/// [`default_order`].
+fn owner_sort_key(owner: &str, artist: &str) -> Option<SortKey> {
+    (!owner.trim().is_empty() && owner != artist).then(|| SortKey::new(owner))
+}
+
+fn owner_sort_keys(rows: &[TrackRow], owners: &[String]) -> Vec<Option<SortKey>> {
+    rows.iter()
+        .enumerate()
+        .map(|(i, r)| owners.get(i).and_then(|o| owner_sort_key(o, &r.artist)))
+        .collect()
+}
+
+/// A freshly loaded library, prepared on the worker.
+struct LoadedRows {
+    rows: Vec<TrackRow>,
+    /// Album owner of each row (see [`LibraryIndex`]'s `owners`).
+    owners: Vec<String>,
+    owner_tagged: Vec<bool>,
+    keys: Vec<RowKeys>,
+    owner_sort: Vec<Option<SortKey>>,
+}
+
+impl LoadedRows {
+    fn new(db_rows: Vec<LibraryTrackRow>) -> Self {
+        let owner_tagged = db_rows.iter().map(|r| !r.album_artist.trim().is_empty()).collect();
+        let (rows, owners): (Vec<TrackRow>, Vec<String>) = db_rows.into_iter().map(row_from_db).unzip();
+        let keys = build_keys(&rows);
+        let owner_sort = owner_sort_keys(&rows, &owners);
+        Self { rows, owners, owner_tagged, keys, owner_sort }
+    }
+}
+
 fn apply_details(row: &mut TrackRow, d: &TrackDetails) {
     if d.duration_ms.is_some() {
         row.duration_ms = d.duration_ms;
@@ -75,20 +115,13 @@ fn apply_details(row: &mut TrackRow, d: &TrackDetails) {
 /// Default library order: album artist (track artist when the album has none) → album →
 /// disc → track number → title → path, with the shared collation for text. Rows without an
 /// artist / album go after the tagged ones; missing disc / track numbers go last.
-pub(crate) fn default_order(rows: &[TrackRow], owners: &[String]) -> Vec<usize> {
-    struct Key {
-        owner: SortKey,
-        album: SortKey,
-        title: SortKey,
-    }
-    let keys: Vec<Key> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let owner = owners.get(i).map(String::as_str).filter(|o| !o.trim().is_empty()).unwrap_or(&r.artist);
-            Key { owner: SortKey::new(owner), album: SortKey::new(&r.album), title: SortKey::new(&r.title) }
-        })
-        .collect();
+///
+/// `keys[i]` are the row's [`RowKeys`] and `owner_sort[i]` its album owner's key when that
+/// differs from the track artist ([`owner_sort_key`]); both are built once per load.
+pub(crate) fn default_order(rows: &[TrackRow], keys: &[RowKeys], owner_sort: &[Option<SortKey>]) -> Vec<usize> {
+    debug_assert_eq!(keys.len(), rows.len());
+    debug_assert_eq!(owner_sort.len(), rows.len());
+    let owner = |i: usize| owner_sort[i].as_ref().unwrap_or(&keys[i].artist_sort);
     let opt_last = |a: Option<u32>, b: Option<u32>| match (a, b) {
         (Some(a), Some(b)) => a.cmp(&b),
         (Some(_), None) => std::cmp::Ordering::Less,
@@ -98,12 +131,13 @@ pub(crate) fn default_order(rows: &[TrackRow], owners: &[String]) -> Vec<usize> 
     let mut order: Vec<usize> = (0..rows.len()).collect();
     order.sort_by(|&a, &b| {
         let (ka, kb) = (&keys[a], &keys[b]);
-        (ka.owner.is_empty(), &ka.owner)
-            .cmp(&(kb.owner.is_empty(), &kb.owner))
-            .then_with(|| (ka.album.is_empty(), &ka.album).cmp(&(kb.album.is_empty(), &kb.album)))
+        let (oa, ob) = (owner(a), owner(b));
+        (oa.is_empty(), oa)
+            .cmp(&(ob.is_empty(), ob))
+            .then_with(|| (ka.album_sort.is_empty(), &ka.album_sort).cmp(&(kb.album_sort.is_empty(), &kb.album_sort)))
             .then_with(|| opt_last(rows[a].disc_no, rows[b].disc_no))
             .then_with(|| opt_last(rows[a].track_no, rows[b].track_no))
-            .then_with(|| ka.title.cmp(&kb.title))
+            .then_with(|| ka.title_sort.cmp(&kb.title_sort))
             .then_with(|| rows[a].path.cmp(&rows[b].path))
     });
     order
@@ -123,7 +157,7 @@ enum Request {
 }
 
 enum Done {
-    Rows(Vec<LibraryTrackRow>),
+    Rows(Box<LoadedRows>),
     Details(Vec<(String, TrackDetails)>),
     Extra(Vec<TrackRow>),
     Failed(String),
@@ -240,7 +274,7 @@ fn worker_loop(slot: Arc<(Mutex<Slot>, Condvar)>, tx: Sender<Done>, ctx: egui::C
             }
         };
         let paths: Vec<String> = rows.iter().map(|r| r.path.clone()).collect();
-        if tx.send(Done::Rows(rows)).is_err() {
+        if tx.send(Done::Rows(Box::new(LoadedRows::new(rows)))).is_err() {
             return;
         }
         ctx.request_repaint();
@@ -317,8 +351,16 @@ pub(crate) struct LibraryIndex {
     owners: Vec<String>,
     /// Whether each row's owner comes from an album-artist tag (else the track artist).
     owner_tagged: Vec<bool>,
+    /// Search / collation keys of each row (same order as `rows`), built once per load; only
+    /// the genre key is patched as details arrive. Shared with the library track table.
+    pub keys: Arc<Vec<RowKeys>>,
+    /// Key of each row's owner when it differs from the track artist ([`owner_sort_key`]).
+    owner_sort: Vec<Option<SortKey>>,
     /// Bumped whenever `rows` changes.
     pub revision: u64,
+    /// Bumped whenever probed rows for paths outside the library arrive (`display_row`
+    /// changes for them, `rows` does not).
+    pub extra_revision: u64,
     pub albums: Vec<AlbumItem>,
     /// Album key -> rows (disc / track number / path order).
     album_rows: HashMap<String, Vec<usize>>,
@@ -344,7 +386,10 @@ impl LibraryIndex {
             rows: Arc::new(Vec::new()),
             owners: Vec::new(),
             owner_tagged: Vec::new(),
+            keys: Arc::new(Vec::new()),
+            owner_sort: Vec::new(),
             revision: 1,
+            extra_revision: 1,
             albums: Vec::new(),
             album_rows: HashMap::new(),
             artists: Vec::new(),
@@ -367,18 +412,21 @@ impl LibraryIndex {
         self.worker.send(Request::Reload(db_path.to_path_buf()));
     }
 
-    /// Applies finished worker results. Returns true when rows changed.
+    /// Applies finished worker results. Returns true when rows changed (probed rows outside
+    /// the library only bump `extra_revision`).
     pub(crate) fn poll(&mut self) -> bool {
         let mut changed = false;
         let mut rows_replaced = false;
         let mut details: Vec<(String, TrackDetails)> = Vec::new();
         while let Ok(done) = self.worker.rx.try_recv() {
             match done {
-                Done::Rows(rows) => {
-                    self.owner_tagged = rows.iter().map(|r| !r.album_artist.trim().is_empty()).collect();
-                    let (rows, owners): (Vec<TrackRow>, Vec<String>) = rows.into_iter().map(row_from_db).unzip();
+                Done::Rows(loaded) => {
+                    let LoadedRows { rows, owners, owner_tagged, keys, owner_sort } = *loaded;
                     self.rows = Arc::new(rows);
                     self.owners = owners;
+                    self.owner_tagged = owner_tagged;
+                    self.keys = Arc::new(keys);
+                    self.owner_sort = owner_sort;
                     self.loaded = true;
                     self.loading = false;
                     self.error = None;
@@ -388,10 +436,11 @@ impl LibraryIndex {
                 }
                 Done::Details(batch) => details.extend(batch),
                 Done::Extra(rows) => {
+                    // Library rows are unchanged: no rebuild, no new `revision`.
                     for row in rows {
                         self.extra.insert(row.path.clone(), row);
                     }
-                    changed = true;
+                    self.extra_revision += 1;
                 }
                 Done::Failed(err) => {
                     tracing::warn!("loading the library failed: {err}");
@@ -407,22 +456,43 @@ impl LibraryIndex {
                     self.by_path = self.rows.iter().enumerate().map(|(i, r)| (r.path.clone(), i)).collect();
                 }
                 let rows = Arc::make_mut(&mut self.rows);
+                let keys_aligned = self.keys.len() == rows.len();
                 for (path, d) in &details {
                     if let Some(&i) = self.by_path.get(Path::new(path)) {
+                        let genre_changed = d.genre.as_ref().is_some_and(|g| *g != rows[i].genre);
                         apply_details(&mut rows[i], d);
+                        // Genre is the only key a details batch can change.
+                        if genre_changed && keys_aligned {
+                            Arc::make_mut(&mut self.keys)[i].genre_sort = SortKey::new(&rows[i].genre);
+                        }
                     }
                 }
             }
-            self.rebuild();
+            self.reindex();
             self.revision += 1;
             return true;
         }
         false
     }
 
-    /// Recomputes lookups, albums and artists from `rows`, and puts `rows` (with `owners`)
-    /// into the default library order (see [`default_order`]).
+    /// Rebuilds the keys from `rows` / `owners` (they may have been edited in place), then
+    /// recomputes lookups, albums and artists and puts everything into the default library
+    /// order (see [`default_order`]). Tests and screenshots that edit `rows` directly use it.
+    #[cfg(test)]
     pub(crate) fn rebuild(&mut self) {
+        self.keys = Arc::new(build_keys(&self.rows));
+        self.owner_sort = owner_sort_keys(&self.rows, &self.owners);
+        self.reindex();
+    }
+
+    /// [`Self::rebuild`] on the current keys (title, artist and album unchanged since they
+    /// were built).
+    fn reindex(&mut self) {
+        if self.keys.len() != self.rows.len() || self.owner_sort.len() != self.rows.len() {
+            // Not built for these rows (defensive: every path that replaces rows sets them).
+            self.keys = Arc::new(build_keys(&self.rows));
+            self.owner_sort = owner_sort_keys(&self.rows, &self.owners);
+        }
         self.sort_rows_default();
         self.by_path = self.rows.iter().enumerate().map(|(i, r)| (r.path.clone(), i)).collect();
         let mut album_rows: HashMap<String, Vec<usize>> = HashMap::new();
@@ -466,12 +536,13 @@ impl LibraryIndex {
             }
         }
         for rows in album_rows.values_mut() {
-            let r = &self.rows;
+            let (r, k) = (&self.rows, &self.keys);
             rows.sort_by(|&a, &b| {
                 let ka = (r[a].disc_no.unwrap_or(0), r[a].track_no.unwrap_or(u32::MAX));
                 let kb = (r[b].disc_no.unwrap_or(0), r[b].track_no.unwrap_or(u32::MAX));
+                // `collate(title a, title b)` on the prebuilt keys: key order, then raw text.
                 ka.cmp(&kb)
-                    .then_with(|| collate(&r[a].title, &r[b].title))
+                    .then_with(|| k[a].title_sort.cmp(&k[b].title_sort).then_with(|| r[a].title.cmp(&r[b].title)))
                     .then_with(|| r[a].path.cmp(&r[b].path))
             });
         }
@@ -504,7 +575,8 @@ impl LibraryIndex {
         self.album_artist_pos = album_artist_pos;
     }
 
-    /// Sorts `rows` / `owners` into [`default_order`] (no-op when already sorted).
+    /// Sorts `rows` / `owners` / `owner_tagged` / `keys` / `owner_sort` (one permutation, so
+    /// they stay aligned) into [`default_order`] (no-op when already sorted).
     fn sort_rows_default(&mut self) {
         if self.owners.len() != self.rows.len() {
             self.owners.resize(self.rows.len(), String::new());
@@ -512,16 +584,25 @@ impl LibraryIndex {
         if self.owner_tagged.len() != self.rows.len() {
             self.owner_tagged.resize(self.rows.len(), false);
         }
-        let order = default_order(&self.rows, &self.owners);
+        let order = default_order(&self.rows, &self.keys, &self.owner_sort);
         if order.iter().enumerate().all(|(i, &j)| i == j) {
             return;
         }
-        let rows = Arc::make_mut(&mut self.rows);
-        let mut taken: Vec<Option<TrackRow>> = rows.drain(..).map(Some).collect();
-        rows.extend(order.iter().map(|&i| taken[i].take().unwrap_or_default()));
-        let mut owners: Vec<Option<String>> = self.owners.drain(..).map(Some).collect();
-        self.owners = order.iter().map(|&i| owners[i].take().unwrap_or_default()).collect();
-        self.owner_tagged = order.iter().map(|&i| self.owner_tagged[i]).collect();
+        fn permute<T: Default>(v: &mut Vec<T>, order: &[usize]) {
+            let mut taken: Vec<Option<T>> = v.drain(..).map(Some).collect();
+            v.extend(order.iter().map(|&i| taken[i].take().unwrap_or_default()));
+        }
+        permute(Arc::make_mut(&mut self.rows), &order);
+        permute(&mut self.owners, &order);
+        permute(&mut self.owner_tagged, &order);
+        // The index holds the only reference (the track table borrows it per frame), so this
+        // does not copy the keys.
+        permute(Arc::make_mut(&mut self.keys), &order);
+        permute(&mut self.owner_sort, &order);
+        debug_assert_eq!(self.keys.len(), self.rows.len());
+        debug_assert_eq!(self.owners.len(), self.rows.len());
+        debug_assert_eq!(self.owner_tagged.len(), self.rows.len());
+        debug_assert_eq!(self.owner_sort.len(), self.rows.len());
     }
 
     pub(crate) fn row_index(&self, path: &Path) -> Option<usize> {
@@ -620,6 +701,7 @@ impl LibraryIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presentation::ui::collate::collate;
 
     fn db_row(path: &str, title: &str, artist: &str, album: &str, album_artist: &str) -> LibraryTrackRow {
         LibraryTrackRow {
@@ -711,5 +793,204 @@ mod tests {
         let all: Vec<String> = index.rows.iter().map(|r| r.path.to_string_lossy().into_owned()).collect();
         assert_eq!(all, vec!["/m/a/2.flac", "/m/a/1.flac", "/m/b/1.flac"]);
         assert_eq!(index.album(&a).unwrap().year, Some(2001));
+    }
+
+    /// The order before the keys were prebuilt (keys built from the rows on every call),
+    /// kept verbatim as the reference.
+    fn reference_default_order(rows: &[TrackRow], owners: &[String]) -> Vec<usize> {
+        struct Key {
+            owner: SortKey,
+            album: SortKey,
+            title: SortKey,
+        }
+        let keys: Vec<Key> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let owner = owners.get(i).map(String::as_str).filter(|o| !o.trim().is_empty()).unwrap_or(&r.artist);
+                Key { owner: SortKey::new(owner), album: SortKey::new(&r.album), title: SortKey::new(&r.title) }
+            })
+            .collect();
+        let opt_last = |a: Option<u32>, b: Option<u32>| match (a, b) {
+            (Some(a), Some(b)) => a.cmp(&b),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        order.sort_by(|&a, &b| {
+            let (ka, kb) = (&keys[a], &keys[b]);
+            (ka.owner.is_empty(), &ka.owner)
+                .cmp(&(kb.owner.is_empty(), &kb.owner))
+                .then_with(|| (ka.album.is_empty(), &ka.album).cmp(&(kb.album.is_empty(), &kb.album)))
+                .then_with(|| opt_last(rows[a].disc_no, rows[b].disc_no))
+                .then_with(|| opt_last(rows[a].track_no, rows[b].track_no))
+                .then_with(|| ka.title.cmp(&kb.title))
+                .then_with(|| rows[a].path.cmp(&rows[b].path))
+        });
+        order
+    }
+
+    /// Deterministic pseudo-random numbers (xorshift) for the shuffled fixture.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+            items[(self.next() % items.len() as u64) as usize]
+        }
+    }
+
+    /// A shuffled library with the cases the order cares about: blank / whitespace-only album
+    /// artists, an album artist equal to the track artist, "The" prefixes, kana / kanji /
+    /// full-width text, natural numbers, duplicate titles and blank albums and titles.
+    fn shuffled_fixture(n: usize, seed: u64) -> Vec<LibraryTrackRow> {
+        let artists = ["YOASOBI", "The Weeknd", "米津玄師", "あいみょん", "ＹＯＡＳＯＢＩ", "Dua Lipa", "", " ", "dua lipa", "Ado"];
+        let album_artists = ["", "", " ", "YOASOBI", "Various Artists", "The Weeknd", "ado", "米津玄師"];
+        let albums = ["THE BOOK", "THE BOOK 3", "After Hours", "", "STRAY SHEEP", "Future Nostalgia", "ｶﾞﾗｽ", "Album 10", "Album 2", "  "];
+        let titles = ["Track 10", "Track 2", "track 1", "夜に駆ける", "アイドル", "Lemon", "", "Song", "song", "Ｓｏｎｇ", "The Song"];
+        let mut rng = Rng(seed);
+        let mut rows: Vec<LibraryTrackRow> = (0..n)
+            .map(|i| {
+                let artist = rng.pick(&artists);
+                let album_artist = if rng.next().is_multiple_of(5) { artist } else { rng.pick(&album_artists) };
+                db_row(&format!("/lib/{:03}/{}.flac", rng.next() % 50, i), rng.pick(&titles), artist, rng.pick(&albums), album_artist)
+            })
+            .collect();
+        // Fisher-Yates
+        for i in (1..rows.len()).rev() {
+            let j = (rng.next() % (i as u64 + 1)) as usize;
+            rows.swap(i, j);
+        }
+        rows
+    }
+
+    fn paths(rows: &[TrackRow]) -> Vec<String> {
+        rows.iter().map(|r| r.path.to_string_lossy().into_owned()).collect()
+    }
+
+    /// The index with its worker's results replaced by a channel the test feeds.
+    fn fed_index() -> (LibraryIndex, Sender<Done>) {
+        let mut index = LibraryIndex::new(egui::Context::default(), false);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        index.worker.rx = rx;
+        (index, tx)
+    }
+
+    /// Checks everything the prebuilt keys feed against the reference computed from scratch.
+    fn assert_matches_reference(index: &LibraryIndex) {
+        let fresh = build_keys(&index.rows);
+        // Rows are in the reference order (already sorted: the identity).
+        let order = reference_default_order(&index.rows, &index.owners);
+        assert!(order.iter().enumerate().all(|(i, &j)| i == j), "library order differs from the reference");
+        // Keys stayed aligned with their rows through every permutation and patch.
+        assert_eq!(index.keys.len(), index.rows.len());
+        for (i, (k, f)) in index.keys.iter().zip(&fresh).enumerate() {
+            assert_eq!((&k.title, &k.artist, &k.album), (&f.title, &f.artist, &f.album), "row {i}");
+            assert_eq!(k.title_sort.cmp(&f.title_sort), std::cmp::Ordering::Equal, "row {i}");
+            assert_eq!(k.artist_sort.cmp(&f.artist_sort), std::cmp::Ordering::Equal, "row {i}");
+            assert_eq!(k.album_sort.cmp(&f.album_sort), std::cmp::Ordering::Equal, "row {i}");
+            assert_eq!(k.genre_sort.cmp(&f.genre_sort), std::cmp::Ordering::Equal, "row {i} genre");
+        }
+        assert_eq!(index.owner_sort.len(), index.rows.len());
+        // Album rows in the reference (collate) order.
+        for rows in index.album_rows.values() {
+            let r = &index.rows;
+            let mut expected = rows.clone();
+            expected.sort_by(|&a, &b| {
+                let ka = (r[a].disc_no.unwrap_or(0), r[a].track_no.unwrap_or(u32::MAX));
+                let kb = (r[b].disc_no.unwrap_or(0), r[b].track_no.unwrap_or(u32::MAX));
+                ka.cmp(&kb).then_with(|| collate(&r[a].title, &r[b].title)).then_with(|| r[a].path.cmp(&r[b].path))
+            });
+            assert_eq!(*rows, expected);
+        }
+        // Search and every sort column of the table give the same view on the shared keys.
+        use crate::presentation::ui::actions::{SortColumn, SortSpec};
+        use crate::presentation::ui::views::search::filter_and_sort_with_keys;
+        for column in [SortColumn::Index, SortColumn::Title, SortColumn::Artist, SortColumn::Album, SortColumn::Year, SortColumn::Genre] {
+            for query in ["", "yoasobi", "song", "the book"] {
+                let spec = SortSpec { column, descending: false };
+                assert_eq!(
+                    filter_and_sort_with_keys(&index.rows, &index.keys, query, spec),
+                    filter_and_sort_with_keys(&index.rows, &fresh, query, spec),
+                    "{column:?} {query:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prebuilt_keys_give_the_reference_order_on_a_shuffled_library() {
+        let db = shuffled_fixture(600, 0x9e37_79b9_7f4a_7c15);
+        // Reference: the old path, keys built from the rows.
+        let (ref_rows, ref_owners): (Vec<TrackRow>, Vec<String>) = db.clone().into_iter().map(row_from_db).unzip();
+        let reference: Vec<String> =
+            reference_default_order(&ref_rows, &ref_owners).into_iter().map(|i| ref_rows[i].path.to_string_lossy().into_owned()).collect();
+
+        let (mut index, tx) = fed_index();
+        tx.send(Done::Rows(Box::new(LoadedRows::new(db)))).unwrap();
+        assert!(index.poll());
+        assert_eq!(paths(&index.rows), reference, "byte-identical default order");
+        assert_matches_reference(&index);
+
+        // Details batches: track / disc numbers move rows, genres change the genre key.
+        let all = paths(&index.rows);
+        let mut rng = Rng(7);
+        let genres = ["J-Pop", "Rock", "rock", "", "Ｊ－ＰＯＰ"];
+        for batch in all.chunks(150) {
+            let details: Vec<(String, TrackDetails)> = batch
+                .iter()
+                .map(|p| {
+                    let d = TrackDetails {
+                        duration_ms: Some(rng.next() % 400_000),
+                        year: (!rng.next().is_multiple_of(3)).then(|| 1990 + (rng.next() % 30) as i32),
+                        genre: Some(rng.pick(&genres).to_string()).filter(|g| !g.is_empty()),
+                        track_no: (!rng.next().is_multiple_of(4)).then(|| (rng.next() % 15) as u32),
+                        disc_no: rng.next().is_multiple_of(3).then(|| (rng.next() % 3) as u32),
+                    };
+                    (p.clone(), d)
+                })
+                .collect();
+            let revision = index.revision;
+            tx.send(Done::Details(details)).unwrap();
+            assert!(index.poll());
+            assert_eq!(index.revision, revision + 1);
+            assert_matches_reference(&index);
+        }
+        // Rewriting a genre (a re-probed file) patches its key again.
+        let first = all[0].clone();
+        tx.send(Done::Details(vec![(first, TrackDetails { genre: Some("Ambient".into()), ..Default::default() })])).unwrap();
+        assert!(index.poll());
+        assert_matches_reference(&index);
+    }
+
+    #[test]
+    fn rows_and_details_in_one_poll_stay_aligned() {
+        let db = shuffled_fixture(200, 42);
+        let first = db[0].path.clone();
+        let (mut index, tx) = fed_index();
+        tx.send(Done::Rows(Box::new(LoadedRows::new(db)))).unwrap();
+        tx.send(Done::Details(vec![(first.clone(), TrackDetails { genre: Some("Jazz".into()), track_no: Some(1), ..Default::default() })])).unwrap();
+        assert!(index.poll());
+        assert_eq!(index.display_row(&first).genre, "Jazz");
+        assert_matches_reference(&index);
+    }
+
+    #[test]
+    fn probed_rows_outside_the_library_do_not_rebuild_it() {
+        let (mut index, tx) = fed_index();
+        tx.send(Done::Rows(Box::new(LoadedRows::new(shuffled_fixture(20, 3))))).unwrap();
+        assert!(index.poll());
+        let (revision, extra) = (index.revision, index.extra_revision);
+        let row = TrackRow { path: "/elsewhere/a.mp3".into(), title: "Probed".into(), ..Default::default() };
+        tx.send(Done::Extra(vec![row])).unwrap();
+        assert!(!index.poll(), "library rows unchanged");
+        assert_eq!(index.revision, revision);
+        assert_eq!(index.extra_revision, extra + 1);
+        assert_eq!(index.display_row("/elsewhere/a.mp3").title, "Probed");
     }
 }
