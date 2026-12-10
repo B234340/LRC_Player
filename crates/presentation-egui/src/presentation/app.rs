@@ -30,6 +30,9 @@ pub(crate) mod desktop_lyrics;
 mod dispatch;
 mod drop;
 pub(crate) mod library_index;
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub use library_index::bench_support as library_bench;
 mod library_watch;
 mod loudness;
 mod lyric_align;
