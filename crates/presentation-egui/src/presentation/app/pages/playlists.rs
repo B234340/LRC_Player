@@ -5,7 +5,7 @@ use std::path::Path;
 
 use eframe::egui::{self, pos2, vec2, CursorIcon, FontId, Rect, ScrollArea, Sense, Ui, Vec2};
 
-use super::{albums::{detail_art_size, detail_header}, back_nav, hash_key, tracks_summary};
+use super::{albums::{detail_art_size, detail_header}, back_nav, hash_key};
 use crate::presentation::app::{playlists as pl, shell::playlist_entries, GuiApp, Modal};
 use crate::presentation::ui::{
     format::format_count,
@@ -126,16 +126,19 @@ fn detail(app: &mut GuiApp, ui: &mut Ui, tr: Tr, id: &str) -> Vec<UiAction> {
     }
     ui.add_space(8.0);
     let Some(index) = app.playlist_index(id) else { return actions };
-    let list = app.playlists[index].clone();
-    let favorite = pl::is_favorite(&list);
-    let name = pl::display_name(&list, &tr).to_string();
-    app.library.ensure_probed(list.tracks.iter());
+    let list = &app.playlists[index];
+    let favorite = pl::is_favorite(list);
+    let name = pl::display_name(list, &tr).to_string();
+    // Playlist edits bump `playlists_revision`: no per-frame hashing of every track path.
+    let key = hash_key(("playlist", id, app.playlists_revision, app.library.revision, app.library.extra_revision));
+    if app.ui.detail_rows.is_stale(key) {
+        app.library.ensure_probed(list.tracks.iter());
+    }
     let library = &app.library;
-    app.ui.detail_rows.ensure(hash_key(("playlist", id, &list.tracks, library.revision, library.extra_revision)), || {
-        list.tracks.iter().map(|p| library.display_row(p)).collect()
-    });
-    let meta = tracks_summary(&app.ui.detail_rows.rows, &tr);
-    let paths: Vec<std::path::PathBuf> = list.tracks.iter().map(Into::into).collect();
+    app.ui.detail_rows.ensure(key, || list.tracks.iter().map(|p| library.display_row(p)).collect());
+    let rows = &app.ui.detail_rows;
+    let meta = rows.summary(&tr);
+    let has_tracks = !list.tracks.is_empty();
     let selected = !app.ui.detail_table.selected.is_empty();
     let mut remove_selected = false;
     detail_header(
@@ -146,12 +149,12 @@ fn detail(app: &mut GuiApp, ui: &mut Ui, tr: Tr, id: &str) -> Vec<UiAction> {
         None,
         &meta,
         |ui| {
-            ui.add_enabled_ui(!paths.is_empty(), |ui| {
+            ui.add_enabled_ui(has_tracks, |ui| {
                 if button(ui, ButtonKind::Primary, Some(Icon::Play), tr.t("menu.play")).clicked() {
-                    actions.push(UiAction::PlayTracks { paths: paths.clone(), start: 0 });
+                    actions.push(UiAction::PlayTracks { paths: list.tracks.iter().map(Into::into).collect(), start: 0 });
                 }
                 if button(ui, ButtonKind::Secondary, Some(Icon::Queue), tr.t("menu.add_to_queue")).clicked() {
-                    actions.push(UiAction::Enqueue(paths.clone()));
+                    actions.push(UiAction::Enqueue(list.tracks.iter().map(Into::into).collect()));
                 }
             });
             if !favorite {
@@ -168,7 +171,7 @@ fn detail(app: &mut GuiApp, ui: &mut Ui, tr: Tr, id: &str) -> Vec<UiAction> {
         },
     );
     ui.add_space(16.0);
-    if list.tracks.is_empty() {
+    if !has_tracks {
         empty_state(ui, Icon::Playlist, tr.t("playlist.empty"), tr.t("playlist.empty_hint"), Some((Icon::Library, tr.t("nav.library"))))
             .then(|| actions.push(UiAction::Navigate(Page::Library)));
         return actions;

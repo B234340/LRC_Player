@@ -364,6 +364,9 @@ impl GuiApp {
             playlists,
             queue,
             queue_rows: Default::default(),
+            queue_revision: 1,
+            ui_ran_since_logic: false,
+            playlists_revision: 1,
 
             meta,
             library,
@@ -412,6 +415,7 @@ impl GuiApp {
                 window: state.window,
                 desktop_lyrics: super::desktop_lyrics::DesktopLyrics::new(state.desktop_lyrics_window),
                 detail_rows: Default::default(),
+                artist_filter: Default::default(),
             },
             media: MediaControlsBridge::new(opts.media_controls),
             config: cfg,
