@@ -4,7 +4,9 @@
 //! thread. Calling it from UI hot paths (every frame of a seek drag, every play,
 //! every view-model refresh) stalls the UI. `StateSaver` instead:
 //!
-//! * accepts values with [`StateSaver::save`] (non-blocking; just a channel send),
+//! * accepts values with [`StateSaver::submit`] (non-blocking: the value is moved to the
+//!   saver thread and serialized there, only if it is still the latest when the write is
+//!   due) or [`StateSaver::save`] (serializes on the calling thread),
 //! * coalesces bursts: at most one write per `debounce` interval, always writing
 //!   the most recent value (latest wins), with bounded latency (a write happens
 //!   no later than `debounce` after the first unsaved value arrived),
@@ -27,8 +29,11 @@ use std::time::{Duration, Instant};
 /// Default coalescing window used by [`StateSaver::open_default`].
 pub const DEFAULT_STATE_SAVE_DEBOUNCE: Duration = Duration::from_millis(1500);
 
+/// A value waiting to be written: bytes, or the value itself (serialized when written).
+type Payload = Box<dyn FnOnce() -> std::result::Result<Vec<u8>, String> + Send>;
+
 enum Msg {
-    Save(Vec<u8>),
+    Save(Payload),
     Flush(Sender<std::result::Result<(), String>>),
     Shutdown,
 }
@@ -52,10 +57,11 @@ impl<T: Serialize> StateSaver<T> {
         let worker = std::thread::Builder::new()
             .name("state-saver".to_string())
             .spawn(move || {
-                let mut pending: Option<Vec<u8>> = None;
+                let mut pending: Option<Payload> = None;
                 let mut deadline: Option<Instant> = None;
-                let write = |bytes: &[u8]| -> std::result::Result<(), String> {
-                    let res = write_atomic(&worker_path, bytes).map_err(|e| format!("{e:#}"));
+                let write = |payload: Payload| -> std::result::Result<(), String> {
+                    let res = payload()
+                        .and_then(|bytes| write_atomic(&worker_path, &bytes).map_err(|e| format!("{e:#}")));
                     *worker_error.lock().unwrap_or_else(|p| p.into_inner()) = res.clone().err();
                     res
                 };
@@ -72,29 +78,29 @@ impl<T: Serialize> StateSaver<T> {
                         None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
                     };
                     match msg {
-                        Ok(Msg::Save(bytes)) => {
-                            pending = Some(bytes);
+                        Ok(Msg::Save(payload)) => {
+                            pending = Some(payload);
                             if deadline.is_none() {
                                 deadline = Some(Instant::now() + debounce);
                             }
                         }
                         Ok(Msg::Flush(reply)) => {
                             let res = match pending.take() {
-                                Some(bytes) => write(&bytes),
+                                Some(payload) => write(payload),
                                 None => Ok(()),
                             };
                             deadline = None;
                             let _ = reply.send(res);
                         }
                         Err(RecvTimeoutError::Timeout) => {
-                            if let Some(bytes) = pending.take() {
-                                let _ = write(&bytes);
+                            if let Some(payload) = pending.take() {
+                                let _ = write(payload);
                             }
                             deadline = None;
                         }
                         Ok(Msg::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
-                            if let Some(bytes) = pending.take() {
-                                let _ = write(&bytes);
+                            if let Some(payload) = pending.take() {
+                                let _ = write(payload);
                             }
                             return;
                         }
@@ -127,8 +133,24 @@ impl<T: Serialize> StateSaver<T> {
     pub fn save(&self, value: &T) -> Result<()> {
         let bytes = serde_json::to_vec(value)
             .with_context(|| format!("serializing state for {}", self.path.display()))?;
+        self.send(Box::new(move || Ok(bytes)))
+    }
+
+    /// Queue `value` to be written, without serializing it here: the saver thread serializes
+    /// it when the write is due, and not at all when a newer value replaces it first.
+    pub fn submit(&self, value: T) -> Result<()>
+    where
+        T: Send + 'static,
+    {
+        let path = self.path.clone();
+        self.send(Box::new(move || {
+            serde_json::to_vec(&value).map_err(|e| format!("serializing state for {}: {e}", path.display()))
+        }))
+    }
+
+    fn send(&self, payload: Payload) -> Result<()> {
         self.tx
-            .send(Msg::Save(bytes))
+            .send(Msg::Save(payload))
             .map_err(|_| anyhow::anyhow!("state saver thread has stopped"))
     }
 
@@ -244,6 +266,20 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1500));
         assert_eq!(read(&path).n, 499);
         assert!(saver.last_error().is_none());
+        drop(saver);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn submitted_values_are_serialized_on_the_saver_thread_latest_wins() {
+        let dir = temp_dir("submit");
+        let path = dir.join("state.json");
+        let saver = StateSaver::<S>::new(&path, Duration::from_secs(3600)).unwrap();
+        for n in 0..100 {
+            saver.submit(S { n, queue: vec!["y".into(); 3] }).unwrap();
+        }
+        saver.flush().unwrap();
+        assert_eq!(read(&path), S { n: 99, queue: vec!["y".into(); 3] });
         drop(saver);
         let _ = fs::remove_dir_all(&dir);
     }

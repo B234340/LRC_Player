@@ -2,9 +2,10 @@
 //!
 //!     cargo bench -p lrc_player_adapters_persistence --bench bench_meta_cache
 //!
-//! - `scan_write`: what the scan's DB worker does per track (file, track, hash and location
-//!   staging upserts, one autocommit each) with a checkpoint every 500 commands, on a fresh
-//!   file-backed database (WAL, as in the app).
+//! - `scan_write`: what the scan's DB thread does (file, track, location and hash rows per
+//!   track, committed 512 rows per transaction with `apply_scan_batch`), on a fresh
+//!   file-backed database (WAL, as in the app). Before Phase 1 this was one autocommit
+//!   staging upsert per row plus a checkpoint every 500 rows.
 //! - `sync_after_scan`: a finished full scan that found every file (nothing to change) and
 //!   one that misses 10 % of them (deletes and clean-up).
 //! - `startup_queries`: the library queries the UI runs when it opens.
@@ -14,11 +15,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use criterion::{criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion, Throughput};
-use lrc_player_adapters_persistence::persistence::{MetaCache, ScanSync};
+use lrc_player_adapters_persistence::persistence::{MetaCache, ScanSync, ScanWrite};
 
 const SIZES: [usize; 2] = [1_000, 5_000];
-/// Same policy as the scan's DB worker (`io_worker.rs`).
-const CHECKPOINT_N: usize = 500;
+/// Same policy as the scan's DB thread (`io_worker.rs`).
+const COMMIT_ROWS: usize = 512;
 const ROOT: &str = "/music";
 const ARTISTS: usize = 40;
 const ALBUMS_PER_ARTIST: usize = 5;
@@ -54,32 +55,48 @@ fn tracks(n: usize) -> Vec<Track> {
         .collect()
 }
 
-/// Writes `tracks` the way the scan's DB worker does.
+/// Writes `tracks` the way the scan's DB thread does.
 fn scan_write(db: &MetaCache, tracks: &[Track]) {
-    let mut staged = 0;
-    let mut staged_one = |db: &MetaCache| {
-        staged += 1;
-        if staged >= CHECKPOINT_N {
-            db.checkpoint().unwrap();
-            staged = 0;
-        }
-    };
+    let mut pending = Vec::with_capacity(COMMIT_ROWS + 4);
     for t in tracks {
-        db.upsert_file_staging(&t.path, &t.path.to_lowercase(), t.size, t.mtime, None, None, None)
-            .unwrap();
-        staged_one(db);
-        let (title, artist, album) = (Some(t.title.as_str()), Some(t.artist.as_str()), Some(t.album.as_str()));
-        db.upsert_track_staging(&t.content_id, title, artist, artist, None, album, None, t.mtime)
-            .unwrap();
-        staged_one(db);
-        db.upsert_hash_staging(&t.content_id, "blake3-partial", None, Some(&t.content_id), t.mtime)
-            .unwrap();
-        staged_one(db);
-        db.upsert_location_staging(&t.content_id, &t.path, None, None, t.size, t.mtime, t.mtime, true, true)
-            .unwrap();
-        staged_one(db);
+        pending.extend([
+            ScanWrite::File {
+                path: t.path.clone(),
+                norm_path: t.path.clone(),
+                size: t.size,
+                mtime: t.mtime,
+                stable_key: Some(t.content_id.clone()),
+                parsed_at: t.mtime,
+            },
+            ScanWrite::Track {
+                content_id: t.content_id.clone(),
+                title: Some(t.title.clone()),
+                artist: Some(t.artist.clone()),
+                album_artist: Some(t.artist.clone()),
+                composer: None,
+                album: Some(t.album.clone()),
+                created_at: t.mtime,
+            },
+            ScanWrite::Location {
+                content_id: t.content_id.clone(),
+                path: t.path.clone(),
+                size: t.size,
+                mtime: t.mtime,
+                last_seen: t.mtime,
+            },
+            ScanWrite::Hash {
+                content_id: t.content_id.clone(),
+                algo: "blake3-partial".into(),
+                partial_hash: Some(t.content_id.clone()),
+                computed_at: t.mtime,
+            },
+        ]);
+        if pending.len() >= COMMIT_ROWS {
+            db.apply_scan_batch(&pending).unwrap();
+            pending.clear();
+        }
     }
-    db.checkpoint().unwrap();
+    db.apply_scan_batch(&pending).unwrap();
 }
 
 /// A temporary directory holding `library.db`; removed on drop.
