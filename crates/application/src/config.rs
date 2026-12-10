@@ -112,11 +112,12 @@ pub enum CrossfeedLevelSetting {
     Strong,
 }
 
-/// Dither policy for integer output formats (`"auto"` | `"off"`).
+/// Dither policy for integer output (`"auto"` | `"off"`).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum DitherSetting {
-    /// TPDF dither on 16/24-bit integer output, only while the sound is processed.
+    /// TPDF dither, only while the sound is processed, on 16/24-bit integer output, or on
+    /// macOS on a float stream whose device physical format is 16 bit or less (pre-dither).
     #[default]
     Auto,
     Off,
@@ -250,6 +251,11 @@ impl Default for AutoEqSetting {
     }
 }
 
+/// Default Sinc resampler length (taps). 32 cut the treble audibly (about -17 dB at 15 kHz);
+/// 256 is flat to 20 kHz. Stored smaller values are not rewritten here: the converter applies
+/// its own floor.
+pub const DEFAULT_RESAMPLER_TAPS: usize = 256;
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct DeviceSettings {
     pub resampler_taps: usize,
@@ -257,7 +263,7 @@ pub struct DeviceSettings {
 
 impl Default for DeviceSettings {
     fn default() -> Self {
-        Self { resampler_taps: 32 }
+        Self { resampler_taps: DEFAULT_RESAMPLER_TAPS }
     }
 }
 
@@ -328,6 +334,19 @@ pub struct Config {
     /// WASAPI exclusive output (Windows only; ignored elsewhere).
     #[serde(default)]
     pub exclusive_mode: bool,
+    /// macOS: switch the output device's sample rate (Audio MIDI Setup) to the track's rate.
+    /// Changes the rate for every app on the device. Off by default; ignored elsewhere.
+    #[serde(default)]
+    pub match_device_rate: bool,
+    /// macOS: raise the output device's physical bit depth (Audio MIDI Setup "Format") when
+    /// it is shallower than available. Off by default; ignored elsewhere.
+    #[serde(default)]
+    pub raise_device_bit_depth: bool,
+    /// Windows shared mode: open the output as a WASAPI Raw stream so the system/OEM audio
+    /// enhancements (Equalizer APO, Dolby, Nahimic, Loudness Equalization) are bypassed for
+    /// this player. Off by default; ignored elsewhere.
+    #[serde(default)]
+    pub bypass_system_effects: bool,
     #[serde(default)]
     pub parametric_eq: ParametricEqSetting,
     /// Automatic PEQ creation (curve files + options).
@@ -396,7 +415,7 @@ fn default_true() -> bool {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            resampler_taps: 32,
+            resampler_taps: DEFAULT_RESAMPLER_TAPS,
             preferred_output_device: None,
             device_settings: HashMap::new(),
             language: Language::default(),
@@ -419,6 +438,9 @@ impl Default for Config {
             auto_headroom: true,
             dither: DitherSetting::default(),
             exclusive_mode: false,
+            match_device_rate: false,
+            raise_device_bit_depth: false,
+            bypass_system_effects: false,
             parametric_eq: ParametricEqSetting::default(),
             auto_eq: AutoEqSetting::default(),
             desktop_lyrics: DesktopLyricsSetting::default(),
@@ -641,6 +663,34 @@ mod tests {
             let v: CrossfeedLevelSetting = serde_json::from_str(&format!("\"{text}\"")).unwrap();
             assert_eq!(v, level);
         }
+    }
+
+    #[test]
+    fn macos_device_options_default_off_and_round_trip() {
+        let old: Config = serde_json::from_str(r#"{"resampler_taps": 32, "preferred_output_device": null}"#).unwrap();
+        assert!(!old.match_device_rate && !old.raise_device_bit_depth, "system-wide changes are opt-in");
+        assert_eq!(old.resampler_taps, 32, "stored values load unchanged (no migration)");
+        let d = Config::default();
+        assert!(!d.match_device_rate && !d.raise_device_bit_depth);
+        assert_eq!(d.resampler_taps, 256);
+        assert_eq!(DeviceSettings::default().resampler_taps, 256);
+        let cfg = Config { match_device_rate: true, raise_device_bit_depth: true, ..Config::default() };
+        let json = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(json["match_device_rate"], true);
+        let back: Config = serde_json::from_value(json).unwrap();
+        assert!(back.match_device_rate && back.raise_device_bit_depth);
+    }
+
+    #[test]
+    fn bypass_system_effects_defaults_off_and_round_trips() {
+        let old: Config = serde_json::from_str(r#"{"resampler_taps": 32, "preferred_output_device": null}"#).unwrap();
+        assert!(!old.bypass_system_effects, "overriding the user's system effects is opt-in");
+        assert!(!Config::default().bypass_system_effects);
+        let cfg = Config { bypass_system_effects: true, ..Config::default() };
+        let json = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(json["bypass_system_effects"], true);
+        let back: Config = serde_json::from_value(json).unwrap();
+        assert!(back.bypass_system_effects);
     }
 
     #[test]

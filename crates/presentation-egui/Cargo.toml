@@ -48,8 +48,11 @@ winit = { version = "0.30", default-features = false, features = ["wayland-dlope
 [target.'cfg(windows)'.dependencies.winapi]
 version = "0.3.9"
 # windef/minwindef/commctrl/basetsd: window procedure subclassing in app/window_scale.rs.
-# dwmapi: cloaking the window until its first frames are drawn (app/startup_cloak.rs).
-features = ["winuser", "windef", "minwindef", "dwmapi", "commctrl", "basetsd"]
+# dwmapi: cloaking the window until its first frames are drawn (app/startup_cloak.rs), and the
+# shell cloak of another virtual desktop (app/window_scale.rs).
+# winnt: GUID_SESSION_DISPLAY_STATUS (display on / off notifications, app/window_scale.rs). The
+# session lock notifications (wtsapi32) are declared by hand there: winapi lacks them.
+features = ["winuser", "windef", "minwindef", "dwmapi", "commctrl", "basetsd", "winnt"]
 
 [dev-dependencies]
 tempfile = "3"

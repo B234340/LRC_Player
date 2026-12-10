@@ -19,6 +19,14 @@
 //! Maximized windows (moved with Win+Shift+Arrow) and windows without a caption (fullscreen)
 //! are left to winit, except the borderless desktop-lyrics window, which is kept too. The minimum size stays the physical size egui-winit set at creation,
 //! consistent with a fixed pixel size. Other platforms are unchanged.
+//!
+//! The same subclass procedure also tells the app when nothing it draws can be seen
+//! ([`session_hidden`], [`root_hidden`]): winit reports no occlusion on Windows, so without this
+//! the app kept drawing at 30 fps on a locked screen or with the display off. The main window
+//! registers for session (lock / unlock, connect / disconnect) and display on / off
+//! notifications; when the session becomes visible again every subclassed window is
+//! invalidated, which winit turns into a redraw. Other platforms always report "visible"
+//! (macOS reports occlusion through winit already).
 
 /// `SWP_*` flags winit's `SetWindowPos` should use during a DPI change.
 #[cfg_attr(not(windows), allow(dead_code))] // used by the Windows window procedure
@@ -32,13 +40,72 @@ pub(crate) fn frozen_flags(flags: u32, in_dpi_change: bool, keep_frame: bool) ->
     }
 }
 
-/// Installs the fixed-pixel-size behaviour on the app window (once; later calls do nothing).
+/// `WM_WTSSESSION_CHANGE`: `Some(true)` when the session stops being shown (locked, or
+/// disconnected from the console / a remote client), `Some(false)` when it is shown again
+/// (unlocked, connected), `None` for other changes (logon, logoff, remote control, ...).
+#[cfg_attr(not(windows), allow(dead_code))] // used by the Windows window procedure
+pub(crate) fn wts_hidden(wparam: usize) -> Option<bool> {
+    const WTS_CONSOLE_CONNECT: usize = 0x1;
+    const WTS_CONSOLE_DISCONNECT: usize = 0x2;
+    const WTS_REMOTE_CONNECT: usize = 0x3;
+    const WTS_REMOTE_DISCONNECT: usize = 0x4;
+    const WTS_SESSION_LOCK: usize = 0x7;
+    const WTS_SESSION_UNLOCK: usize = 0x8;
+    match wparam {
+        WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => Some(true),
+        WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => Some(false),
+        _ => None,
+    }
+}
+
+/// `GUID_SESSION_DISPLAY_STATUS` value: 0 = off, 1 = on, 2 = dimmed (still visible).
+#[cfg_attr(not(windows), allow(dead_code))] // used by the Windows window procedure
+pub(crate) fn display_off(data0: u32) -> bool {
+    data0 == 0
+}
+
+/// `DWMWA_CLOAKED` value: the shell hides the window (it is on another virtual desktop).
+/// `DWM_CLOAKED_APP` (1, the app's own startup cloak, see `startup_cloak`) and
+/// `DWM_CLOAKED_INHERITED` (4) do not count.
+#[cfg_attr(not(windows), allow(dead_code))] // used on Windows
+pub(crate) fn shell_cloaked(cloaked: u32) -> bool {
+    const DWM_CLOAKED_SHELL: u32 = 0x2;
+    cloaked & DWM_CLOAKED_SHELL != 0
+}
+
+/// The session is locked or disconnected, or the display is off: nothing the app draws (main
+/// window or desktop lyrics) is seen. Always `false` off Windows.
+#[cfg(windows)]
+pub(crate) fn session_hidden() -> bool {
+    imp::session_hidden()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn session_hidden() -> bool {
+    false
+}
+
+/// [`session_hidden`], or the main window is on another virtual desktop. Treated like a
+/// minimized window by the repaint schedule. Always `false` off Windows (winit reports
+/// occlusion there).
+#[cfg(windows)]
+pub(crate) fn root_hidden() -> bool {
+    imp::root_hidden()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn root_hidden() -> bool {
+    false
+}
+
+/// Installs the fixed-pixel-size behaviour and the visibility notifications on the app window
+/// (once; later calls do nothing).
 #[cfg(windows)]
 pub(crate) fn install(frame: &eframe::Frame) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     let Ok(handle) = frame.window_handle() else { return };
     let RawWindowHandle::Win32(h) = handle.as_raw() else { return };
-    imp::install(h.hwnd.get(), false);
+    imp::install(h.hwnd.get(), false, true);
 }
 
 #[cfg(not(windows))]
@@ -48,19 +115,35 @@ pub(crate) fn install(_frame: &eframe::Frame) {}
 /// `borderless` keeps its frame too. Idempotent per window.
 #[cfg(windows)]
 pub(crate) fn install_hwnd(hwnd: isize, borderless: bool) {
-    imp::install(hwnd, borderless);
+    imp::install(hwnd, borderless, false);
 }
 
 #[cfg(windows)]
 mod imp {
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::Mutex;
 
     use winapi::shared::basetsd::{DWORD_PTR, UINT_PTR};
-    use winapi::shared::minwindef::{LPARAM, LRESULT, UINT, WPARAM};
-    use winapi::shared::windef::HWND;
+    use winapi::shared::guiddef::IsEqualGUID;
+    use winapi::shared::minwindef::{BOOL, DWORD, FALSE, LPARAM, LRESULT, UINT, WPARAM};
+    use winapi::shared::windef::{HWINEVENTHOOK, HWND};
     use winapi::um::commctrl::{DefSubclassProc, SetWindowSubclass};
-    use winapi::um::winuser::{GetWindowLongPtrW, IsZoomed, GWL_STYLE, WINDOWPOS, WM_DPICHANGED, WM_WINDOWPOSCHANGING, WS_CAPTION};
+    use winapi::um::dwmapi::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    use winapi::um::winnt::{GUID_SESSION_DISPLAY_STATUS, LONG};
+    use winapi::um::winuser::{
+        GetWindowLongPtrW, InvalidateRect, IsZoomed, RegisterPowerSettingNotification, SetWinEventHook, UnhookWinEvent,
+        UnregisterPowerSettingNotification, DEVICE_NOTIFY_WINDOW_HANDLE, EVENT_OBJECT_UNCLOAKED, GWL_STYLE, OBJID_WINDOW,
+        PBT_POWERSETTINGCHANGE, POWERBROADCAST_SETTING, WINDOWPOS, WINEVENT_OUTOFCONTEXT, WM_DESTROY, WM_DPICHANGED,
+        WM_POWERBROADCAST, WM_WINDOWPOSCHANGING, WM_WTSSESSION_CHANGE, WS_CAPTION,
+    };
+
+    // winapi's `wtsapi32` module lacks these.
+    #[link(name = "wtsapi32")]
+    extern "system" {
+        fn WTSRegisterSessionNotification(hwnd: HWND, flags: DWORD) -> BOOL;
+        fn WTSUnRegisterSessionNotification(hwnd: HWND) -> BOOL;
+    }
+    const NOTIFY_FOR_THIS_SESSION: DWORD = 0;
 
     /// Subclass id (any constant unique to this procedure).
     const SUBCLASS_ID: UINT_PTR = 0x4c52_4350; // "LRCP"
@@ -70,7 +153,119 @@ mod imp {
     /// (0 = none). DPI changes are handled synchronously, one window at a time.
     static FROZEN: AtomicIsize = AtomicIsize::new(0);
 
-    pub(super) fn install(hwnd: isize, borderless: bool) {
+    /// The main window, once its notifications are registered (0 = not yet / destroyed).
+    static ROOT: AtomicIsize = AtomicIsize::new(0);
+    /// The session is locked or disconnected (`WM_WTSSESSION_CHANGE`). Starting the app on a
+    /// locked session leaves it `false` until the next change: the app then just draws.
+    static LOCKED: AtomicBool = AtomicBool::new(false);
+    /// The display is off (`GUID_SESSION_DISPLAY_STATUS`; Windows sends the current state
+    /// right after registering). Separate from `LOCKED`: turning the display on at the lock
+    /// screen must not restart drawing.
+    static DISPLAY_OFF: AtomicBool = AtomicBool::new(false);
+    /// `HPOWERNOTIFY` of the display notification (0 = none).
+    static POWER_HANDLE: AtomicIsize = AtomicIsize::new(0);
+    /// `HWINEVENTHOOK` for `EVENT_OBJECT_UNCLOAKED` (0 = none).
+    static UNCLOAK_HOOK: AtomicIsize = AtomicIsize::new(0);
+
+    pub(super) fn session_hidden() -> bool {
+        LOCKED.load(Ordering::Relaxed) || DISPLAY_OFF.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn root_hidden() -> bool {
+        if session_hidden() {
+            return true;
+        }
+        let root = ROOT.load(Ordering::Relaxed);
+        if root == 0 {
+            return false;
+        }
+        let mut cloaked: DWORD = 0;
+        // SAFETY: `root` is the live main window (cleared on WM_DESTROY); DWMWA_CLOAKED
+        // writes one DWORD.
+        let hr = unsafe {
+            DwmGetWindowAttribute(
+                root as HWND,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut DWORD as *mut _,
+                std::mem::size_of::<DWORD>() as DWORD,
+            )
+        };
+        hr >= 0 && super::shell_cloaked(cloaked)
+    }
+
+    /// Sets one of the visibility flags; when the session becomes visible again, every
+    /// subclassed window is invalidated so winit redraws it (the overlay schedules nothing
+    /// while hidden, and the main window only a slow tick). Never calls into egui.
+    fn set_hidden_flag(flag: &AtomicBool, hidden: bool, hwnd: HWND) {
+        let before = session_hidden();
+        flag.store(hidden, Ordering::Relaxed);
+        if before && !session_hidden() {
+            // `try_lock`: never block (or deadlock) inside the window procedure.
+            match INSTALLED.try_lock() {
+                Ok(installed) => {
+                    for &h in installed.iter() {
+                        // SAFETY: plain invalidation; a stale handle just fails.
+                        unsafe { InvalidateRect(h as HWND, std::ptr::null(), FALSE) };
+                    }
+                }
+                Err(_) => {
+                    // SAFETY: the window this procedure belongs to.
+                    unsafe { InvalidateRect(hwnd, std::ptr::null(), FALSE) };
+                }
+            }
+        }
+    }
+
+    /// Session, display and uncloak notifications for the main window.
+    fn register_notifications(hwnd: HWND) {
+        // SAFETY: `hwnd` is the live main window of this (the UI) thread. The hook callback
+        // runs out of context on this thread's message loop.
+        unsafe {
+            if WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) == 0 {
+                tracing::debug!("session notifications unavailable");
+            }
+            let power = RegisterPowerSettingNotification(hwnd as _, &GUID_SESSION_DISPLAY_STATUS, DEVICE_NOTIFY_WINDOW_HANDLE);
+            POWER_HANDLE.store(power as isize, Ordering::Relaxed);
+            let hook = SetWinEventHook(
+                EVENT_OBJECT_UNCLOAKED,
+                EVENT_OBJECT_UNCLOAKED,
+                std::ptr::null_mut(),
+                Some(on_uncloaked),
+                std::process::id(),
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            );
+            UNCLOAK_HOOK.store(hook as isize, Ordering::Relaxed);
+        }
+    }
+
+    fn unregister_notifications(hwnd: HWND) {
+        ROOT.store(0, Ordering::Relaxed);
+        // SAFETY: handles registered by `register_notifications` (0 = never registered).
+        unsafe {
+            WTSUnRegisterSessionNotification(hwnd);
+            let power = POWER_HANDLE.swap(0, Ordering::Relaxed);
+            if power != 0 {
+                UnregisterPowerSettingNotification(power as _);
+            }
+            let hook = UNCLOAK_HOOK.swap(0, Ordering::Relaxed);
+            if hook != 0 {
+                UnhookWinEvent(hook as HWINEVENTHOOK);
+            }
+        }
+    }
+
+    /// The main window came back from another virtual desktop: redraw it now rather than at
+    /// the next (up to 1 s) background tick.
+    unsafe extern "system" fn on_uncloaked(_hook: HWINEVENTHOOK, _event: DWORD, hwnd: HWND, id_object: LONG, _id_child: LONG, _thread: DWORD, _time: DWORD) {
+        let root = ROOT.load(Ordering::Relaxed);
+        if root != 0 && hwnd as isize == root && id_object == OBJID_WINDOW {
+            // SAFETY: the live main window.
+            unsafe { InvalidateRect(hwnd, std::ptr::null(), FALSE) };
+        }
+    }
+
+    pub(super) fn install(hwnd: isize, borderless: bool, root: bool) {
         let mut installed = INSTALLED.lock().unwrap_or_else(|e| e.into_inner());
         // Forget windows that no longer exist (the desktop-lyrics window is re-created).
         installed.retain(|&h| unsafe { winapi::um::winuser::IsWindow(h as HWND) } != 0);
@@ -83,6 +278,10 @@ mod imp {
         if ok != 0 {
             installed.push(hwnd);
             tracing::debug!("window {hwnd:#x}: fixed pixel size across monitors enabled");
+            drop(installed);
+            if root && ROOT.compare_exchange(0, hwnd, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                register_notifications(hwnd as HWND);
+            }
         }
     }
 
@@ -113,6 +312,37 @@ mod imp {
                 }
                 unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
             }
+            WM_WTSSESSION_CHANGE => {
+                if let Some(hidden) = super::wts_hidden(wparam) {
+                    set_hidden_flag(&LOCKED, hidden, hwnd);
+                }
+                unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+            }
+            WM_POWERBROADCAST if wparam == PBT_POWERSETTINGCHANGE => {
+                // SAFETY: for PBT_POWERSETTINGCHANGE, lparam points to a POWERBROADCAST_SETTING
+                // followed by `DataLength` bytes of data.
+                if let Some(s) = unsafe { (lparam as *const POWERBROADCAST_SETTING).as_ref() } {
+                    if IsEqualGUID(&s.PowerSetting, &GUID_SESSION_DISPLAY_STATUS) && s.DataLength >= 1 {
+                        let value = if s.DataLength >= 4 {
+                            // SAFETY: at least 4 data bytes (a DWORD), possibly unaligned. The
+                            // pointer is derived from `lparam` (not from the 1-byte `Data`
+                            // field), so it covers all of them.
+                            unsafe {
+                                let data = (lparam as *const u8).add(std::mem::offset_of!(POWERBROADCAST_SETTING, Data));
+                                std::ptr::read_unaligned(data as *const u32)
+                            }
+                        } else {
+                            u32::from(s.Data[0])
+                        };
+                        set_hidden_flag(&DISPLAY_OFF, super::display_off(value), hwnd);
+                    }
+                }
+                unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+            }
+            WM_DESTROY if ROOT.load(Ordering::Relaxed) == hwnd as isize => {
+                unregister_notifications(hwnd);
+                unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+            }
             _ => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
         }
     }
@@ -120,7 +350,7 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
-    use super::frozen_flags;
+    use super::{display_off, frozen_flags, shell_cloaked, wts_hidden};
 
     const NOSIZE: u32 = 0x0001;
     const NOMOVE: u32 = 0x0002;
@@ -140,5 +370,41 @@ mod tests {
         // The user's own drag / resize, and maximized or fullscreen windows.
         assert_eq!(frozen_flags(NOZORDER, false, true), NOZORDER);
         assert_eq!(frozen_flags(NOZORDER, true, false), NOZORDER);
+    }
+
+    #[test]
+    fn session_changes_map_to_hidden() {
+        assert_eq!(wts_hidden(0x7), Some(true), "WTS_SESSION_LOCK");
+        assert_eq!(wts_hidden(0x8), Some(false), "WTS_SESSION_UNLOCK");
+        assert_eq!(wts_hidden(0x2), Some(true), "WTS_CONSOLE_DISCONNECT");
+        assert_eq!(wts_hidden(0x4), Some(true), "WTS_REMOTE_DISCONNECT");
+        assert_eq!(wts_hidden(0x1), Some(false), "WTS_CONSOLE_CONNECT");
+        assert_eq!(wts_hidden(0x3), Some(false), "WTS_REMOTE_CONNECT");
+        for other in [0x0, 0x5, 0x6, 0x9, 0xa, 0xb] {
+            assert_eq!(wts_hidden(other), None, "{other:#x} leaves the state alone");
+        }
+    }
+
+    #[test]
+    fn only_a_display_that_is_off_hides() {
+        assert!(display_off(0), "off");
+        assert!(!display_off(1), "on");
+        assert!(!display_off(2), "dimmed is still visible");
+    }
+
+    #[test]
+    fn only_the_shell_cloak_hides_the_main_window() {
+        assert!(!shell_cloaked(0));
+        assert!(!shell_cloaked(0x1), "the app's own startup cloak");
+        assert!(shell_cloaked(0x2), "another virtual desktop");
+        assert!(shell_cloaked(0x2 | 0x4));
+        assert!(!shell_cloaked(0x4), "inherited only");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn always_visible_off_windows() {
+        assert!(!super::session_hidden());
+        assert!(!super::root_hidden());
     }
 }

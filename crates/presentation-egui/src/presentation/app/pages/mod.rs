@@ -22,7 +22,7 @@ use crate::presentation::ui::{
     shell,
     theme,
     views::TrackRow,
-    widgets::{button, ButtonKind},
+    widgets::{button, stepped_spinner, ButtonKind},
     Page, UiAction,
 };
 
@@ -99,7 +99,7 @@ pub(crate) fn loading(ui: &mut Ui, text: &str) {
     let pal = theme::palette(ui);
     ui.add_space((ui.available_height() * 0.35).max(24.0));
     ui.vertical_centered(|ui| {
-        ui.add(egui::Spinner::new().size(28.0).color(pal.accent_fg));
+        stepped_spinner(ui, 28.0, pal.accent_fg);
         ui.add_space(10.0);
         ui.label(theme::muted(ui, text));
     });

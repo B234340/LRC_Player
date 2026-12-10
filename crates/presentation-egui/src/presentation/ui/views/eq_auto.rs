@@ -14,7 +14,7 @@ use crate::presentation::ui::{
     icons::{icon_button, paint_icon, Icon},
     theme,
     views::eq_graph::hz_text,
-    widgets::{button, toggle_switch, ButtonKind},
+    widgets::{button, stepped_spinner_default, toggle_switch, ButtonKind},
 };
 use lrc_player_application::infrastructure::audio::engine::PEQ_MAX_FILTERS;
 
@@ -196,7 +196,7 @@ pub fn auto_eq_section(ui: &mut Ui, v: &AutoEqView<'_>, tr: Tr) -> Vec<UiAction>
                 actions.push(UiAction::RunAutoEq);
             }
             if v.running {
-                ui.add(egui::Spinner::new().size(16.0));
+                stepped_spinner_default(ui, 16.0);
             }
             if let Some(text) = summary.as_ref().filter(|_| summary_inline) {
                 let w = (ui.available_width() - undo_w).max(0.0);

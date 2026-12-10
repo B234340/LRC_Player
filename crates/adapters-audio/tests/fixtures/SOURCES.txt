@@ -1,0 +1,12 @@
+Test fixtures for engine/source.rs (lossy seek pre-roll, MP4 edit-list gapless trim).
+Generated for this project from a synthetic signal; no third-party material (CC0).
+
+src.wav: 2 s, 44.1 kHz, stereo, 16-bit
+  ffmpeg -f lavfi -i "aevalsrc=0.4*sin(2*PI*440*t)+0.1*sin(2*PI*3000*t)|0.3*sin(2*PI*660*t)+0.05*sin(2*PI*5000*t):s=44100:d=2" -c:a pcm_s16le src.wav
+
+sine_2s.mp3       ffmpeg -i src.wav -c:a libmp3lame -b:a 64k sine_2s.mp3          (LAME header: delay/padding)
+sine_2s.ogg       ffmpeg -i src.wav -c:a vorbis -strict -2 -ac 2 -q:a 2 sine_2s.ogg
+sine_2s_elst.m4a  ffmpeg -i src.wav -c:a aac -aac_pns 0 -b:a 64k -map_metadata -1 sine_2s_elst.m4a
+                  (AAC-LC; gapless info only in moov/trak/edts/elst: media_time 1024, no iTunSMPB)
+                  (-aac_pns 0: perceptual noise substitution draws from a decoder-side random
+                  generator, so after a seek it would not repeat a continuous decode exactly)

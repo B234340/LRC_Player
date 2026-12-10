@@ -20,7 +20,10 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 pub(crate) const DEBOUNCE: Duration = Duration::from_secs(3);
 
 /// Extensions the scanner picks up (audio + lyrics); see `FileScanner`.
-const RELEVANT_EXTENSIONS: &[&str] = &["mp3", "wav", "flac", "aac", "m4a", "ogg", "oga", "lrc"];
+const RELEVANT_EXTENSIONS: &[&str] = &[
+    "mp3", "wav", "wave", "flac", "aac", "m4a", "mp4", "alac", "ogg", "oga", "aif", "aiff", "aifc",
+    "caf", "mka", "lrc",
+];
 
 /// Whether a changed path can affect the library: a supported file, or something without
 /// an extension (a folder that was created, removed or renamed). Hidden entries are ignored
@@ -179,6 +182,16 @@ mod tests {
             "/m/a/01.flac"
         )));
         assert!(relevant(&notify::Event::new(EventKind::Other)), "an overflow without paths rescans");
+    }
+
+    #[test]
+    fn every_droppable_audio_format_is_watched() {
+        for ext in crate::presentation::app::drop::AUDIO_EXTENSIONS {
+            assert!(relevant_path(Path::new(&format!("/m/a/01.{ext}"))), "{ext}");
+        }
+        assert!(relevant_path(Path::new("/m/a/01.AIFF")));
+        assert!(relevant_path(Path::new("/m/a/01.caf")));
+        assert!(!relevant_path(Path::new("/m/a/01.opus")));
     }
 
     #[test]

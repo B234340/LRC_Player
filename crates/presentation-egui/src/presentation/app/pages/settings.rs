@@ -140,13 +140,16 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
             if app.config.resampler == ResamplerSetting::Sinc {
                 settings_row(ui, false, tr.t("settings.resampler_taps"), Some(restart), |ui| {
                     let device = app.preferred_output_device.clone();
-                    let mut taps = app.config.taps_for_device(device.as_ref());
-                    if ui.add(egui::DragValue::new(&mut taps).range(16..=512)).changed() {
+                    let current = usize::from(app.config.taps_for_device(device.as_ref()) >= SINC_TAPS[1]);
+                    let labels = [tr.t("settings.taps_standard"), tr.t("settings.taps_high")];
+                    if let Some(i) = fit_segmented(ui, egui::Id::new("settings_taps"), &labels, current) {
+                        let taps = SINC_TAPS[i];
                         match device {
                             Some(name) => app.config.set_taps_for_device(name, taps),
                             None => app.config.resampler_taps = taps,
                         }
                         app.save_config();
+                        app.toast_info(restart.to_string());
                     }
                 });
             }
@@ -278,11 +281,15 @@ fn accent_key(a: Accent) -> &'static str {
     }
 }
 
+/// Sinc resampler lengths offered in Settings: Standard and High. Stored smaller values (old
+/// configs) show as Standard; the converter raises them to its own floor.
+const SINC_TAPS: [usize; 2] = [256, 512];
+
 const NORM_MODES: [NormalizationMode; 3] = [NormalizationMode::Off, NormalizationMode::Track, NormalizationMode::Album];
 const XFEED_LEVELS: [CrossfeedLevel; 3] = [CrossfeedLevel::Weak, CrossfeedLevel::Medium, CrossfeedLevel::Strong];
 
 /// Settings → 音質: normalization (+ library analysis), crossfeed, auto headroom, dither,
-/// exclusive mode and the live signal path.
+/// exclusive mode (Windows), the device options (macOS) and the live signal path.
 fn sound_quality_rows(app: &mut GuiApp, ui: &mut Ui, tr: Tr) {
     let pal = theme::palette(ui);
     let norm = app.normalization();
@@ -410,6 +417,32 @@ fn sound_quality_rows(app: &mut GuiApp, ui: &mut Ui, tr: Tr) {
             ui.add(egui::Label::new(theme::muted(ui, tr.f("settings.exclusive_failed", &[&reason]))).wrap());
         });
         ui.add_space(12.0);
+    }
+
+    // ---- Windows audio enhancements (WASAPI Raw shared stream) ----
+    if cfg!(windows) {
+        settings_row(ui, false, tr.t("settings.bypass_system_effects"), Some(tr.t("settings.bypass_system_effects_hint")), |ui| {
+            let mut on = app.bypass_system_effects();
+            if toggle_switch(ui, &mut on).changed() {
+                app.set_bypass_system_effects(on);
+            }
+        });
+    }
+
+    // ---- macOS device options (change Audio MIDI Setup for every app) ----
+    if cfg!(target_os = "macos") {
+        settings_row(ui, false, tr.t("settings.match_device_rate"), Some(tr.t("settings.match_device_rate_hint")), |ui| {
+            let mut on = app.match_device_rate();
+            if toggle_switch(ui, &mut on).changed() {
+                app.set_match_device_rate(on);
+            }
+        });
+        settings_row(ui, false, tr.t("settings.raise_bit_depth"), Some(tr.t("settings.raise_bit_depth_hint")), |ui| {
+            let mut on = app.raise_device_bit_depth();
+            if toggle_switch(ui, &mut on).changed() {
+                app.set_raise_device_bit_depth(on);
+            }
+        });
     }
 
     // ---- signal path ----

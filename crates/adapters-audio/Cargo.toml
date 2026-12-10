@@ -7,7 +7,7 @@ edition = "2021"
 anyhow = "1.0"
 cpal = "0.15"
 ringbuf = "0.2"
-symphonia = { version = "0.5", features = ["mp3", "aac", "isomp4", "alac"] }
+symphonia = { version = "0.5", features = ["mp3", "aac", "isomp4", "alac", "aiff", "caf", "opt-simd"] }
 rtrb = "0.3"
 rubato = "5"
 # EBU R128 loudness (engine/loudness.rs): integrated loudness + true peak for normalization.

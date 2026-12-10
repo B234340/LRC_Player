@@ -10,11 +10,15 @@
 //! `app/dispatch.rs` applies.
 //!
 //! Repaint policy (see [`GuiApp::schedule_repaint`]): the UI is event driven. Engine events
-//! and workers wake it through `request_repaint`; while audio is playing it repaints at
-//! ~30 fps only when time-based content is visible (Now Playing, lyrics panel), otherwise
-//! at ~4 fps for the transport time; nothing is scheduled while paused, stopped or
-//! minimized. Animations (lyrics scroll easing, toasts, hover fades) request their own
-//! frames only while they run.
+//! and workers wake it through `request_repaint`. While audio is playing it ticks at ~4 fps
+//! for the transport time, and at ~30 fps only while something on screen moves with the
+//! position: a karaoke line still filling (Now Playing or the lyrics panel) or the spectrum
+//! strip (wide Now Playing). Between lines it wakes just after the next line starts
+//! ([`time_based_interval`]). Buffering and seeking tick at ~4 fps (the position is frozen,
+//! engine events end them). Nothing is scheduled while paused or stopped; while minimized or
+//! occluded (including a locked session or a display that is off on Windows) only a 1 s
+//! background tick runs. Animations (lyrics scroll easing, toasts, hover fades) request their
+//! own frames only while they run.
 //!
 //! [`UiAction`]: crate::presentation::ui::UiAction
 
@@ -89,6 +93,18 @@ const REPAINT_TIME_BASED: Duration = Duration::from_millis(33);
 const REPAINT_IDLE_PLAYING: Duration = Duration::from_millis(250);
 /// Wake-up while minimized and playing (logic only: media overlay position, state saving).
 const REPAINT_BACKGROUND_PLAYING: Duration = Duration::from_secs(1);
+/// Main-window tick while playing with the lyrics (Now Playing, lyrics panel) or the spectrum
+/// visible: [`REPAINT_TIME_BASED`] while a karaoke line fills or the spectrum moves, otherwise
+/// just after the next line starts (the same rule as the desktop lyrics overlay), but at least
+/// every [`REPAINT_IDLE_PLAYING`] for the transport time.
+fn time_based_interval(karaoke_line: bool, spectrum: bool, to_next_line: Option<u64>) -> Duration {
+    match desktop_lyrics::next_repaint(true, karaoke_line || spectrum, to_next_line) {
+        Some(d) if d.is_zero() => REPAINT_TIME_BASED,
+        Some(d) => d.min(REPAINT_IDLE_PLAYING),
+        None => REPAINT_IDLE_PLAYING,
+    }
+}
+
 /// How long a hot-path state change may stay unsaved before it is handed to the saver.
 const STATE_SUBMIT_INTERVAL: Duration = Duration::from_millis(1000);
 /// While playing, the position is persisted this often so a crash resumes nearby.
@@ -195,6 +211,9 @@ pub struct GuiApp {
     pub(crate) engine_snapshot: Option<EngineSnapshot>,
     /// Output device names for the device combo (refreshed on demand).
     pub(crate) device_names: Vec<String>,
+    /// The startup enumeration of `device_names`, run off the UI thread (CoreAudio / WASAPI
+    /// take ~50 ms); `None` once it has arrived.
+    pub(crate) devices_rx: Option<Receiver<Vec<String>>>,
     /// The engine could not open any audio output (no device). Shown as a quiet indicator;
     /// cleared when `DeviceChanged` reports a device.
     pub(crate) no_output_device: bool,
@@ -283,6 +302,8 @@ pub struct GuiApp {
     /// The running scan was started by the app itself (startup, folder watch, folder
     /// settings): no "scan completed" toast.
     pub(crate) scan_quiet: bool,
+    /// When this app last requested a scan (see `scan::quiet_scan_row_delay`).
+    pub(crate) scan_started_at: Option<std::time::Instant>,
     /// When to run the startup scan (a moment after launch, once the scan server is up).
     pub(crate) startup_sync_at: Option<std::time::Instant>,
     pub(crate) library_watch: library_watch::LibraryWatcher,
@@ -344,10 +365,12 @@ impl GuiApp {
     }
 
     fn schedule_repaint(&self, ctx: &egui::Context) {
+        // Windows reports no occlusion through winit: a locked session, a display that is off
+        // or another virtual desktop count as minimized too (`window_scale::root_hidden`).
         let minimized = ctx.input(|i| {
             let vp = i.viewport();
             vp.minimized.unwrap_or(false) || vp.occluded.unwrap_or(false)
-        });
+        }) || window_scale::root_hidden();
         if minimized {
             // Only `logic` runs. Engine events, workers and media keys wake it; a pending seek
             // (media keys) needs its debounce, and while playing a slow tick keeps the OS media
@@ -378,19 +401,43 @@ impl GuiApp {
             ctx.request_repaint_after(due.saturating_duration_since(Instant::now()));
         }
         match self.playback_state {
-            PlaybackState::Playing | PlaybackState::Buffering | PlaybackState::Seeking => {
+            PlaybackState::Playing => {
                 // The signal path (Settings → 音質, transport popover) and the transport time
-                // are refreshed by the ~4 fps tick below; nothing extra is scheduled for them.
+                // are refreshed by the ~4 fps tick; nothing extra is scheduled for them.
                 let time_based_visible = self.ui.page == Page::NowPlaying
                     || self.ui.right_panel == Some(RightPanel::Lyrics);
                 if time_based_visible {
-                    ctx.request_repaint_after(REPAINT_TIME_BASED);
+                    ctx.request_repaint_after(self.time_based_tick());
                 } else {
                     ctx.request_repaint_after(REPAINT_IDLE_PLAYING);
                 }
             }
+            // The position is frozen; the engine event that ends the state wakes the UI.
+            PlaybackState::Buffering | PlaybackState::Seeking => ctx.request_repaint_after(REPAINT_IDLE_PLAYING),
             PlaybackState::Paused | PlaybackState::Stopped => {}
         }
+    }
+
+    /// [`time_based_interval`] for the current position, lyrics and spectrum.
+    fn time_based_tick(&self) -> Duration {
+        let pos = self.play_position_ms;
+        let (karaoke, to_next) = self.loaded_timeline.as_ref().filter(|t| !t.is_empty()).map_or((false, None), |t| {
+            // Same rule as the lyrics views: a karaoke line fills while its highlight is short
+            // of the whole line (line-based lines are always fully highlighted).
+            let karaoke = self.config.karaoke
+                && t.position_at(pos).is_some_and(|p| {
+                    let line = &t.lines()[p.line_index];
+                    line.is_karaoke() && p.highlighted_chars < line.char_count as f32
+                });
+            (karaoke, desktop_lyrics::ms_to_next_line(t, pos))
+        });
+        // Last frame's layout: on the frame the layout turns wide the strip may miss one fast
+        // frame; the next pass corrects it.
+        let spectrum = self.config.show_spectrum
+            && !self.play_path.is_empty()
+            && self.ui.page == Page::NowPlaying
+            && self.ui.now.layout.is_some_and(|l| l.wide);
+        time_based_interval(karaoke, spectrum, to_next)
     }
 
     /// Hands the state to the background saver when it changed (rate limited).
@@ -424,6 +471,7 @@ impl App for GuiApp {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         frame_pacer::pace();
         self.poll_fonts(ctx);
+        self.poll_device_names();
         crate::presentation::ui::theme::sync(ctx, self.ui.theme, self.ui.accent);
         self.poll_scan_status();
         self.poll_library_sync(ctx);
@@ -472,5 +520,26 @@ impl Drop for GuiApp {
     fn drop(&mut self) {
         // `on_exit` normally ran already; this covers other teardown paths.
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod repaint_tick_tests {
+    use super::*;
+
+    #[test]
+    fn time_based_interval_runs_fast_only_while_something_moves() {
+        let ms = Duration::from_millis;
+        // A karaoke line still filling, or the spectrum: ~30 fps.
+        assert_eq!(time_based_interval(true, false, Some(10_000)), ms(33));
+        assert_eq!(time_based_interval(false, true, None), ms(33));
+        assert_eq!(time_based_interval(true, true, Some(40)), ms(33));
+        // Static lyrics: wake just after the next line starts (+5 ms) ...
+        assert_eq!(time_based_interval(false, false, Some(40)), ms(45));
+        assert_eq!(time_based_interval(false, false, Some(0)), ms(5));
+        // ... but at least every 250 ms for the transport time.
+        assert_eq!(time_based_interval(false, false, None), ms(250));
+        assert_eq!(time_based_interval(false, false, Some(10_000)), ms(250));
+        assert_eq!(time_based_interval(false, false, Some(245)), ms(250));
     }
 }

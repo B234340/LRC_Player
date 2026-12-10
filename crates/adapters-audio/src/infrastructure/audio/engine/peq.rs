@@ -87,9 +87,12 @@ const DEFAULT_Q: f32 = std::f32::consts::FRAC_1_SQRT_2;
 pub(crate) struct PeqSetCoeffs {
     /// Linear preamp gain.
     pub(crate) preamp: f32,
+    /// `filters[i]` is the user's filter `i` (identity when it does nothing).
     pub(crate) filters: [BiquadCoeffs; PEQ_MAX_FILTERS],
-    /// Number of (non-identity) filters at the front of `filters`.
-    pub(crate) count: usize,
+    /// Bit i set => `filters[i]` is not identity and must be processed. Filters stay at the
+    /// user's index (not packed to the front), so after an edit every filter keeps its state
+    /// slot.
+    pub(crate) mask: u32,
 }
 
 /// Precomputed parametric EQ (computed off the realtime thread, sent by value).
@@ -198,16 +201,16 @@ impl PeqSetCoeffs {
     pub(crate) const BYPASS: PeqSetCoeffs = PeqSetCoeffs {
         preamp: 1.0,
         filters: [BiquadCoeffs::IDENTITY; PEQ_MAX_FILTERS],
-        count: 0,
+        mask: 0,
     };
 
     fn from_settings(eq: &ParametricEq, side: PeqSide, sample_rate: u32) -> Self {
         let mut c = Self::BYPASS;
-        for f in eq.used_filters(side) {
+        for (i, f) in eq.used_filters(side).iter().enumerate() {
             let b = f.coeffs(sample_rate);
+            c.filters[i] = b;
             if b != BiquadCoeffs::IDENTITY {
-                c.filters[c.count] = b;
-                c.count += 1;
+                c.mask |= 1 << i;
             }
         }
         let pre_db = eq.preamp_db_sanitized(side);
@@ -221,12 +224,16 @@ impl PeqSetCoeffs {
 
     /// Changes the signal (filters or a preamp).
     pub(crate) fn active(&self) -> bool {
-        self.count > 0 || self.preamp != 1.0
+        self.mask != 0 || self.preamp != 1.0
     }
 
-    /// The non-identity filters.
-    pub(crate) fn used(&self) -> &[BiquadCoeffs] {
-        &self.filters[..self.count]
+    /// The non-identity filters, in processing order.
+    pub(crate) fn used(&self) -> impl Iterator<Item = &BiquadCoeffs> + '_ {
+        self.filters
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.mask & (1 << i) != 0)
+            .map(|(_, b)| b)
     }
 }
 
@@ -266,14 +273,14 @@ impl PeqCoeffs {
     /// Some channel has filters to run.
     #[inline]
     pub(crate) fn has_filters(&self) -> bool {
-        self.sets[0].count != 0 || self.sets[1].count != 0
+        (self.sets[0].mask | self.sets[1].mask) != 0
     }
 }
 
 /// Per-channel filter state of the parametric EQ (fixed size, `Copy`).
 #[derive(Clone, Copy)]
 pub(crate) struct PeqState {
-    state: [[[f32; 2]; PEQ_MAX_FILTERS]; EQ_MAX_CHANNELS],
+    state: [[[f64; 2]; PEQ_MAX_FILTERS]; EQ_MAX_CHANNELS],
 }
 
 impl PeqState {
@@ -287,17 +294,81 @@ impl PeqState {
         self.state = [[[0.0; 2]; PEQ_MAX_FILTERS]; EQ_MAX_CHANNELS];
     }
 
+    /// Carries the filter memories over a switch from `old` to `new` coefficients, so an edit
+    /// does not hand a filter another filter's state (a low-frequency filter given a
+    /// high-frequency filter's memory thumps for hundreds of ms). Per set, a filter of `new`
+    /// keeps the state of:
+    /// 1. the same slot, if the filter there is unchanged;
+    /// 2. else an unclaimed slot of `old` with identical coefficients (a filter that moved,
+    ///    e.g. after deleting one before it);
+    /// 3. else its own slot if that was on (same filter, edited: the crossfade covers it);
+    /// 4. else nothing: a filter that was off starts from a clean state.
+    ///
+    /// Allocation-free, at most 20x20 coefficient compares per set; called only on a chain
+    /// switch.
+    pub(crate) fn remap(&mut self, old: &PeqCoeffs, new: &PeqCoeffs) {
+        // Source slot of every new slot, per set (NONE = zero the state).
+        const NONE: u8 = u8::MAX;
+        let mut maps = [[NONE; PEQ_MAX_FILTERS]; 2];
+        for (set, map) in maps.iter_mut().enumerate() {
+            let (o, n) = (&old.sets[set], &new.sets[set]);
+            let mut claimed = 0u32;
+            let mut rest = n.mask;
+            let mut m = n.mask & o.mask;
+            while m != 0 {
+                let j = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if o.filters[j] == n.filters[j] {
+                    map[j] = j as u8;
+                    claimed |= 1 << j;
+                    rest &= !(1 << j);
+                }
+            }
+            while rest != 0 {
+                let j = rest.trailing_zeros() as usize;
+                rest &= rest - 1;
+                let mut cand = o.mask & !claimed;
+                while cand != 0 {
+                    let k = cand.trailing_zeros() as usize;
+                    cand &= cand - 1;
+                    if o.filters[k] == n.filters[j] {
+                        map[j] = k as u8;
+                        claimed |= 1 << k;
+                        break;
+                    }
+                }
+                if map[j] == NONE && o.mask & (1 << j) != 0 {
+                    map[j] = j as u8;
+                }
+            }
+        }
+        for (ch, states) in self.state.iter_mut().enumerate() {
+            let map = &maps[usize::from(ch == 1)];
+            let prev = *states;
+            for (s, &src) in states.iter_mut().zip(map.iter()) {
+                *s = if src == NONE {
+                    [0.0; 2]
+                } else {
+                    prev[src as usize]
+                };
+            }
+        }
+    }
+
     /// Filters one sample of channel `ch` with that channel's set (preamp NOT applied here).
     #[inline]
-    pub(crate) fn process(&mut self, c: &PeqCoeffs, ch: usize, x: f32) -> f32 {
+    pub(crate) fn process(&mut self, c: &PeqCoeffs, ch: usize, x: f64) -> f64 {
         let set = c.set_for(ch);
-        if ch >= EQ_MAX_CHANNELS || set.count == 0 {
+        if ch >= EQ_MAX_CHANNELS || set.mask == 0 {
             return x;
         }
         let mut y = x + ANTI_DENORMAL;
         let states = &mut self.state[ch];
-        for (f, s) in set.used().iter().zip(states.iter_mut()) {
-            y = f.tick(s, y);
+        let mut mask = set.mask;
+        while mask != 0 {
+            let i = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            y = set.filters[i].tick(&mut states[i], y);
         }
         y
     }
@@ -634,7 +705,7 @@ something unknown
         let mut eq = parse_autoeq(AUTOEQ_SAMPLE).unwrap();
         let c = PeqCoeffs::from_settings(&eq, 48_000);
         assert!(c.active);
-        assert_eq!(c.sets[0].count, 10);
+        assert_eq!(c.sets[0].mask.count_ones(), 10);
         assert_eq!(c.sets[0], c.sets[1], "linked: both channels use the same set");
         eq.filters.push(PeqFilter {
             kind: FilterKind::Peak,
@@ -642,7 +713,10 @@ something unknown
             gain_db: 0.0,
             q: 1.0,
         });
-        assert_eq!(PeqCoeffs::from_settings(&eq, 48_000).sets[0].count, 10);
+        assert_eq!(
+            PeqCoeffs::from_settings(&eq, 48_000).sets[0].mask.count_ones(),
+            10
+        );
         eq.enabled = false;
         assert!(!PeqCoeffs::from_settings(&eq, 48_000).active);
         let flat = ParametricEq {
@@ -659,7 +733,7 @@ something unknown
         let mut peak = 0.0f32;
         for i in 0..n {
             let x = 0.1 * (2.0 * std::f64::consts::PI * freq as f64 * i as f64 / fs as f64).sin();
-            let y = st.process(c, 0, x as f32);
+            let y = st.process(c, 0, x) as f32;
             if i > n / 2 {
                 peak = peak.max(y.abs());
             }
@@ -722,7 +796,6 @@ something unknown
         for f in [50.0f32, 2153.0, 8214.0] {
             let analytic: f32 = c.sets[0]
                 .used()
-                .iter()
                 .map(|b| b.magnitude_db(f, 44_100))
                 .sum();
             let measured = measured_gain_db(&c, 44_100, f);
@@ -731,6 +804,66 @@ something unknown
                 "{f} Hz: {analytic} vs {measured}"
             );
         }
+    }
+
+    fn pk_q(freq_hz: f32, gain_db: f32, q: f32) -> PeqFilter {
+        PeqFilter {
+            kind: FilterKind::Peak,
+            freq_hz,
+            gain_db,
+            q,
+        }
+    }
+
+    #[test]
+    fn peq_remap_rules() {
+        let fs = 48_000;
+        let set = |filters: Vec<PeqFilter>| {
+            PeqCoeffs::from_settings(
+                &ParametricEq {
+                    enabled: true,
+                    filters,
+                    ..Default::default()
+                },
+                fs,
+            )
+        };
+        let (a, b, c) = (pk_q(100.0, 3.0, 1.0), pk_q(1000.0, -3.0, 2.0), pk_q(5000.0, 2.0, 1.0));
+        let mut st = PeqState::new();
+        for (ch, states) in st.state.iter_mut().enumerate() {
+            for (i, s) in states.iter_mut().enumerate() {
+                *s = [(ch * 100 + i) as f64, -1.0];
+            }
+        }
+        let tag = |st: &PeqState, ch: usize, i: usize| st.state[ch][i][0];
+        // [a, b, c] -> [c, a, new]: c and a move with their states (old slots 2 and 0); the
+        // new filter in slot 2 replaces an "edited" filter that was on there, so it keeps
+        // that slot's state (the crossfade covers the change).
+        let old = set(vec![a, b, c]);
+        let new = set(vec![c, a, pk_q(200.0, 1.0, 1.0)]);
+        let mut s1 = st;
+        s1.remap(&old, &new);
+        for ch in 0..EQ_MAX_CHANNELS {
+            let base = (ch * 100) as f64;
+            assert_eq!(tag(&s1, ch, 0), base + 2.0);
+            assert_eq!(tag(&s1, ch, 1), base);
+            assert_eq!(tag(&s1, ch, 2), base + 2.0);
+            // Unused slots are cleared.
+            assert_eq!(s1.state[ch][3], [0.0; 2]);
+        }
+        // A filter turned on in a slot that was off starts clean.
+        let old = set(vec![a, pk_q(1000.0, 0.0, 2.0)]);
+        let new = set(vec![a, b]);
+        let mut s2 = st;
+        s2.remap(&old, &new);
+        for ch in 0..EQ_MAX_CHANNELS {
+            assert_eq!(tag(&s2, ch, 0), (ch * 100) as f64);
+            assert_eq!(s2.state[ch][1], [0.0; 2]);
+        }
+        // Unchanged coefficients: nothing moves.
+        let mut s3 = st;
+        s3.remap(&new, &new);
+        assert_eq!(s3.state[5][1], st.state[5][1]);
     }
 
     fn peak(freq_hz: f32, gain_db: f32) -> PeqFilter {
@@ -757,21 +890,21 @@ something unknown
         // Linked: the right set is ignored, every channel uses the main set.
         let c = PeqCoeffs::from_settings(&eq, 48_000);
         assert_eq!(c.sets[0], c.sets[1]);
-        assert_eq!(c.set_for(1).count, 1);
+        assert_eq!(c.set_for(1).mask.count_ones(), 1);
         assert_eq!(eq.channel_ref(PeqSide::Right).1.len(), 1);
         // Separate: channel 1 = right, channels 0 and >= 2 = left.
         eq.channel_mode = PeqChannelMode::Separate;
         let c = PeqCoeffs::from_settings(&eq, 48_000);
-        assert_eq!(c.set_for(0).count, 1);
-        assert_eq!(c.set_for(1).count, 2);
-        assert_eq!(c.set_for(2).count, 1);
+        assert_eq!(c.set_for(0).mask.count_ones(), 1);
+        assert_eq!(c.set_for(1).mask.count_ones(), 2);
+        assert_eq!(c.set_for(2).mask.count_ones(), 1);
         assert!((c.set_for(1).preamp - db_to_linear(-4.0)).abs() < 1e-6);
         assert!((measured_gain_db(&c, 48_000, 1000.0) - 6.0).abs() < 0.1, "left: +6 dB at 1 kHz");
         let mut st = PeqState::new();
         let mut peak_r = 0.0f32;
         for i in 0..48_000 {
             let x = 0.1 * (2.0 * std::f32::consts::PI * 3000.0 * i as f32 / 48_000.0).sin();
-            let y = st.process(&c, 1, x);
+            let y = st.process(&c, 1, x as f64) as f32;
             if i > 24_000 {
                 peak_r = peak_r.max(y.abs());
             }
@@ -789,7 +922,7 @@ something unknown
         };
         let c = PeqCoeffs::from_settings(&only_r, 48_000);
         assert!(c.active && c.has_filters());
-        assert_eq!(c.sets[0].count, 0);
+        assert_eq!(c.sets[0].mask.count_ones(), 0);
         // Channel accessors.
         let mut e = eq.clone();
         e.set_channel(

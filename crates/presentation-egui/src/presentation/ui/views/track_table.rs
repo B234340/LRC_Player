@@ -2,10 +2,13 @@
 //!
 //! Only visible rows are laid out (`ScrollArea::show_rows`), so 20k+ rows stay smooth.
 //! Filtering/sorting works on index vectors and is cached in [`TrackTableState`]; it is
-//! recomputed only when `rows_revision`, the query or the sort change.
+//! recomputed only when `rows_revision`, the query or the sort change. The search keys are
+//! built per row list, or borrowed from the caller ([`TrackTableProps::keys`]: the library
+//! index builds them once per load).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use eframe::egui::{
     self, pos2, text::LayoutJob, vec2, Align, Color32, CursorIcon, EventFilter, FontId, Id, Key,
@@ -178,6 +181,9 @@ pub struct TrackTableProps<'a> {
     pub rows: &'a [TrackRow],
     /// Bump whenever `rows` changes (cache key).
     pub rows_revision: u64,
+    /// Prebuilt search keys of `rows` (same indexing; they must change only together with
+    /// `rows_revision`). `None`: the table builds its own on each new revision.
+    pub keys: Option<&'a Arc<Vec<RowKeys>>>,
     pub query: &'a str,
     pub columns: &'a [Column],
     pub now_playing: Option<&'a Path>,
@@ -220,9 +226,11 @@ pub struct TrackTableState {
     /// Keyboard cursor (view position).
     cursor: Option<usize>,
     widths: [f32; 7],
+    /// Search keys built by the table (empty while the caller provides them).
     keys: Vec<RowKeys>,
+    /// Row list (`revision`, length) the selection, `path_hashes` and `keys` belong to.
     keys_revision: Option<(u64, usize)>,
-    /// Hash of each source row's path (same indexing as `keys`): identifies rows across a
+    /// Hash of each source row's path (same indexing as the rows): identifies rows across a
     /// reload, when the indices in `selected` no longer mean the same tracks.
     path_hashes: Vec<u64>,
     cache: ViewCache,
@@ -255,8 +263,15 @@ impl Default for TrackTableState {
 }
 
 impl TrackTableState {
-    /// Filtered + sorted source-row indices (cached).
+    /// Filtered + sorted source-row indices (cached), building the search keys itself.
     pub fn view(&mut self, rows: &[TrackRow], revision: u64, query: &str) -> &[usize] {
+        self.view_with_keys(rows, None, revision, query)
+    }
+
+    /// [`Self::view`] with the rows' prebuilt search keys (`keys[i]` belongs to `rows[i]`, and
+    /// they change only together with `revision`). Keys of another length are ignored.
+    pub fn view_with_keys(&mut self, rows: &[TrackRow], keys: Option<&[RowKeys]>, revision: u64, query: &str) -> &[usize] {
+        let shared = keys.filter(|k| k.len() == rows.len());
         let rev = (revision, rows.len());
         let rows_changed = self.keys_revision != Some(rev);
         let c = &self.cache;
@@ -273,16 +288,20 @@ impl TrackTableState {
         if rows_changed {
             let new_hashes: Vec<u64> = rows.iter().map(|r| path_hash(&r.path)).collect();
             self.carry_over_rows(&new_hashes, &mut cursor_row, &mut anchor_row);
-            self.keys = build_keys(rows);
+            self.keys = if shared.is_some() { Vec::new() } else { build_keys(rows) };
             self.keys_revision = Some(rev);
             self.path_hashes = new_hashes;
+        } else if shared.is_none() && self.keys.len() != rows.len() {
+            // The caller stopped providing keys for the same rows.
+            self.keys = build_keys(rows);
         }
+        let keys = shared.unwrap_or(&self.keys);
         self.cache = ViewCache {
             revision,
             len: rows.len(),
             query: query.to_owned(),
             sort: self.sort,
-            view: filter_and_sort_with_keys(rows, &self.keys, query, self.sort),
+            view: filter_and_sort_with_keys(rows, keys, query, self.sort),
             valid: true,
         };
         let position = |row: Option<usize>| row.and_then(|r| self.cache.view.iter().position(|&i| i == r));
@@ -424,7 +443,7 @@ pub fn track_table(ui: &mut Ui, props: &TrackTableProps<'_>, state: &mut TrackTa
         return actions;
     }
 
-    state.view(props.rows, props.rows_revision, props.query);
+    state.view_with_keys(props.rows, props.keys.map(|k| k.as_slice()), props.rows_revision, props.query);
     // Borrow the cached view without copying it every frame.
     let view = std::mem::take(&mut state.cache.view);
     let actions = table_body(ui, props, state, &view, table_id, actions);
@@ -1172,6 +1191,36 @@ mod tests {
     }
 
     #[test]
+    fn prebuilt_keys_give_the_same_view_and_carry_over() {
+        let old = named_rows(&["alpha", "bravo", "charlie"]);
+        let old_keys = build_keys(&old);
+        let mut own = TrackTableState::default();
+        let mut shared = TrackTableState::default();
+        assert_eq!(own.view(&old, 1, "").to_vec(), shared.view_with_keys(&old, Some(&old_keys), 1, "").to_vec());
+        assert!(shared.keys.is_empty(), "no copy of the caller's keys");
+        shared.selected = [1].into_iter().collect();
+        shared.cursor = Some(1);
+
+        // A new revision with the caller's keys: same view as building them, selection follows.
+        let new = named_rows(&["delta", "charlie", "bravo", "alpha"]);
+        let new_keys = build_keys(&new);
+        for sort in [SortSpec::default(), SortSpec { column: SortColumn::Title, descending: true }] {
+            own.sort = sort;
+            shared.sort = sort;
+            assert_eq!(own.view(&new, 2, "a").to_vec(), shared.view_with_keys(&new, Some(&new_keys), 2, "a").to_vec());
+        }
+        let view = shared.view_with_keys(&new, Some(&new_keys), 2, "").to_vec();
+        assert_eq!(path_of(&new, view[shared.cursor.unwrap()]), "/m/bravo.flac");
+        assert_eq!(shared.selected, HashSet::from([2]));
+
+        // Keys that do not fit the rows are ignored (the table builds its own).
+        let wrong = build_keys(&old);
+        let v = shared.view_with_keys(&new, Some(&wrong), 3, "delta").to_vec();
+        assert_eq!(v, [0]);
+        assert_eq!(shared.keys.len(), new.len());
+    }
+
+    #[test]
     fn space_and_horizontal_arrows_work_while_the_table_has_focus() {
         use eframe::egui::{Event, RawInput};
         let key = |k| Event::Key { key: k, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
@@ -1180,6 +1229,7 @@ mod tests {
             id_salt: "t",
             rows: &rows,
             rows_revision: 1,
+            keys: None,
             query: "",
             columns: &Column::DEFAULT,
             now_playing: None,

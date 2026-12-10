@@ -245,7 +245,19 @@ impl GuiApp {
         let eq = eq_from_dto(&state.eq);
         let peq = super::audio_quality::peq_from_config(&cfg.parametric_eq);
         let engine = if opts.engine { create_engine(&ctx, &cfg, volume, state.muted, eq) } else { None };
-        let device_names = if opts.engine { AudioEngine::output_device_names() } else { Vec::new() };
+        // Enumerating output devices takes ~50 ms on CoreAudio / WASAPI: do it on a worker
+        // instead of before the first frame (the engine opens its device on its own thread and
+        // does not use this list). Opening the device combo still refreshes it synchronously.
+        let device_names = Vec::new();
+        let devices_rx = opts.engine.then(|| {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            let wake = ctx.clone();
+            let _ = std::thread::Builder::new().name("device-enum".into()).spawn(move || {
+                let _ = tx.send(AudioEngine::output_device_names());
+                wake.request_repaint();
+            });
+            rx
+        });
 
         let meta = match &opts.meta_path {
             Some(path) => SharedMetaCache::open(path),
@@ -285,6 +297,7 @@ impl GuiApp {
             engine,
             engine_snapshot: None,
             device_names,
+            devices_rx,
             no_output_device: false,
             preferred_output_device: cfg.preferred_output_device.clone(),
             active_output_device: None,
@@ -340,6 +353,7 @@ impl GuiApp {
             scan_counts: (state.scan_scanned, state.scan_parsed, state.scan_registered),
             scanning: false,
             scan_quiet: false,
+            scan_started_at: None,
             startup_sync_at: (opts.persist && cfg.auto_sync_library && !(state.scan_targets.is_empty() && state.scan_lrc_targets.is_empty()))
                 .then(|| std::time::Instant::now() + super::scan::STARTUP_SYNC_DELAY),
             library_watch: super::library_watch::LibraryWatcher::new(),
@@ -534,6 +548,19 @@ impl GuiApp {
                 ctx.request_repaint();
             }
             Err(crossbeam_channel::TryRecvError::Disconnected) => self.ui.fonts_rx = None,
+            Err(crossbeam_channel::TryRecvError::Empty) => {}
+        }
+    }
+
+    /// Takes the output device list enumerated at startup (once).
+    pub(crate) fn poll_device_names(&mut self) {
+        let Some(rx) = &self.devices_rx else { return };
+        match rx.try_recv() {
+            Ok(names) => {
+                self.device_names = names;
+                self.devices_rx = None;
+            }
+            Err(crossbeam_channel::TryRecvError::Disconnected) => self.devices_rx = None,
             Err(crossbeam_channel::TryRecvError::Empty) => {}
         }
     }

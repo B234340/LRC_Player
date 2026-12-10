@@ -4,21 +4,30 @@
 //! uses a [`LoudnessHint`] that this module measures ([`measure_loudness`]) and hands over
 //! with [`AudioEngine::set_loudness_hint`].
 //!
-//! - **One worker thread** at background priority
-//!   ([`lower_current_thread_priority`]) works through a priority queue: the current track,
-//!   then the gapless successor (`pending_next`), then everything else (library analysis).
-//!   A current/next request preempts a running background measurement, which is requeued.
-//!   Measuring costs about 0.12 s of CPU per minute of audio, so a new track normally gets its
-//!   hint within a second; a hint that arrives while the track already plays is ramped in by
-//!   the engine.
+//! - **One worker thread** below normal priority ([`lower_current_thread_priority`]) works
+//!   through a priority queue: the current track, then the gapless successor (`pending_next`),
+//!   then everything else (album siblings first, then library analysis). A current/next
+//!   request preempts a running background measurement, which is requeued. The thread's class
+//!   follows the job ([`set_analysis_thread_urgent`]): current/next jobs run at macOS QoS
+//!   `UTILITY` / Windows normal I/O priority, library work at `BACKGROUND` / Windows background
+//!   mode with EcoQoS.
+//!   Measuring costs about 0.1 s of CPU per minute of audio; the current track is measured on
+//!   up to four threads ([`measure_loudness_parallel`]), so it normally gets its hint well
+//!   within a second. A hint that arrives after the current track has been heard applies from
+//!   its next start (the engine never changes the gain of a track that is already playing);
+//!   the gapless successor is measured while the current track plays, so auto-advanced tracks
+//!   are normalized on first play.
 //! - **Tag check first:** files with ReplayGain tags are only recorded as "tagged" (the engine
 //!   reads the tags itself) and never decoded.
 //! - **Cache:** results are kept in `data/loudness.json` next to the executable, keyed by path
 //!   and validated by file size + modification time, loaded on start, and written by the
-//!   worker in the background. Nothing is read or written when persistence is off (tests).
+//!   worker in the background (when it goes idle, and during a long analysis at most every
+//!   30 s). Nothing is read or written when persistence is off (tests).
 //! - **Album gain** is added to a hint once every library track of the same album (album
 //!   artist + album, the library index's album key) has a cached measurement; until then the
-//!   hint carries the track gain only (the engine then uses the track gain in album mode).
+//!   hint carries the track gain only (the engine then uses the track gain in album mode). In
+//!   album mode, playing a track queues its unmeasured album siblings ahead of any library
+//!   analysis ([`LoudnessAnalyzer::request_album`]).
 //! - **Hooks:** `playback.rs` calls [`GuiApp::prepare_loudness`] before `AudioEngine::load`
 //!   and before `set_next`, so a cached hint is set before the engine opens the file.
 //!   [`GuiApp::poll_loudness`] applies worker results (and re-sends the current / next hints
@@ -43,8 +52,8 @@ use crossbeam_channel::{Receiver, Sender};
 use eframe::egui;
 use lrc_player_application::config::{Config, NormalizationModeSetting};
 use lrc_player_application::infrastructure::audio::engine::loudness::{
-    album_gain, has_replaygain_tags, lower_current_thread_priority, measure_loudness, MeasureCancelled,
-    TrackLoudness,
+    album_gain, has_replaygain_tags, lower_current_thread_priority, measure_loudness, measure_loudness_parallel,
+    parallel_parts, set_analysis_thread_urgent, MeasureCancelled, TrackLoudness,
 };
 use lrc_player_application::infrastructure::audio::engine::{
     AudioEngine, LoudnessHint, Normalization, NormalizationMode,
@@ -57,8 +66,13 @@ use crate::presentation::app::GuiApp;
 /// Cache file name inside the data directory.
 const CACHE_FILE: &str = "loudness.json";
 const CACHE_VERSION: u32 = 1;
-/// The worker writes the cache after this many new results (and whenever it goes idle).
+/// While busy, the worker writes the cache once at least this many new results are unsaved
+/// and at least [`SAVE_INTERVAL`] has passed since the last write (and whenever it goes idle),
+/// so a long analysis rewrites the file a bounded number of times, not once per 50 files.
 const SAVE_EVERY: usize = 50;
+const SAVE_INTERVAL: Duration = Duration::from_secs(30);
+/// Album siblings queued per played track (bounds huge compilations).
+const ALBUM_SIBLINGS_MAX: usize = 64;
 /// Background results wake the UI at most this often (progress display).
 const BACKGROUND_REPAINT: Duration = Duration::from_millis(250);
 /// How long dropping the analyzer waits for the worker to stop and save.
@@ -242,6 +256,21 @@ impl Work {
         }
     }
 
+    /// Background priority, but ahead of queued library analysis (album siblings). Skipped
+    /// when the path is queued at a higher priority or is running. `batch` (the library
+    /// progress) is left alone.
+    fn push_background_front(&mut self, path: String) {
+        if self.queued.get(&path).is_some_and(|&p| p < Priority::Background) {
+            return;
+        }
+        if self.running.as_ref().is_some_and(|r| r.path == path) {
+            return;
+        }
+        self.queued.insert(path.clone(), Priority::Background);
+        // A copy further back (library analysis) is skipped by `pop` once this one ran.
+        self.queues[Priority::Background as usize].push_front(path);
+    }
+
     fn pop(&mut self) -> Option<(String, Priority)> {
         for level in 0..LEVELS {
             while let Some(path) = self.queues[level].pop_front() {
@@ -268,6 +297,9 @@ struct Shared {
     work: Mutex<Work>,
     cvar: Condvar,
     cache: Mutex<Cache>,
+    /// Cache files written (tests).
+    #[cfg(test)]
+    saves: std::sync::atomic::AtomicUsize,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -313,6 +345,8 @@ impl LoudnessAnalyzer {
             work: Mutex::new(Work::default()),
             cvar: Condvar::new(),
             cache: Mutex::new(Cache::default()),
+            #[cfg(test)]
+            saves: Default::default(),
         });
         let (tx, rx) = crossbeam_channel::unbounded();
         let (exit_tx, exited) = crossbeam_channel::bounded(1);
@@ -462,6 +496,29 @@ impl LoudnessAnalyzer {
         any
     }
 
+    /// Album mode: queues the album siblings of `path` (at most 64) that have no cache entry at
+    /// all, ahead of any library analysis, so the album gain becomes available without a
+    /// library analysis. Nothing is stat'ed here (the worker validates each file); a sibling
+    /// with an outdated entry is re-measured when it is played or analyzed.
+    pub(crate) fn request_album(&self, library: &LibraryIndex, path: &str) {
+        let Some(key) = library.album_key_of(Path::new(path)) else { return };
+        let mut paths = library.paths_of(library.album_rows(&key));
+        paths.truncate(ALBUM_SIBLINGS_MAX);
+        {
+            let cache = lock(&self.shared.cache);
+            paths.retain(|p| p != path && !cache.entries.contains_key(p));
+        }
+        if paths.is_empty() {
+            return;
+        }
+        let mut work = lock(&self.shared.work);
+        // Reversed, so the album's first track is measured first.
+        for p in paths.into_iter().rev() {
+            work.push_background_front(p);
+        }
+        self.shared.cvar.notify_one();
+    }
+
     /// Queues every path at background priority (library analysis).
     pub(crate) fn analyze(&self, paths: Vec<String>) {
         let mut work = lock(&self.shared.work);
@@ -539,19 +596,22 @@ impl Drop for LoudnessAnalyzer {
 }
 
 fn save_cache(shared: &Shared, path: &Path) {
-    let json = {
+    // The UI thread locks the cache too: hold it only for the clone, never for serializing.
+    let entries = {
         let mut cache = lock(&shared.cache);
         if cache.unsaved == 0 {
             return;
         }
         cache.unsaved = 0;
-        let file = CacheFile { version: CACHE_VERSION, entries: cache.entries.clone() };
-        match serde_json::to_vec(&file) {
-            Ok(j) => j,
-            Err(err) => {
-                tracing::warn!("serializing the loudness cache failed: {err}");
-                return;
-            }
+        cache.entries.clone()
+    };
+    #[cfg(test)]
+    shared.saves.fetch_add(1, Ordering::Relaxed);
+    let json = match serde_json::to_vec(&CacheFile { version: CACHE_VERSION, entries }) {
+        Ok(j) => j,
+        Err(err) => {
+            tracing::warn!("serializing the loudness cache failed: {err}");
+            return;
         }
     };
     if let Some(dir) = path.parent() {
@@ -565,13 +625,19 @@ fn save_cache(shared: &Shared, path: &Path) {
 }
 
 /// Measures (or classifies) one file. `None` when it was cancelled or the file is missing.
-fn process(path: &str, cancel: &AtomicBool) -> Result<Option<CacheEntry>, MeasureCancelled> {
+/// The current track (the user waits for its hint) is measured on several threads.
+fn process(path: &str, cancel: &AtomicBool, priority: Priority) -> Result<Option<CacheEntry>, MeasureCancelled> {
     let p = Path::new(path);
     let Some(stamp) = file_stamp(p) else { return Ok(None) };
     if has_replaygain_tags(p) {
         return Ok(Some(CacheEntry::flag(stamp, true)));
     }
-    match measure_loudness(p, cancel) {
+    let measured = if priority == Priority::Current {
+        measure_loudness_parallel(p, cancel, parallel_parts())
+    } else {
+        measure_loudness(p, cancel)
+    };
+    match measured {
         Ok(l) => Ok(Some(CacheEntry::measured(stamp, &l))),
         Err(err) if err.is::<MeasureCancelled>() => Err(MeasureCancelled),
         Err(err) => {
@@ -581,8 +647,19 @@ fn process(path: &str, cancel: &AtomicBool) -> Result<Option<CacheEntry>, Measur
     }
 }
 
+/// Switches the worker's class ([`set_analysis_thread_urgent`]) only when it changes.
+fn set_urgent(mode: &mut Option<bool>, urgent: bool) {
+    if *mode != Some(urgent) {
+        set_analysis_thread_urgent(urgent);
+        *mode = Some(urgent);
+    }
+}
+
 fn worker_loop(shared: &Shared, cache_path: Option<&Path>, tx: &Sender<Done>, ctx: &egui::Context) {
     lower_current_thread_priority();
+    // Unknown after the demotion (it differs per platform): the first job sets it.
+    let mut urgent_mode: Option<bool> = None;
+    let mut last_save = Instant::now();
     if let Some(path) = cache_path {
         let entries = Cache::load(path);
         let mut cache = lock(&shared.cache);
@@ -613,15 +690,19 @@ fn worker_loop(shared: &Shared, cache_path: Option<&Path>, tx: &Sender<Done>, ct
                     });
                     break (path, priority, cancel);
                 }
-                // Idle: a good moment to write the cache.
+                // Idle: a good moment to write the cache (unthrottled, as is waiting: a
+                // throttled idle thread would be slow to pick up the next current track).
                 if cache_path.is_some() && lock(&shared.cache).unsaved > 0 {
                     drop(work);
+                    set_urgent(&mut urgent_mode, true);
                     if let Some(p) = cache_path {
                         save_cache(shared, p);
+                        last_save = Instant::now();
                     }
                     work = lock(&shared.work);
                     continue;
                 }
+                set_urgent(&mut urgent_mode, true);
                 work = match shared.cvar.wait(work) {
                     Ok(g) => g,
                     Err(p) => p.into_inner(),
@@ -629,10 +710,14 @@ fn worker_loop(shared: &Shared, cache_path: Option<&Path>, tx: &Sender<Done>, ct
             }
         };
 
+        // Library work at the lowest class; current/next at the urgent one. A preempted
+        // background job resumes in background mode (it is popped again as Background).
+        set_urgent(&mut urgent_mode, priority < Priority::Background);
+
         // A still-valid cached result needs no work.
         let stamp = file_stamp(Path::new(&path));
         let cached = stamp.is_some_and(|s| lock(&shared.cache).valid(&path, s).is_some());
-        let outcome = if cached { Ok(None) } else { process(&path, &cancel) };
+        let outcome = if cached { Ok(None) } else { process(&path, &cancel, priority) };
 
         let mut work = lock(&shared.work);
         let running = work.running.take();
@@ -661,9 +746,10 @@ fn worker_loop(shared: &Shared, cache_path: Option<&Path>, tx: &Sender<Done>, ct
                     cache.unsaved += 1;
                     let unsaved = cache.unsaved;
                     drop(cache);
-                    if unsaved >= SAVE_EVERY {
+                    if unsaved >= SAVE_EVERY && last_save.elapsed() >= SAVE_INTERVAL {
                         if let Some(p) = cache_path {
                             save_cache(shared, p);
+                            last_save = Instant::now();
                         }
                     }
                 }
@@ -694,6 +780,9 @@ impl GuiApp {
             return;
         }
         self.loudness.prepare(self.engine.as_ref(), &self.library, path, priority);
+        if priority == Priority::Current && self.config.normalization_mode == NormalizationModeSetting::Album {
+            self.loudness.request_album(&self.library, path);
+        }
     }
 
     /// Applies worker results and makes sure the current / next tracks were requested
@@ -728,14 +817,18 @@ impl GuiApp {
         };
         let preamp = if n.preamp_db.is_finite() { n.preamp_db.clamp(-15.0, 15.0) } else { 0.0 };
         let was_active = self.normalization_active();
+        let was_track = self.config.normalization_mode == NormalizationModeSetting::Track;
         self.config.normalization_mode = mode;
         self.config.normalization_preamp_db = preamp;
         self.config.prevent_clipping = n.prevent_clipping;
         if let Some(engine) = &self.engine {
             engine.set_normalization(self.normalization());
         }
-        if !was_active && self.normalization_active() {
-            // Measure what is playing now (the next poll re-requests current / next).
+        if (!was_active && self.normalization_active())
+            || (was_track && mode == NormalizationModeSetting::Album)
+        {
+            // Measure what is playing now (the next poll re-requests current / next; in album
+            // mode that also queues the current track's album siblings).
             self.loudness.reset_current_and_next();
         }
         // Debounced: the preamp slider calls this on every drag step.
@@ -923,6 +1016,160 @@ mod tests {
         wait_for(&ctx, &mut app, "library analysis", |app| app.loudness_analysis_progress().is_none());
         let cc = app.loudness.cached(&s(&c)).and_then(|e| e.loudness()).expect("c measured");
         assert!(cc.gain_db().abs() < 0.15, "{cc:?}");
+    }
+
+    #[test]
+    fn album_siblings_go_ahead_of_library_analysis() {
+        let mut work = Work::default();
+        for i in 0..100 {
+            let p = format!("lib{i}");
+            work.batch.insert(p.clone());
+            work.push(p, Priority::Background);
+        }
+        work.progress = Some((0, 100));
+        work.push_background_front("sibling".into());
+        // Already queued as library work: moved to the front as well (the later copy is
+        // skipped).
+        work.push_background_front("lib50".into());
+        assert_eq!(work.pop(), Some(("lib50".into(), Priority::Background)));
+        assert_eq!(work.pop(), Some(("sibling".into(), Priority::Background)));
+        assert_eq!(work.pop(), Some(("lib0".into(), Priority::Background)));
+        let rest: Vec<String> = std::iter::from_fn(|| work.pop().map(|(p, _)| p)).collect();
+        assert_eq!(rest.len(), 98, "lib50 is not measured twice");
+        assert!(!rest.contains(&"lib50".to_string()));
+        assert_eq!(work.batch.len(), 100, "the library progress is untouched");
+        assert_eq!(work.progress, Some((0, 100)));
+
+        // Not for a path queued at a higher priority or running.
+        work.push("cur".into(), Priority::Current);
+        work.push_background_front("cur".into());
+        assert_eq!(work.queued.get("cur"), Some(&Priority::Current));
+        work.running = Some(Running {
+            path: "busy".into(),
+            priority: Priority::Next,
+            cancel: Arc::new(AtomicBool::new(false)),
+            preempted: false,
+        });
+        work.push_background_front("busy".into());
+        assert_eq!(work.pop(), Some(("cur".into(), Priority::Current)));
+        assert_eq!(work.pop(), None);
+    }
+
+    #[test]
+    fn album_mode_measures_the_siblings_of_the_playing_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b, c) = (dir.path().join("a.wav"), dir.path().join("b.wav"), dir.path().join("c.wav"));
+        write_sine(&a, -23.0, 3.0); // -23 LUFS
+        write_sine(&b, -13.0, 3.0); // -13 LUFS
+        write_sine(&c, -18.0, 3.0);
+        {
+            let db = MetaCache::new(dir.path().join("meta_cache.db")).unwrap();
+            add_library_track(&db, 0, &a, "Album");
+            add_library_track(&db, 1, &b, "Album");
+            add_library_track(&db, 2, &c, "Other");
+        }
+        let ctx = egui::Context::default();
+        // No engine (no audio device is opened): `poll_loudness` prepares the current track.
+        let mut app = test_app(&ctx, dir.path(), false);
+        wait_for(&ctx, &mut app, "library", |app| app.library.loaded && app.library.rows.len() == 3);
+        app.set_normalization(Normalization { mode: NormalizationMode::Album, ..app.normalization() });
+        app.set_shuffle(false);
+        app.set_repeat(lrc_player_application::dto::RepeatMode::Off);
+        // Only a: no successor, no library analysis.
+        app.play_now(vec![s(&a)]);
+        wait_for(&ctx, &mut app, "the sibling measured and a's album gain", |app| {
+            assert!(app.loudness_analysis_progress().is_none(), "no library batch");
+            app.loudness.cached(&s(&b)).is_some()
+                && app.loudness.sent_hint(&s(&a)).is_some_and(|h| h.album_gain_db.is_some())
+        });
+        let ha = app.loudness.sent_hint(&s(&a)).unwrap();
+        let expected = -18.0 - (-13.0 + 10.0 * ((1.0f32 + 0.1) / 2.0).log10());
+        assert!((ha.album_gain_db.unwrap() - expected).abs() < 0.15, "{ha:?} vs {expected}");
+        assert!((ha.track_gain_db - 5.0).abs() < 0.15, "{ha:?}");
+        // The other album is left alone.
+        assert!(app.loudness.cached(&s(&c)).is_none());
+        assert!(app.loudness_analysis_progress().is_none());
+    }
+
+    #[test]
+    fn switching_from_track_to_album_mode_queues_the_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.wav"), dir.path().join("b.wav"));
+        write_sine(&a, -23.0, 2.0);
+        write_sine(&b, -13.0, 2.0);
+        {
+            let db = MetaCache::new(dir.path().join("meta_cache.db")).unwrap();
+            add_library_track(&db, 0, &a, "Album");
+            add_library_track(&db, 1, &b, "Album");
+        }
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx, dir.path(), false);
+        wait_for(&ctx, &mut app, "library", |app| app.library.loaded && app.library.rows.len() == 2);
+        app.set_normalization(Normalization { mode: NormalizationMode::Track, ..app.normalization() });
+        app.set_repeat(lrc_player_application::dto::RepeatMode::Off);
+        app.play_now(vec![s(&a)]);
+        wait_for(&ctx, &mut app, "track hint", |app| app.loudness.sent_hint(&s(&a)).is_some());
+        // Track mode does not measure the album.
+        std::thread::sleep(Duration::from_millis(200));
+        run_frame(&ctx, &mut app);
+        assert!(app.loudness.cached(&s(&b)).is_none());
+        app.set_normalization(Normalization { mode: NormalizationMode::Album, ..app.normalization() });
+        wait_for(&ctx, &mut app, "album gain after the switch", |app| {
+            app.loudness.sent_hint(&s(&a)).is_some_and(|h| h.album_gain_db.is_some())
+        });
+    }
+
+    /// MP3 (two silent frames) with an APEv2 ReplayGain footer: "tagged", never decoded.
+    fn write_tagged_mp3(path: &Path) {
+        let mut out = Vec::new();
+        for _ in 0..2 {
+            let mut f = vec![0xFF, 0xFB, 0x90, 0x00];
+            f.resize(417, 0);
+            out.extend(f);
+        }
+        let (key, value) = ("REPLAYGAIN_TRACK_GAIN", "-6.00 dB");
+        let mut item = Vec::new();
+        item.extend_from_slice(&(value.len() as u32).to_le_bytes());
+        item.extend_from_slice(&0u32.to_le_bytes());
+        item.extend_from_slice(key.as_bytes());
+        item.push(0);
+        item.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(&item);
+        out.extend_from_slice(b"APETAGEX");
+        out.extend_from_slice(&2000u32.to_le_bytes());
+        out.extend_from_slice(&((item.len() + 32) as u32).to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&[0; 12]);
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn a_large_tagged_library_writes_the_cache_once_or_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Vec::new();
+        for i in 0..2_000 {
+            let p = dir.path().join(format!("t{i}.mp3"));
+            write_tagged_mp3(&p);
+            paths.push(s(&p));
+        }
+        let cache_file = dir.path().join("data").join("loudness.json");
+        let ctx = egui::Context::default();
+        let analyzer = LoudnessAnalyzer::new(ctx, Some(cache_file.clone()));
+        let shared = Arc::clone(&analyzer.shared);
+        analyzer.analyze(paths.clone());
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while analyzer.progress().is_some() {
+            assert!(Instant::now() < deadline, "analysis did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(analyzer); // the worker saves whatever is left and exits
+        // Before the time throttle this was one write per 50 results (40 here).
+        let saves = shared.saves.load(Ordering::Relaxed);
+        assert!((1..=2).contains(&saves), "{saves} cache writes");
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&cache_file).unwrap()).unwrap();
+        let entries = json["entries"].as_object().unwrap();
+        assert_eq!(entries.len(), 2_000);
+        assert!(entries.values().all(|e| e["tagged"] == serde_json::Value::Bool(true)));
     }
 
     #[test]

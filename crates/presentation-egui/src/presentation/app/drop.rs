@@ -9,9 +9,11 @@ use lrc_player_domain::model::PlaybackState;
 
 use crate::presentation::app::GuiApp;
 
-/// Extensions the decoder handles.
+/// Extensions the decoder handles (the library scanner and watcher use the same list). Opus
+/// and WebM are left out: no Opus decoder is compiled in.
 pub(crate) const AUDIO_EXTENSIONS: &[&str] = &[
-    "mp3", "flac", "wav", "wave", "ogg", "oga", "opus", "m4a", "mp4", "aac", "alac", "aif", "aiff", "caf", "mka", "webm",
+    "mp3", "flac", "wav", "wave", "ogg", "oga", "m4a", "mp4", "aac", "alac", "aif", "aiff", "aifc",
+    "caf", "mka",
 ];
 
 pub(crate) fn is_audio(path: &Path) -> bool {
@@ -115,5 +117,15 @@ mod tests {
         assert!(got[1].ends_with("c.MP3"));
         assert!(is_lrc(Path::new("/x/Y.LRC")));
         assert!(!is_audio(Path::new("/x/y.lrc")));
+    }
+
+    #[test]
+    fn accepts_aiff_and_caf_but_not_undecodable_opus() {
+        for f in ["/x/a.aif", "/x/a.AIFF", "/x/a.aifc", "/x/a.caf", "/x/a.m4a"] {
+            assert!(is_audio(Path::new(f)), "{f}");
+        }
+        for f in ["/x/a.opus", "/x/a.webm"] {
+            assert!(!is_audio(Path::new(f)), "{f}");
+        }
     }
 }

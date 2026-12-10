@@ -429,6 +429,149 @@ fn auto_headroom_compensates_eq_boosts() {
         "0.8 boosted by 6 dB must hit the limiter"
     );
     assert!(tail_peak(&seg) <= 1.0);
+    // The linked peak limiter only rides the gain (no waveshaping): harmonics 2-19 of the
+    // 1 kHz tone stay below -60 dB (the old tanh knee gave about -27 dB).
+    let l: Vec<f64> = seg.iter().step_by(2).map(|&v| v as f64).collect();
+    let thd = thd_db(&l[l.len() - 4800..], 1000.0, 48_000.0);
+    assert!(thd < -60.0, "THD {thd} dB");
+}
+
+/// THD (dB) of harmonics 2-19 of `f0` in `x` (`x` spans whole periods of `f0`).
+fn thd_db(x: &[f64], f0: f64, fs: f64) -> f64 {
+    let amp = |f: f64| {
+        let (mut s, mut c) = (0.0, 0.0);
+        for (i, v) in x.iter().enumerate() {
+            let ph = 2.0 * std::f64::consts::PI * f * i as f64 / fs;
+            s += v * ph.sin();
+            c += v * ph.cos();
+        }
+        2.0 * (s * s + c * c).sqrt() / x.len() as f64
+    };
+    let fund = amp(f0);
+    let harm: f64 = (2..=19)
+        .map(|k| amp(f0 * k as f64))
+        .map(|a| a * a)
+        .sum::<f64>()
+        .sqrt();
+    20.0 * (harm / fund).log10()
+}
+
+/// Content at or below full scale through a cut-only EQ: the limiter never acts and the
+/// output is exactly the EQ's (the old soft knee bent every peak above 0.9).
+#[test]
+fn cut_only_eq_output_is_exactly_the_eq_output() {
+    use super::dsp::{ChainCoeffs, ChainState, EqCoeffs};
+    let dir = TempDir::new("cut_eq");
+    let path = dir.file("sine099.wav");
+    let rate = 48_000u32;
+    let frames = rate as usize;
+    let s: Vec<i16> = (0..frames)
+        .flat_map(|n| {
+            let ph = 2.0 * std::f64::consts::PI * 1000.0 * n as f64 / rate as f64;
+            [q(0.99 * ph.sin()), q(0.99 * (ph + 0.3).sin())]
+        })
+        .collect();
+    write_wav(&path, rate, 2, &s);
+    let input = decode_all(&path);
+    let mut eq = EqSettings {
+        enabled: true,
+        ..Default::default()
+    };
+    eq.bands_db[2] = -3.0;
+    eq.bands_db[8] = -6.0;
+    let engine = manual_engine(rate, 2);
+    engine.set_eq(eq);
+    engine.sync();
+    engine.load(path, 0, true);
+    let mut out = Vec::new();
+    for _ in 0..40 {
+        out.extend(render(&engine, 2, 480));
+    }
+    let snap = engine.snapshot().signal.unwrap();
+    assert!(snap.eq && snap.headroom_db == 0.0 && !snap.limiter_engaged);
+    out.extend(render_to_end(&engine, 2, 512, frames * 3));
+    assert_eq!(engine.rt.limiter_ns.load(Ordering::Relaxed), 0);
+    // Reference: the EQ alone, from a clean state (content starts at 0:00, no fade-in).
+    let mut chain = ChainState::new();
+    chain.set(ChainCoeffs {
+        eq: EqCoeffs::from_settings(&eq, rate),
+        ..ChainCoeffs::BYPASS
+    });
+    let first = first_nonzero_frame(&out, 2);
+    for (n, f) in input.chunks(2).enumerate() {
+        let mut r = [f[0], f[1]];
+        chain.process_frame(&mut r);
+        for c in 0..2 {
+            assert_eq!(
+                out[(first + n) * 2 + c].to_bits(),
+                r[c].to_bits(),
+                "frame {n} ch {c}"
+            );
+        }
+    }
+}
+
+/// A track loaded at 0:00 plays its first frames untouched (no fade-in eating the opening
+/// transient, no dither switched on); a seek still fades in.
+#[test]
+fn content_start_is_bit_exact_and_seek_still_fades_in() {
+    let dir = TempDir::new("square_start");
+    let path = dir.file("square.wav");
+    let rate = 48_000u32;
+    let frames = rate as usize * 3;
+    // Full-scale square for the first 480 frames, then a constant 0.5.
+    let s: Vec<i16> = (0..frames)
+        .flat_map(|n| {
+            let v = if n >= 480 {
+                q(0.5)
+            } else if (n / 24) % 2 == 0 {
+                32767
+            } else {
+                -32767
+            };
+            [v, -v]
+        })
+        .collect();
+    write_wav(&path, rate, 2, &s);
+    let reference = decode_all(&path);
+    let engine = manual_engine(rate, 2);
+    engine.load(path, 0, true);
+    let mut out = Vec::new();
+    for _ in 0..6 {
+        out.extend(render(&engine, 2, 480));
+        assert!(
+            !engine.rt.processing_active.load(Ordering::Relaxed),
+            "processing_active at the content start"
+        );
+    }
+    let first = first_nonzero_frame(&out, 2);
+    for n in 0..960 {
+        for c in 0..2 {
+            assert_eq!(
+                out[(first + n) * 2 + c].to_bits(),
+                reference[n * 2 + c].to_bits(),
+                "frame {n}"
+            );
+        }
+    }
+    assert!(engine.snapshot().signal.unwrap().bit_perfect);
+    // Seek to 1 s (the same constant 0.5): fade out, then fade in; never a step.
+    engine.seek(1000);
+    engine.sync();
+    let mut after = Vec::new();
+    for _ in 0..10 {
+        after.extend(render(&engine, 2, 480));
+    }
+    let l: Vec<f32> = after.iter().step_by(2).copied().collect();
+    let fade = rate as f32 * 0.005;
+    let step = l
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0f32, f32::max);
+    assert!(step <= 0.5 / fade * 1.05 + 1e-6, "step {step}");
+    assert!(l.iter().any(|v| v.abs() < 0.01), "never faded out");
+    assert_eq!(*l.last().unwrap(), reference[48_000 * 2]);
+    assert_eq!(engine.rt.clock.read().base, 48_000);
 }
 
 /// Separate PEQ channels: the left output gets the main set, the right output `right`; the
