@@ -204,6 +204,7 @@ pub(crate) struct UiShell {
     pub(crate) desktop_lyrics: desktop_lyrics::DesktopLyrics,
     /// Rows of the current detail page (album / artist / playlist), rebuilt on change.
     pub(crate) detail_rows: pages::DetailRows,
+    pub(crate) artist_filter: pages::ArtistFilter,
 }
 
 pub struct GuiApp {
@@ -318,6 +319,12 @@ pub struct GuiApp {
     /// Paths in the favorites list (rebuilt whenever the playlists are saved).
     pub(crate) favorites: std::collections::HashSet<String>,
     pub(crate) queue: Vec<String>,
+    /// Bumped by every queue edit ([`GuiApp::queue_changed`]).
+    pub(crate) queue_revision: u64,
+    /// `ui` ran after the last `logic` (see `App::logic`).
+    ui_ran_since_logic: bool,
+    /// Bumped by every playlist edit ([`GuiApp::save_playlists`]).
+    pub(crate) playlists_revision: u64,
     pub(crate) queue_rows: shell::QueueRowsCache,
 
     // ---- Data layer ----
@@ -367,14 +374,18 @@ impl GuiApp {
         self.schedule_repaint(ctx);
     }
 
-    fn schedule_repaint(&self, ctx: &egui::Context) {
-        // Windows reports no occlusion through winit: a locked session, a display that is off
-        // or another virtual desktop count as minimized too (`window_scale::root_hidden`).
-        let minimized = ctx.input(|i| {
+    /// Whether the main window is minimized or hidden. Windows reports no occlusion through
+    /// winit: a locked session, a display that is off or another virtual desktop count as
+    /// minimized too (`window_scale::root_hidden`).
+    fn window_hidden(ctx: &egui::Context) -> bool {
+        ctx.input(|i| {
             let vp = i.viewport();
             vp.minimized.unwrap_or(false) || vp.occluded.unwrap_or(false)
-        }) || window_scale::root_hidden();
-        if minimized {
+        }) || window_scale::root_hidden()
+    }
+
+    fn schedule_repaint(&self, ctx: &egui::Context) {
+        if Self::window_hidden(ctx) {
             // Only `logic` runs. Engine events, workers and media keys wake it; a pending seek
             // (media keys) needs its debounce, and while playing a slow tick keeps the OS media
             // overlay position and the saved state current.
@@ -496,15 +507,22 @@ impl App for GuiApp {
         self.poll_media_controls();
         window_scale::install(frame);
         self.track_window_geometry(ctx);
-        self.after_frame(ctx);
+        // `ui` runs `after_frame` once it has drawn. Here it runs only when `ui` will be
+        // skipped: the window is hidden, or the previous `logic` was not followed by a `ui`
+        // (whatever eframe's reason), so the wake-up is never lost.
+        if Self::window_hidden(ctx) || !self.ui_ran_since_logic {
+            self.after_frame(ctx);
+        }
+        self.ui_ran_since_logic = false;
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.draw_shell(ui);
         startup_cloak::reveal_when_ready(&ctx);
-        // Again after drawing, so actions from this frame's UI are reflected right away.
+        // After drawing, so actions from this frame's UI are reflected right away.
         self.after_frame(&ctx);
+        self.ui_ran_since_logic = true;
         self.artwork.end_frame();
     }
 

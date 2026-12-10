@@ -30,11 +30,18 @@ use crate::presentation::ui::{
 /// Queue rows resolved for display (rebuilt only when the queue or the library changes).
 #[derive(Default)]
 pub(crate) struct QueueRowsCache {
-    paths: Vec<String>,
+    /// `GuiApp::queue_revision` and length of the queue the rows were resolved from.
+    queue_revision: u64,
+    queue_len: usize,
     /// `(revision, extra_revision)` of the library the rows were resolved with.
     library_revision: (u64, u64),
     pub(crate) rows: Vec<TrackRow>,
+    /// Sum of the rows' known durations (ms).
+    pub(crate) total_duration_ms: u64,
 }
+
+/// Thumbnails of the queue rows near the current entry, by queue index.
+pub(crate) type QueueArts = std::collections::HashMap<usize, Tex>;
 
 /// Sidebar / context-menu playlist entries (names localized).
 pub(crate) fn playlist_entries<'a>(lists: &'a [lrc_player_application::dto::PlaylistDto], tr: &Tr) -> Vec<PlaylistEntry<'a>> {
@@ -42,6 +49,17 @@ pub(crate) fn playlist_entries<'a>(lists: &'a [lrc_player_application::dto::Play
         .iter()
         .map(|p| PlaylistEntry { id: &p.id, name: playlists::display_name(p, tr), track_count: p.tracks.len() })
         .collect()
+}
+
+/// A queue row as a panel / page entry.
+pub(crate) fn queue_item(r: &TrackRow, artwork: Option<Tex>) -> QueueItem<'_> {
+    QueueItem {
+        title: &r.title,
+        artist: &r.artist,
+        duration_ms: r.duration_ms,
+        artwork,
+        seed: if r.album.is_empty() { &r.title } else { &r.album },
+    }
 }
 
 pub(crate) fn ui_repeat(r: DtoRepeat) -> RepeatMode {
@@ -65,15 +83,36 @@ impl GuiApp {
             .unwrap_or_else(|| file_title(&self.play_path))
     }
 
+    /// Every queue edit bumps [`GuiApp::queue_revision`], so checking for changes is O(1)
+    /// instead of comparing every path every frame.
     pub(crate) fn refresh_queue_rows(&mut self) {
         let cache = &self.queue_rows;
         let library_revision = (self.library.revision, self.library.extra_revision);
-        if cache.paths == self.queue && cache.library_revision == library_revision {
+        if cache.queue_revision == self.queue_revision
+            && cache.queue_len == self.queue.len()
+            && cache.library_revision == library_revision
+        {
+            debug_assert!(
+                cache.rows.iter().zip(&self.queue).all(|(r, p)| r.path.as_os_str() == p.as_str()),
+                "queue changed without bumping queue_revision"
+            );
             return;
         }
         self.library.ensure_probed(self.queue.iter());
-        let rows = self.queue.iter().map(|p| self.library.display_row(p)).collect();
-        self.queue_rows = QueueRowsCache { paths: self.queue.clone(), library_revision, rows };
+        let rows: Vec<TrackRow> = self.queue.iter().map(|p| self.library.display_row(p)).collect();
+        let total_duration_ms = rows.iter().filter_map(|r| r.duration_ms).sum();
+        self.queue_rows = QueueRowsCache {
+            queue_revision: self.queue_revision,
+            queue_len: self.queue.len(),
+            library_revision,
+            rows,
+            total_duration_ms,
+        };
+    }
+
+    /// Marks the queue as edited (see [`Self::refresh_queue_rows`]).
+    pub(crate) fn queue_changed(&mut self) {
+        self.queue_revision = self.queue_revision.wrapping_add(1);
     }
 
     pub(crate) fn draw_shell(&mut self, ui: &mut egui::Ui) {
@@ -210,42 +249,35 @@ impl GuiApp {
 
     fn queue_panel_ui(&mut self, ui: &mut egui::Ui, tr: Tr) -> Vec<UiAction> {
         let arts = self.queue_arts();
-        let items: Vec<QueueItem> = self.queue_items(arts);
-        queue_panel(ui, &QueueProps { items: &items, current: self.current_queue_index, playing: self.is_playing(), tr })
+        let item = |i: usize| queue_item(&self.queue_rows.rows[i], arts.get(&i).copied());
+        let props = QueueProps {
+            len: self.queue_rows.rows.len(),
+            item: &item,
+            total_duration_ms: self.queue_rows.total_duration_ms,
+            current: self.current_queue_index,
+            playing: self.is_playing(),
+            tr,
+        };
+        queue_panel(ui, &props)
     }
 
-    /// Queue rows as panel / page items (call [`Self::refresh_queue_rows`] first).
-    pub(crate) fn queue_items(&self, arts: Vec<Option<Tex>>) -> Vec<QueueItem<'_>> {
-        self.queue_rows
-            .rows
-            .iter()
-            .zip(arts)
-            .map(|(r, artwork)| QueueItem {
-                title: &r.title,
-                artist: &r.artist,
-                duration_ms: r.duration_ms,
-                artwork,
-                seed: if r.album.is_empty() { &r.title } else { &r.album },
-            })
-            .collect()
-    }
-
-    /// Thumbnails for the queue rows, only around the current entry (the loader keeps a
-    /// bounded backlog).
-    pub(crate) fn queue_arts(&mut self) -> Vec<Option<Tex>> {
+    /// Thumbnails for the queue rows, only the first ones and those around the current entry
+    /// (the loader keeps a bounded backlog); call [`Self::refresh_queue_rows`] first.
+    pub(crate) fn queue_arts(&mut self) -> QueueArts {
+        let len = self.queue_rows.rows.len();
         let cur = self.current_queue_index.unwrap_or(0);
-        let lo = cur.saturating_sub(10);
-        let hi = (cur + 60).min(self.queue_rows.rows.len());
-        (0..self.queue_rows.rows.len())
-            .map(|i| {
-                if (lo..hi).contains(&i) || i < 30 {
-                    let path = self.queue_rows.rows[i].path.to_string_lossy();
-                    self.artwork.track_thumbnail(&path, super::ArtworkMode::FileFirst).as_ref().map(Tex::from)
-                } else {
-                    None
-                }
-            })
-            .collect()
+        let near = cur.saturating_sub(10)..(cur + 60).min(len);
+        let mut arts = QueueArts::new();
+        for i in (0..30.min(len)).chain(near) {
+            if arts.contains_key(&i) {
+                continue;
+            }
+            let path = self.queue_rows.rows[i].path.to_string_lossy();
+            if let Some(t) = self.artwork.track_thumbnail(&path, super::ArtworkMode::FileFirst).as_ref() {
+                arts.insert(i, Tex::from(t));
+            }
+        }
+        arts
     }
 
     fn side_lyrics_ui(&mut self, ui: &mut egui::Ui, tr: Tr) -> Vec<UiAction> {

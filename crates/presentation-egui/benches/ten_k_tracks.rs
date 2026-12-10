@@ -5,8 +5,8 @@
 //! - `file_enumeration`: walking the music folders. Generated files by default; set
 //!   `LRC_BENCH_MUSIC_DIR` to walk a real library instead.
 //! - `library_index`: preparing a loaded library on the worker (row conversion and search
-//!   keys), and the UI-thread re-index (`LibraryIndex::reindex`) for a fresh load (rows in
-//!   database order) and for a batch of track details (rows already in library order).
+//!   keys), and the UI-thread work for a fresh load (`LibraryIndex::reindex`, rows in database
+//!   order) and for a batch of 400 tracks' details.
 //! - `track_table_view`: `TrackTableState::view_with_keys` with the index's keys (as the
 //!   library page calls it) when the rows change, when the search text changes and when the
 //!   sort column changes.
@@ -83,13 +83,10 @@ fn library_rows(n: usize) -> Vec<LibraryTrackRow> {
 }
 
 /// Times only the UI-thread re-index, after loading freshly prepared rows each iteration.
-fn time_reindex(lib: &mut LibraryBench, rows: &[LibraryTrackRow], iters: u64, presorted: bool) -> Duration {
+fn time_reindex(lib: &mut LibraryBench, rows: &[LibraryTrackRow], iters: u64) -> Duration {
     let mut total = Duration::ZERO;
     for _ in 0..iters {
         lib.set_loaded(prepare(rows.to_vec()));
-        if presorted {
-            lib.reindex();
-        }
         let t = Instant::now();
         lib.reindex();
         total += t.elapsed();
@@ -110,10 +107,16 @@ fn library_benchmark(c: &mut Criterion) {
         b.iter_batched(|| rows.clone(), prepare, BatchSize::LargeInput);
     });
     group.bench_function(BenchmarkId::new("reindex_fresh_load", TRACKS), |b| {
-        b.iter_custom(|iters| time_reindex(&mut lib, &rows, iters, false));
+        b.iter_custom(|iters| time_reindex(&mut lib, &rows, iters));
     });
+    // One worker batch (400 tracks' durations, years and genres) arriving.
+    let batch: Vec<String> = lib.rows().iter().step_by(TRACKS / 400).map(|r| r.path.to_string_lossy().into_owned()).collect();
+    let mut seed = 0u64;
     group.bench_function(BenchmarkId::new("reindex_details_batch", TRACKS), |b| {
-        b.iter_custom(|iters| time_reindex(&mut lib, &rows, iters, true));
+        b.iter(|| {
+            seed += 1;
+            lib.apply_details(&batch, seed);
+        });
     });
     group.finish();
 

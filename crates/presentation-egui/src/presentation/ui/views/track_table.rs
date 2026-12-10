@@ -6,6 +6,7 @@
 //! built per row list, or borrowed from the caller ([`TrackTableProps::keys`]: the library
 //! index builds them once per load).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -782,7 +783,8 @@ fn paint_row(
     for (c, x, w) in cols {
         let cell = Rect::from_min_size(pos2(rect.left() + x, rect.top()), vec2(*w, rect.height()));
         let inner_w = w - CELL_PAD * 2.0;
-        let (text, color, font): (String, Color32, FontId) = match c {
+        // Borrowed for the text columns: `cell_job` makes the only copy the layout job needs.
+        let (text, color, font): (Cow<'_, str>, Color32, FontId) = match c {
             Column::Index => {
                 if buttons {
                     let ir = Rect::from_center_size(pos2(cell.right() - CELL_PAD - 7.0, cell.center().y), Vec2::splat(13.0));
@@ -799,19 +801,19 @@ fn paint_row(
                     IndexMode::Position => Some(pos as u32 + 1),
                     IndexMode::TrackNumber => row.track_no,
                 };
-                (n.map(|n| n.to_string()).unwrap_or_default(), pal.text_faint, FontId::proportional(12.5))
+                (n.map(|n| n.to_string()).unwrap_or_default().into(), pal.text_faint, FontId::proportional(12.5))
             }
             Column::Title => (
-                row.title.clone(),
+                Cow::Borrowed(row.title.as_str()),
                 if is_now { pal.accent_fg } else { pal.text },
                 // User content: each cell in the font of its own language.
                 text::font_id(&row.title, theme::size::BODY, is_now),
             ),
-            Column::Artist => (row.artist.clone(), pal.text_muted, text::font_id(&row.artist, theme::size::BODY, false)),
-            Column::Album => (row.album.clone(), pal.text_muted, text::font_id(&row.album, theme::size::BODY, false)),
-            Column::Year => (row.year.map(|y| y.to_string()).unwrap_or_default(), pal.text_muted, body.clone()),
-            Column::Genre => (row.genre.clone(), pal.text_muted, text::font_id(&row.genre, theme::size::BODY, false)),
-            Column::Duration => (format_duration_opt(row.duration_ms), pal.text_muted, FontId::proportional(12.5)),
+            Column::Artist => (Cow::Borrowed(row.artist.as_str()), pal.text_muted, text::font_id(&row.artist, theme::size::BODY, false)),
+            Column::Album => (Cow::Borrowed(row.album.as_str()), pal.text_muted, text::font_id(&row.album, theme::size::BODY, false)),
+            Column::Year => (row.year.map(|y| y.to_string()).unwrap_or_default().into(), pal.text_muted, body.clone()),
+            Column::Genre => (Cow::Borrowed(row.genre.as_str()), pal.text_muted, text::font_id(&row.genre, theme::size::BODY, false)),
+            Column::Duration => (format_duration_opt(row.duration_ms).into(), pal.text_muted, FontId::proportional(12.5)),
         };
         if text.is_empty() {
             continue;

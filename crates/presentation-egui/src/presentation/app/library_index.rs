@@ -362,6 +362,8 @@ pub(crate) struct LibraryIndex {
     /// changes for them, `rows` does not).
     pub extra_revision: u64,
     pub albums: Vec<AlbumItem>,
+    /// Album key -> index in `albums`.
+    album_pos: HashMap<String, usize>,
     /// Album key -> rows (disc / track number / path order).
     album_rows: HashMap<String, Vec<usize>>,
     /// Artists grouped by track artist.
@@ -391,6 +393,7 @@ impl LibraryIndex {
             revision: 1,
             extra_revision: 1,
             albums: Vec::new(),
+            album_pos: HashMap::new(),
             album_rows: HashMap::new(),
             artists: Vec::new(),
             artist_pos: HashMap::new(),
@@ -450,29 +453,61 @@ impl LibraryIndex {
                 }
             }
         }
-        if changed || !details.is_empty() {
+        if !changed && details.is_empty() {
+            return false;
+        }
+        if rows_replaced {
             if !details.is_empty() {
-                if rows_replaced {
-                    self.by_path = self.rows.iter().enumerate().map(|(i, r)| (r.path.clone(), i)).collect();
-                }
-                let rows = Arc::make_mut(&mut self.rows);
-                let keys_aligned = self.keys.len() == rows.len();
-                for (path, d) in &details {
-                    if let Some(&i) = self.by_path.get(Path::new(path)) {
-                        let genre_changed = d.genre.as_ref().is_some_and(|g| *g != rows[i].genre);
-                        apply_details(&mut rows[i], d);
-                        // Genre is the only key a details batch can change.
-                        if genre_changed && keys_aligned {
-                            Arc::make_mut(&mut self.keys)[i].genre_sort = SortKey::new(&rows[i].genre);
-                        }
-                    }
-                }
+                self.by_path = self.rows.iter().enumerate().map(|(i, r)| (r.path.clone(), i)).collect();
+                self.apply_details_batch(&details);
             }
             self.reindex();
-            self.revision += 1;
-            return true;
+        } else {
+            self.apply_details(&details);
         }
-        false
+        self.revision += 1;
+        true
+    }
+
+    /// Applies a batch of track details to the indexed rows. Only disc and track numbers move
+    /// rows (default order, album order); a batch that changes neither — the common case,
+    /// mostly durations — keeps every index and only refreshes the album years, instead of
+    /// re-sorting and regrouping the whole library every few hundred milliseconds.
+    fn apply_details(&mut self, details: &[(String, TrackDetails)]) {
+        if self.apply_details_batch(details) {
+            self.reindex();
+        } else {
+            self.refresh_album_years();
+        }
+    }
+
+    /// Writes `details` into the rows (and the genre keys). Returns whether a disc or track
+    /// number changed.
+    fn apply_details_batch(&mut self, details: &[(String, TrackDetails)]) -> bool {
+        let rows = Arc::make_mut(&mut self.rows);
+        let keys_aligned = self.keys.len() == rows.len();
+        let mut reorder = false;
+        for (path, d) in details {
+            if let Some(&i) = self.by_path.get(Path::new(path)) {
+                let genre_changed = d.genre.as_ref().is_some_and(|g| *g != rows[i].genre);
+                let before = (rows[i].disc_no, rows[i].track_no);
+                apply_details(&mut rows[i], d);
+                reorder |= before != (rows[i].disc_no, rows[i].track_no);
+                // Genre is the only key a details batch can change.
+                if genre_changed && keys_aligned {
+                    Arc::make_mut(&mut self.keys)[i].genre_sort = SortKey::new(&rows[i].genre);
+                }
+            }
+        }
+        reorder
+    }
+
+    /// Album years (the latest year of their tracks) from the current rows.
+    fn refresh_album_years(&mut self) {
+        for album in &mut self.albums {
+            let rows = self.album_rows.get(&album.key).map(Vec::as_slice).unwrap_or(&[]);
+            album.year = rows.iter().filter_map(|&i| self.rows[i].year).max();
+        }
     }
 
     /// Rebuilds the keys from `rows` / `owners` (they may have been edited in place), then
@@ -507,7 +542,8 @@ impl LibraryIndex {
                 entry.tracks.push(i);
             }
             if let Some(key) = album_key {
-                if !entry.albums.contains(key) {
+                // Rows arrive grouped by album, so the last album is almost always the match.
+                if entry.albums.last() != Some(key) && !entry.albums.contains(key) {
                     entry.albums.push(key.clone());
                 }
             }
@@ -568,6 +604,7 @@ impl LibraryIndex {
         let (artists, artist_pos) = finish(artist_map);
         let (album_artists, album_artist_pos) = finish(album_artist_map);
         self.albums = albums.into_iter().map(|(_, _, a)| a).collect();
+        self.album_pos = self.albums.iter().enumerate().map(|(i, a)| (a.key.clone(), i)).collect();
         self.album_rows = album_rows;
         self.artists = artists;
         self.artist_pos = artist_pos;
@@ -641,7 +678,7 @@ impl LibraryIndex {
     }
 
     pub(crate) fn album(&self, key: &str) -> Option<&AlbumItem> {
-        self.albums.iter().find(|a| a.key == key)
+        self.album_pos.get(key).map(|&i| &self.albums[i])
     }
 
     pub(crate) fn album_rows(&self, key: &str) -> &[usize] {
@@ -743,6 +780,26 @@ pub mod bench_support {
         /// artists.
         pub fn reindex(&mut self) {
             self.index.reindex();
+        }
+
+        /// The UI-thread part of `LibraryIndex::poll` for a batch of track details (durations,
+        /// years and genres of `paths`; disc / track numbers unchanged).
+        pub fn apply_details(&mut self, paths: &[String], seed: u64) {
+            let batch: Vec<(String, TrackDetails)> = paths
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let n = seed.wrapping_add(i as u64);
+                    let details = TrackDetails {
+                        duration_ms: Some(180_000 + n % 60_000),
+                        year: Some(1990 + (n % 30) as i32),
+                        genre: Some(["Pop", "Rock", "J-Pop"][(n % 3) as usize].to_string()),
+                        ..Default::default()
+                    };
+                    (p.clone(), details)
+                })
+                .collect();
+            self.index.apply_details(&batch);
         }
 
         pub fn rows(&self) -> &Arc<Vec<TrackRow>> {
@@ -858,6 +915,45 @@ mod tests {
         let all: Vec<String> = index.rows.iter().map(|r| r.path.to_string_lossy().into_owned()).collect();
         assert_eq!(all, vec!["/m/a/2.flac", "/m/a/1.flac", "/m/b/1.flac"]);
         assert_eq!(index.album(&a).unwrap().year, Some(2001));
+    }
+
+    #[test]
+    fn details_batches_reindex_only_when_track_numbers_change() {
+        let mut index = LibraryIndex::new(egui::Context::default(), false);
+        let rows = vec![
+            db_row("/m/a/2.flac", "Two", "X", "A", ""),
+            db_row("/m/a/1.flac", "One", "X", "A", ""),
+            db_row("/m/b/1.flac", "B1", "Y", "B", ""),
+        ];
+        let (rows, owners): (Vec<TrackRow>, Vec<String>) = rows.into_iter().map(row_from_db).unzip();
+        index.rows = Arc::new(rows);
+        index.owners = owners;
+        index.rebuild();
+        let a = index.find_album("A", "X").unwrap();
+        let detail = |path: &str, d: TrackDetails| (path.to_string(), d);
+
+        // Durations, years, genres: rows stay put, the album year follows.
+        index.apply_details(&[
+            detail("/m/a/1.flac", TrackDetails { duration_ms: Some(1000), year: Some(1999), genre: Some("Pop".into()), ..Default::default() }),
+            detail("/m/a/2.flac", TrackDetails { year: Some(2003), ..Default::default() }),
+        ]);
+        let first: Vec<String> = index.rows.iter().map(|r| r.path.to_string_lossy().into_owned()).collect();
+        assert_eq!(first, ["/m/a/1.flac", "/m/a/2.flac", "/m/b/1.flac"], "title order without track numbers");
+        assert_eq!(index.album(&a).unwrap().year, Some(2003));
+        let i = index.row_index(Path::new("/m/a/1.flac")).unwrap();
+        assert_eq!(index.rows[i].duration_ms, Some(1000));
+        assert_eq!(index.keys[i].genre_sort, SortKey::new("Pop"));
+
+        // Track numbers reorder the album and the library.
+        index.apply_details(&[
+            detail("/m/a/2.flac", TrackDetails { track_no: Some(1), ..Default::default() }),
+            detail("/m/a/1.flac", TrackDetails { track_no: Some(2), ..Default::default() }),
+        ]);
+        assert_eq!(index.paths_of(index.album_rows(&a)), ["/m/a/2.flac", "/m/a/1.flac"]);
+        let all: Vec<String> = index.rows.iter().map(|r| r.path.to_string_lossy().into_owned()).collect();
+        assert_eq!(all, ["/m/a/2.flac", "/m/a/1.flac", "/m/b/1.flac"]);
+        assert_eq!(index.row_index(Path::new("/m/a/2.flac")), Some(0), "lookups follow the new order");
+        assert_eq!(index.album(&a).unwrap().year, Some(2003));
     }
 
     /// The order before the keys were prebuilt (keys built from the rows on every call),
