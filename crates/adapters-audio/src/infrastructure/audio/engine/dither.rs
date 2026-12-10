@@ -6,10 +6,14 @@
 //!   24-bit packed or 24-in-32). f32 output needs none, and 32-bit integers are finer than the
 //!   f32 mantissa, so every f32 sample maps onto them without loss;
 //! - the mode is [`DitherMode::Auto`];
-//! - the renderer reports `processing_active` (gain != 1, EQ, resampling, fades...). Untouched
-//!   audio from an integer source is converted back exactly (the scale factors mirror
-//!   symphonia's int -> f32 conversion: 2^(bits-1)), so a 16-bit file on a 16-bit device stays
-//!   bit-perfect.
+//! - the renderer reports `processing_active` (gain != 1, EQ, resampling, fades...), or the
+//!   track is requantized: the engine thread marks a track as altered when the device cannot
+//!   hold its samples (`signal::source_fits_device`: a source deeper than the device, a float
+//!   source or a lossy decode on an integer device), and the renderer keeps `processing_active`
+//!   set for it, switching sample-exactly at gapless boundaries. Untouched audio from an
+//!   integer source that fits is converted back exactly (the scale factors mirror symphonia's
+//!   int -> f32 conversion: 2^(bits-1)), so a 16-bit file on a 16-bit device (and 24 on 24)
+//!   stays bit-perfect.
 //!
 //! The dither is TPDF: the sum of two independent uniform values of +-0.5 LSB, i.e. a
 //! triangular distribution over +-1 LSB. It makes the quantization error independent of the

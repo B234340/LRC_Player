@@ -30,7 +30,8 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
     let shown = if app.ui.library_query.trim().is_empty() {
         total
     } else {
-        app.ui.library_table.view(&app.library.rows, app.library.revision, &app.ui.library_query).len()
+        let keys = Some(app.library.keys.as_slice());
+        app.ui.library_table.view_with_keys(&app.library.rows, keys, app.library.revision, &app.ui.library_query).len()
     };
     let count = if shown == total {
         format!("{} {}", format_count(total), tr.t("table.tracks_count"))
@@ -59,6 +60,7 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
             id_salt: "library",
             rows: &app.library.rows,
             rows_revision: app.library.revision,
+            keys: Some(&app.library.keys),
             query: &app.ui.library_query,
             columns: &columns,
             now_playing: now,

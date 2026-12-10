@@ -437,6 +437,7 @@ fn mock_shell(ui: &mut Ui, s: &mut ShellState, page: MockPage, right: Option<Rig
                                 id_salt: "library",
                                 rows: &mock.rows,
                                 rows_revision: 1,
+                                keys: None,
                                 query: &s.query,
                                 columns: &Column::DEFAULT,
                                 now_playing: Some(&mock.rows[0].path),

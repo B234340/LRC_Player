@@ -175,6 +175,7 @@ fn detail(app: &mut GuiApp, ui: &mut Ui, tr: Tr, key: &str) -> Vec<UiAction> {
             id_salt: "album_detail",
             rows: &app.ui.detail_rows.rows,
             rows_revision: app.ui.detail_rows.revision,
+            keys: None,
             query: "",
             columns: &columns,
             now_playing: now,

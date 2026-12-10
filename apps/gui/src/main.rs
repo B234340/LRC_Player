@@ -189,8 +189,9 @@ fn main() -> Result<()> {
         .with_drag_and_drop(true)
         // Picks an OpenGL config with alpha, which the desktop-lyrics window needs to be
         // see-through (eframe chooses one config for all windows from the main window's
-        // flag). The main window paints its whole area opaque; on Windows the app also turns
-        // DWM transparency off for it (`startup_cloak::keep_opaque`).
+        // flag). The main window paints its whole area opaque, and `startup_cloak::keep_opaque`
+        // makes the window itself opaque again: DWM blur-behind off on Windows, `setOpaque(true)`
+        // (with the normal window background) on macOS.
         .with_transparent(true);
     // Window / taskbar icon (the .exe icon itself comes from build.rs on Windows).
     if let Some(icon) = lrc_player::presentation::app_icon::icon_data() {

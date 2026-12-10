@@ -1,9 +1,11 @@
 //! Live spectrum (slim strip on the Now Playing page).
 //!
 //! Fed by the engine's lock-free spectrum tap (post-gain mono samples that were actually
-//! played), so it is in sync with what is heard and needs no file decoding. One 4096-point
-//! FFT per repaint at most, with a planner, window and buffers reused across frames; nothing
-//! is computed when no new audio arrived (paused) or when the strip is hidden (the caller
+//! played), read up to the sample being heard now (output latency compensated), so it is in
+//! sync with what is heard and needs no file decoding. One FFT per repaint at most (4096
+//! points at 44.1/48 kHz, scaled with the rate to keep a ~85-93 ms window, up to 16384 at
+//! 176.4 kHz and above), with a planner, window and buffers reused across frames; nothing is
+//! computed when no new audio became audible (paused) or when the strip is hidden (the caller
 //! only calls [`FftAnalyzer::update`] while it is drawn).
 
 use std::f32::consts::PI;
@@ -19,7 +21,9 @@ const FFT_MIN_FREQ_HZ: f32 = 50.0;
 const FFT_MAX_FREQ_HZ: f32 = 20_000.0;
 const FFT_REFERENCE_FREQ_HZ: f32 = 1_000.0;
 const FFT_LOG_BAND_COUNT: usize = 40;
-const FFT_WINDOW_SIZE: usize = 4096;
+/// FFT length at 44.1/48 kHz (and the default before any audio).
+const FFT_BASE_SIZE: usize = 4096;
+const FFT_MAX_SIZE: usize = 16384;
 const MIN_DB: f32 = -60.0;
 const MAX_DB: f32 = 0.0;
 const PEAK_HOLD_SECS: f32 = 0.2;
@@ -31,6 +35,8 @@ const BAR_RELEASE_DB_PER_SEC: f32 = 90.0;
 pub struct FftAnalyzer {
     planner: FftPlanner<f32>,
     fft: Option<Arc<dyn Fft<f32>>>,
+    /// FFT length (= `window`, `samples` and `buffer` lengths).
+    n: usize,
     window: Vec<f32>,
     samples: Vec<f32>,
     buffer: Vec<Complex32>,
@@ -49,15 +55,14 @@ pub struct FftAnalyzer {
 
 impl Default for FftAnalyzer {
     fn default() -> Self {
-        let window = (0..FFT_WINDOW_SIZE)
-            .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / (FFT_WINDOW_SIZE - 1) as f32).cos())
-            .collect();
+        let n = FFT_BASE_SIZE;
         Self {
             planner: FftPlanner::new(),
             fft: None,
-            window,
-            samples: vec![0.0; FFT_WINDOW_SIZE],
-            buffer: vec![Complex32::new(0.0, 0.0); FFT_WINDOW_SIZE],
+            n,
+            window: hann(n),
+            samples: vec![0.0; n],
+            buffer: vec![Complex32::new(0.0, 0.0); n],
             scratch: Vec::new(),
             sample_rate: 0,
             max_freq_hz: FFT_MAX_FREQ_HZ,
@@ -71,6 +76,20 @@ impl Default for FftAnalyzer {
             has_data: false,
         }
     }
+}
+
+fn hann(n: usize) -> Vec<f32> {
+    (0..n)
+        .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / (n - 1) as f32).cos())
+        .collect()
+}
+
+/// FFT length for `rate`: 4096 at 44.1/48 kHz, 8192 at 88.2/96 kHz, 16384 at 176.4 kHz and up,
+/// so the window (~85-93 ms) and the bin spacing of the low bands stay about the same.
+fn fft_len(rate: u32) -> usize {
+    ((FFT_BASE_SIZE as u64 * rate as u64).div_ceil(48_000) as usize)
+        .next_power_of_two()
+        .clamp(FFT_BASE_SIZE, FFT_MAX_SIZE)
 }
 
 pub(crate) fn log_spaced_frequencies(min_hz: f32, max_hz: f32, count: usize, reference_hz: f32) -> Vec<f32> {
@@ -93,10 +112,17 @@ pub(crate) fn log_spaced_frequencies(min_hz: f32, max_hz: f32, count: usize, ref
 impl FftAnalyzer {
     fn configure(&mut self, sample_rate: u32) {
         self.sample_rate = sample_rate;
-        if self.fft.is_none() {
-            let fft = self.planner.plan_fft_forward(FFT_WINDOW_SIZE);
+        let n = fft_len(sample_rate);
+        // Re-plan whenever the length changes: the buffers must match the plan's length
+        // (rustfft panics otherwise). The planner caches plans, so switching back is cheap.
+        if n != self.n || self.fft.is_none() {
+            let fft = self.planner.plan_fft_forward(n);
             self.scratch = vec![Complex32::new(0.0, 0.0); fft.get_inplace_scratch_len()];
             self.fft = Some(fft);
+            self.n = n;
+            self.window = hann(n);
+            self.samples = vec![0.0; n];
+            self.buffer = vec![Complex32::new(0.0, 0.0); n];
         }
         let nyquist = sample_rate as f32 * 0.5;
         self.max_freq_hz = FFT_MAX_FREQ_HZ.min(nyquist);
@@ -106,8 +132,8 @@ impl FftAnalyzer {
             FFT_LOG_BAND_COUNT,
             FFT_REFERENCE_FREQ_HZ,
         );
-        let resolution = sample_rate as f32 / FFT_WINDOW_SIZE as f32;
-        let max_idx = FFT_WINDOW_SIZE / 2;
+        let resolution = sample_rate as f32 / n as f32;
+        let max_idx = n / 2;
         self.band_ranges.clear();
         self.band_edges_hz.clear();
         for i in 0..centers.len() {
@@ -135,10 +161,11 @@ impl FftAnalyzer {
         self.peak_hold_left = vec![0.0; self.band_ranges.len()];
     }
 
-    /// Analyzes the newest audio from `tap`. Does nothing (and returns false) when no new
-    /// samples were written since the last call, e.g. while paused.
+    /// Analyzes the audio of `tap` that is being heard now. Does nothing (and returns false)
+    /// when no new samples became audible since the last call, e.g. while paused (once the
+    /// output latency has played out, so the bars keep moving until the sound stops).
     pub fn update(&mut self, tap: &SpectrumTap) -> bool {
-        let written = tap.total_written();
+        let written = tap.audible_written(self.n);
         if written == self.last_written {
             return false;
         }
@@ -154,7 +181,7 @@ impl FftAnalyzer {
             return false;
         };
 
-        tap.read_latest(&mut self.samples);
+        tap.read_audible(&mut self.samples);
         for ((dst, s), w) in self.buffer.iter_mut().zip(&self.samples).zip(&self.window) {
             *dst = Complex32::new(s * w, 0.0);
         }
@@ -169,7 +196,7 @@ impl FftAnalyzer {
         self.last_update = Some(now);
 
         // A full-scale sine through a Hann window peaks at N/4.
-        let reference = FFT_WINDOW_SIZE as f32 / 4.0;
+        let reference = self.n as f32 / 4.0;
         for (i, &(start, end)) in self.band_ranges.iter().enumerate() {
             let bins = &self.buffer[start..end.min(self.buffer.len())];
             let mag = if bins.is_empty() {
@@ -250,5 +277,48 @@ mod tests {
         assert_eq!(a.band_ranges.len(), FFT_LOG_BAND_COUNT);
         assert!(a.band_ranges.iter().all(|(s, e)| e > s));
         assert!(a.fft.is_some());
+    }
+
+    #[test]
+    fn fft_length_follows_the_rate() {
+        assert_eq!(fft_len(44_100), 4096);
+        assert_eq!(fft_len(48_000), 4096);
+        assert_eq!(fft_len(88_200), 8192);
+        assert_eq!(fft_len(96_000), 8192);
+        assert_eq!(fft_len(176_400), 16384);
+        assert_eq!(fft_len(192_000), 16384);
+        assert_eq!(fft_len(384_000), 16384);
+        assert_eq!(fft_len(8_000), 4096);
+    }
+
+    #[test]
+    fn configure_resizes_for_the_rate_and_back() {
+        let mut a = FftAnalyzer::default();
+        a.configure(48_000);
+        assert_eq!((a.n, a.buffer.len(), a.window.len(), a.samples.len()), (4096, 4096, 4096, 4096));
+        a.configure(192_000);
+        assert_eq!(a.n, 16384);
+        assert_eq!(a.buffer.len(), 16384);
+        assert_eq!(a.window.len(), 16384);
+        assert_eq!(a.samples.len(), 16384);
+        assert_eq!(a.fft.as_ref().unwrap().len(), 16384);
+        // The plan matches the buffers: this would panic with a stale 4096-point plan.
+        let fft = a.fft.clone().unwrap();
+        fft.process_with_scratch(&mut a.buffer, &mut a.scratch);
+        a.configure(44_100);
+        assert_eq!((a.n, a.buffer.len(), a.window.len()), (4096, 4096, 4096));
+        assert_eq!(a.fft.as_ref().unwrap().len(), 4096);
+    }
+
+    #[test]
+    fn no_adjacent_duplicate_bands_at_common_rates() {
+        for rate in [44_100, 48_000, 96_000, 192_000] {
+            let mut a = FftAnalyzer::default();
+            a.configure(rate);
+            assert_eq!(a.band_ranges.len(), FFT_LOG_BAND_COUNT);
+            for w in a.band_ranges.windows(2) {
+                assert_ne!(w[0], w[1], "{rate} Hz: duplicate band {:?}", w[0]);
+            }
+        }
     }
 }
