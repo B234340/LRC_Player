@@ -3,8 +3,13 @@ use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// Formats the playback engine can decode (symphonia: MP3, AAC/ALAC in MP4, FLAC, Vorbis, WAV).
-const AUDIO_EXTENSIONS: &[&str] = &["mp3", "wav", "flac", "aac", "m4a", "ogg", "oga"];
+/// Formats the playback engine can decode (symphonia: MP3, AAC/ALAC in MP4, FLAC, Vorbis in
+/// Ogg, WAV, AIFF, CAF, Matroska audio). Kept in step with the app's drop list
+/// (`presentation-egui` `app/drop.rs`) and its library watcher.
+const AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "wav", "wave", "flac", "aac", "m4a", "mp4", "alac", "ogg", "oga", "aif", "aiff", "aifc",
+    "caf", "mka",
+];
 const LRC_EXTENSIONS: &[&str] = &["lrc", "LRC"];
 
 #[derive(Default)]
@@ -160,3 +165,23 @@ impl FileScanner {
 }
 
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodable_formats_are_audio_files() {
+        let scanner = FileScanner::new();
+        for name in [
+            "a.mp3", "a.flac", "a.wav", "a.wave", "a.m4a", "a.mp4", "a.aac", "a.ogg", "a.oga",
+            "a.aif", "a.AIFF", "a.aifc", "a.caf", "a.mka",
+        ] {
+            assert!(scanner.is_audio_file(Path::new(name)), "{name}");
+        }
+        // No decoder for these (Opus, WebM), or not audio at all.
+        for name in ["a.opus", "a.webm", "a.lrc", "a.jpg", "aiff"] {
+            assert!(!scanner.is_audio_file(Path::new(name)), "{name}");
+        }
+    }
+}

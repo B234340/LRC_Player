@@ -14,6 +14,9 @@
 //!   so nothing is retried until the library changes ([`ArtworkLoader::clear`]);
 //! * textures are shared per source image (many tracks of an album share `cover.jpg`) and
 //!   evicted least-recently-used beyond a budget;
+//! * row and album thumbnails of large JPEG covers are decoded already downscaled in the DCT
+//!   (`decode_jpeg_scaled`, ~1.7–1.9x faster); the play artwork and row thumbnails are
+//!   mipmapped, since they are drawn well below their pixel size;
 //! * the worker serves the newest request first and drops stale backlog when the user
 //!   scrolls quickly;
 //! * the Now Playing page may ask for a sharper copy of the current cover
@@ -48,6 +51,10 @@ const PLAY_ART_HIRES_MID: u32 = 1536;
 const PLAY_ART_HIRES_MAX: u32 = 2048;
 /// Frames the sharper artwork survives without being asked for (then it is freed).
 const HIRES_GRACE_FRAMES: u64 = 30;
+/// Textures drawn smaller than their pixel size (the 1024 px play artwork at 40–160 pt in the
+/// transport bar, queue card and desktop lyrics; 128 px row thumbnails at 36 pt): trilinear
+/// mipmaps instead of aliased bilinear minification. glow only (egui-wgpu ignores it).
+const MIPMAPPED: egui::TextureOptions = egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
 /// Texture budget for row/album thumbnails before LRU eviction.
 const MAX_TEXTURES: usize = 384;
 /// Backlog limit; older requests are dropped (they are re-requested when visible again).
@@ -310,11 +317,7 @@ impl ArtworkLoader {
                     }
                 }
                 Done::TrackDecoded { key, source, image } => {
-                    let texture = ctx.load_texture(
-                        format!("artwork:{source}"),
-                        image,
-                        egui::TextureOptions::LINEAR,
-                    );
+                    let texture = ctx.load_texture(format!("artwork:{source}"), image, MIPMAPPED);
                     self.sources.insert(
                         source.clone(),
                         SourceTexture {
@@ -345,7 +348,7 @@ impl ArtworkLoader {
                 }
                 Done::Play { track, regular, blur } => {
                     let regular = regular.map(|img| {
-                        ctx.load_texture("play_artwork", img, egui::TextureOptions::LINEAR)
+                        ctx.load_texture("play_artwork", img, MIPMAPPED)
                     });
                     let blur = blur.map(|img| {
                         ctx.load_texture("play_artwork_blur", img, egui::TextureOptions::LINEAR)
@@ -643,8 +646,8 @@ impl Worker {
                 return Done::TrackLinked { key, source };
             }
             let image = match &file {
-                Some(path) => decode_file(path),
-                None => extract_embedded(&track),
+                Some(path) => decode_file_thumb(path, ROW_THUMB_SIDE),
+                None => extract_embedded_thumb(&track, ROW_THUMB_SIDE),
             };
             match image.map(|img| to_color_image(square_thumbnail(img, ROW_THUMB_SIDE))) {
                 Some(image) => return Done::TrackDecoded { key, source, image },
@@ -661,13 +664,13 @@ impl Worker {
     fn load_album(&mut self, candidates: &[String]) -> Option<egui::ColorImage> {
         for location in candidates {
             if let Some(cover) = self.cover_file(Path::new(location)) {
-                if let Some(img) = decode_file(&cover) {
+                if let Some(img) = decode_file_thumb(&cover, ALBUM_THUMB_SIDE) {
                     return Some(to_color_image(square_thumbnail(img, ALBUM_THUMB_SIDE)));
                 }
             }
         }
         let first = candidates.first()?;
-        extract_embedded(Path::new(first)).map(|img| to_color_image(square_thumbnail(img, ALBUM_THUMB_SIDE)))
+        extract_embedded_thumb(Path::new(first), ALBUM_THUMB_SIDE).map(|img| to_color_image(square_thumbnail(img, ALBUM_THUMB_SIDE)))
     }
 
     fn play_source(&mut self, track: &str) -> Option<DynamicImage> {
@@ -718,8 +721,97 @@ fn decode_file(path: &Path) -> Option<DynamicImage> {
         .ok()
 }
 
+/// [`decode_file`] for a thumbnail of `target` px: a large JPEG is decoded already downscaled
+/// ([`decode_jpeg_scaled`]); anything else (or a JPEG that cannot be scaled) is decoded in full
+/// exactly as `decode_file` does (format from the content, else from the extension).
+fn decode_file_thumb(path: &Path, target: u32) -> Option<DynamicImage> {
+    let bytes = fs::read(path).ok()?;
+    if let Some(image) = decode_jpeg_scaled(&bytes, target) {
+        return Some(image);
+    }
+    let mut reader = image::io::Reader::new(std::io::Cursor::new(&bytes));
+    if let Ok(format) = image::ImageFormat::from_path(path) {
+        reader.set_format(format);
+    }
+    reader.with_guessed_format().ok()?.decode().ok()
+}
+
+/// JPEG only: decodes with the DCT-domain downscale (1/2, 1/4 or 1/8) that still leaves the
+/// short side at least `2 * target` px, so the Triangle downscale in [`square_thumbnail`] keeps
+/// its quality. `None` (decode it in full instead) for anything else: not a JPEG, a short side
+/// under `4 * target` (little to gain), lossless JPEG (whose decoder ignores the scale), or any
+/// decoding error.
+fn decode_jpeg_scaled(bytes: &[u8], target: u32) -> Option<DynamicImage> {
+    use image::{codecs::jpeg::JpegDecoder, ImageDecoder};
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 || target == 0 {
+        return None;
+    }
+    if jpeg_is_lossless(bytes)? {
+        return None;
+    }
+    let mut decoder = JpegDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    let (w, h) = decoder.dimensions();
+    let short = u64::from(w.min(h).max(1));
+    let want = 2 * u64::from(target);
+    if short < 2 * want {
+        return None;
+    }
+    // The decoder picks the smallest scale at which EITHER axis reaches the request, so ask for
+    // the aspect-correct size whose short side is `want`.
+    let rw = (want * u64::from(w)).div_ceil(short).min(u64::from(u16::MAX)) as u16;
+    let rh = (want * u64::from(h)).div_ceil(short).min(u64::from(u16::MAX)) as u16;
+    decoder.scale(rw, rh).ok()?;
+    // image 0.24 panics (instead of failing) when the decoded size differs from the scaled
+    // size it announced (lossless JPEG is filtered above; this guards any other such case),
+    // which would end the artwork worker for the session. Fall back to the full decode instead.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| DynamicImage::from_decoder(decoder))).ok()?.ok()
+}
+
+/// Whether the frame header of a JPEG is lossless (SOF3 / SOF7 / SOF11 / SOF15), walking the
+/// marker segments up to the first scan. `None` when the header cannot be read.
+fn jpeg_is_lossless(bytes: &[u8]) -> Option<bool> {
+    let mut i = 2; // after SOI
+    loop {
+        if *bytes.get(i)? != 0xFF {
+            return None;
+        }
+        // Fill bytes before the marker.
+        while *bytes.get(i)? == 0xFF {
+            i += 1;
+        }
+        let marker = bytes[i];
+        i += 1;
+        match marker {
+            0xC3 | 0xC7 | 0xCB | 0xCF => return Some(true),
+            // Any other frame header, or the first scan: not lossless.
+            0xC0..=0xC2 | 0xC5 | 0xC6 | 0xC9 | 0xCA | 0xCD | 0xCE | 0xDA => return Some(false),
+            // Standalone markers (no length).
+            0x01 | 0xD0..=0xD7 => {}
+            0xD8 | 0xD9 => return None,
+            _ => {
+                let len = usize::from(u16::from_be_bytes([*bytes.get(i)?, *bytes.get(i + 1)?]));
+                if len < 2 {
+                    return None;
+                }
+                i += len;
+            }
+        }
+    }
+}
+
 /// Front cover (or the largest picture) embedded in an audio file.
 pub(crate) fn extract_embedded(path: &Path) -> Option<DynamicImage> {
+    image::load_from_memory(&extract_embedded_bytes(path)?).ok()
+}
+
+/// [`extract_embedded`] for a thumbnail of `target` px (see [`decode_file_thumb`]).
+fn extract_embedded_thumb(path: &Path, target: u32) -> Option<DynamicImage> {
+    let bytes = extract_embedded_bytes(path)?;
+    decode_jpeg_scaled(&bytes, target).or_else(|| image::load_from_memory(&bytes).ok())
+}
+
+/// Encoded bytes of the front cover (or the largest picture) embedded in an audio file.
+fn extract_embedded_bytes(path: &Path) -> Option<Vec<u8>> {
     let src = File::open(path).ok()?;
     let mss = MediaSourceStream::new(Box::new(src), Default::default());
     let mut hint = Hint::new();
@@ -752,7 +844,7 @@ pub(crate) fn extract_embedded(path: &Path) -> Option<DynamicImage> {
         let meta = format.metadata();
         data = meta.current().and_then(|rev| pick(rev.visuals()));
     }
-    image::load_from_memory(&data?).ok()
+    data
 }
 
 /// Center-crops to a square and downscales to at most `max_side`.
@@ -871,5 +963,111 @@ mod tests {
         let img = DynamicImage::new_rgba8(1400, 1200);
         assert_eq!(square_thumbnail(img.clone(), 2048).dimensions(), (1200, 1200));
         assert_eq!(square_thumbnail(img, 1024).dimensions(), (1024, 1024));
+    }
+
+    /// A smooth gradient with some detail, encoded as JPEG (quality 90).
+    fn jpeg_bytes(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(w, h, |x, y| {
+            image::Rgb([(x * 255 / w) as u8, (y * 255 / h) as u8, (((x / 37) + (y / 23)) % 2 * 160) as u8])
+        });
+        let mut out = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90).encode_image(&img).unwrap();
+        out
+    }
+
+    fn temp_file(name: &str, bytes: &[u8]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn wide_jpeg_thumbnails_keep_their_full_size() {
+        // 3:1 cover: a square scale request would stop at 1/8 (375 x 125) and the row thumbnail
+        // would come out 125 px. The aspect-correct request keeps the short side >= 256.
+        let bytes = jpeg_bytes(3000, 1000);
+        let scaled = decode_jpeg_scaled(&bytes, ROW_THUMB_SIDE).expect("a large JPEG is decoded scaled");
+        assert_eq!(scaled.dimensions(), (1500, 500), "1/2 scale: the smallest with a short side >= 2 x 128");
+        let (_dir, path) = temp_file("cover.jpg", &bytes);
+        let thumb = square_thumbnail(decode_file_thumb(&path, ROW_THUMB_SIDE).unwrap(), ROW_THUMB_SIDE);
+        assert_eq!(thumb.dimensions(), (ROW_THUMB_SIDE, ROW_THUMB_SIDE));
+
+        // Same picture as the full decode, within JPEG noise.
+        let full = square_thumbnail(decode_file(&path).unwrap(), ROW_THUMB_SIDE).to_rgb8();
+        let thumb = thumb.to_rgb8();
+        let diff: u64 = full.as_raw().iter().zip(thumb.as_raw()).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+        let mean = diff as f64 / full.as_raw().len() as f64;
+        assert!(mean < 4.0, "mean abs difference {mean}");
+    }
+
+    #[test]
+    fn scaled_decode_only_when_it_pays() {
+        // Short side under 4 x target: decoded in full.
+        assert!(decode_jpeg_scaled(&jpeg_bytes(1000, 1000), ALBUM_THUMB_SIDE).is_none());
+        let s = decode_jpeg_scaled(&jpeg_bytes(1024, 1024), ALBUM_THUMB_SIDE).expect("4 x target");
+        assert_eq!(s.dimensions(), (512, 512));
+        let s = decode_jpeg_scaled(&jpeg_bytes(3000, 3000), ROW_THUMB_SIDE).expect("large");
+        assert!(s.width() >= 2 * ROW_THUMB_SIDE && s.width() < 3000, "{:?}", s.dimensions());
+        // Tall covers too.
+        let s = decode_jpeg_scaled(&jpeg_bytes(800, 2400), ROW_THUMB_SIDE).unwrap();
+        assert!(s.width() >= 2 * ROW_THUMB_SIDE, "{:?}", s.dimensions());
+    }
+
+    #[test]
+    fn corrupt_jpegs_fall_back_to_the_full_decode() {
+        let good = jpeg_bytes(2000, 1500);
+        let mut truncated = good.clone();
+        truncated.truncate(good.len() * 3 / 5);
+        let mut scrambled = good.clone();
+        let mid = scrambled.len() / 2;
+        for b in &mut scrambled[mid..mid + 64] {
+            *b ^= 0x5A;
+        }
+        let header_only = good[..40].to_vec();
+        let garbage = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0x13, 0x37, 0x00];
+        for (name, bytes) in [("truncated", &truncated[..]), ("scrambled", &scrambled[..]), ("header", &header_only[..]), ("garbage", &garbage[..])] {
+            let (_dir, path) = temp_file("cover.jpg", bytes);
+            // Never "no artwork" where the plain decode finds a picture.
+            assert_eq!(decode_file_thumb(&path, ROW_THUMB_SIDE).is_some(), decode_file(&path).is_some(), "{name}");
+        }
+        // A JPEG whose header cannot be walked is decoded in full.
+        let mut bad_segment = good[..2].to_vec();
+        bad_segment.extend_from_slice(&[0xFF, 0xE1, 0x00, 0x01]); // APP1 with an impossible length
+        bad_segment.extend_from_slice(&good[2..]);
+        assert!(decode_jpeg_scaled(&bad_segment, ROW_THUMB_SIDE).is_none());
+    }
+
+    #[test]
+    fn lossless_jpegs_are_never_scaled() {
+        // SOI, an APP1 segment whose payload contains FF C3, then the frame header.
+        let header = |sof: u8| {
+            let mut b = vec![0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x06, 0xFF, 0xC3, 0xFF, 0xC3];
+            b.extend_from_slice(&[0xFF, 0xFF, sof, 0x00, 0x0B, 0x08, 0x10, 0x00, 0x10, 0x00, 0x01, 0x01, 0x11, 0x00]);
+            b.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+            b
+        };
+        for sof in [0xC3, 0xC7, 0xCB, 0xCF] {
+            assert_eq!(jpeg_is_lossless(&header(sof)), Some(true), "{sof:#x}");
+            assert!(decode_jpeg_scaled(&header(sof), 1).is_none());
+        }
+        for sof in [0xC0, 0xC1, 0xC2] {
+            assert_eq!(jpeg_is_lossless(&header(sof)), Some(false), "{sof:#x}");
+        }
+        assert_eq!(jpeg_is_lossless(&header(0xC3)[..8]), None, "truncated header");
+        assert_eq!(jpeg_is_lossless(&jpeg_bytes(64, 64)), Some(false));
+    }
+
+    #[test]
+    fn other_formats_decode_unchanged() {
+        let img = image::RgbaImage::from_fn(3000, 1000, |x, y| image::Rgba([(x % 251) as u8, (y % 241) as u8, 7, 255]));
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageOutputFormat::Png).unwrap();
+        assert!(decode_jpeg_scaled(&png, ROW_THUMB_SIDE).is_none());
+        let (_dir, path) = temp_file("cover.png", &png);
+        let thumb = decode_file_thumb(&path, ROW_THUMB_SIDE).unwrap();
+        let full = decode_file(&path).unwrap();
+        assert_eq!(thumb.dimensions(), (3000, 1000));
+        assert_eq!(thumb.to_rgba8().as_raw(), full.to_rgba8().as_raw());
     }
 }

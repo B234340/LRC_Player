@@ -131,7 +131,7 @@ fn detail(app: &mut GuiApp, ui: &mut Ui, tr: Tr, id: &str) -> Vec<UiAction> {
     let name = pl::display_name(&list, &tr).to_string();
     app.library.ensure_probed(list.tracks.iter());
     let library = &app.library;
-    app.ui.detail_rows.ensure(hash_key(("playlist", id, &list.tracks, library.revision)), || {
+    app.ui.detail_rows.ensure(hash_key(("playlist", id, &list.tracks, library.revision, library.extra_revision)), || {
         list.tracks.iter().map(|p| library.display_row(p)).collect()
     });
     let meta = tracks_summary(&app.ui.detail_rows.rows, &tr);
@@ -182,6 +182,7 @@ fn detail(app: &mut GuiApp, ui: &mut Ui, tr: Tr, id: &str) -> Vec<UiAction> {
             id_salt: "playlist_detail",
             rows: &app.ui.detail_rows.rows,
             rows_revision: app.ui.detail_rows.revision,
+            keys: None,
             query: "",
             columns: &Column::DEFAULT,
             now_playing: now,

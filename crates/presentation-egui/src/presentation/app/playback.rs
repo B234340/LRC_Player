@@ -121,6 +121,9 @@ pub(crate) fn create_engine(
         resampler,
         volume: volume_to_linear(volume),
         exclusive: super::audio_quality::exclusive_from_config(cfg),
+        match_device_rate: super::audio_quality::match_device_rate_from_config(cfg),
+        raise_device_bit_depth: super::audio_quality::raise_device_bit_depth_from_config(cfg),
+        bypass_system_effects: super::audio_quality::bypass_system_effects_from_config(cfg),
         ..Default::default()
     }) {
         Ok(engine) => engine,
@@ -661,6 +664,8 @@ impl GuiApp {
 
     /// Re-enumerates output devices (cheap enough for a combo-box open, not per frame).
     pub fn refresh_output_devices(&mut self) {
+        // Newer than the startup enumeration: drop its pending (possibly stale) result.
+        self.devices_rx = None;
         if self.engine.is_some() {
             self.device_names = AudioEngine::output_device_names();
         }

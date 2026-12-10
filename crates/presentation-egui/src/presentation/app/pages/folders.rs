@@ -16,7 +16,7 @@ use crate::presentation::ui::{
         settings::{middle_ellipsis, page_column, SECTION_MAX_WIDTH},
         settings_row, settings_section,
     },
-    widgets::{button, empty_state, toggle_switch, ButtonKind},
+    widgets::{button, empty_state, stepped_spinner, stepped_time, toggle_switch, ButtonKind},
     UiAction,
 };
 
@@ -156,7 +156,7 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
             ui.horizontal(|ui| {
                 ui.set_min_height(48.0);
                 if app.scanning {
-                    ui.add(egui::Spinner::new().size(16.0).color(pal.accent_fg));
+                    stepped_spinner(ui, 16.0, pal.accent_fg);
                 } else {
                     let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), egui::Sense::hover());
                     let ok = !matches!(app.last_scan_status.as_deref().map(scan_phase), Some(ScanPhase::Failed));
@@ -172,14 +172,14 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
                 let r = ui.available_rect_before_wrap();
                 let bar = egui::Rect::from_min_size(r.min, vec2(r.width(), 4.0));
                 ui.painter().rect_filled(bar, 2.0, pal.hover);
-                // Indeterminate: a sliding segment.
-                let t = (ui.input(|i| i.time) * 0.6).fract() as f32;
+                // Indeterminate: a sliding segment, moved in steps (about ten per second, woken at
+                // each step boundary) so a long scan does not keep the window at 30 fps.
+                let t = (stepped_time(ui, ui.is_rect_visible(bar)) * 0.6).fract() as f32;
                 let seg_w = bar.width() * 0.25;
                 let x0 = bar.left() + (bar.width() + seg_w) * t - seg_w;
                 let seg = egui::Rect::from_min_max(egui::pos2(x0.max(bar.left()), bar.top()), egui::pos2((x0 + seg_w).min(bar.right()), bar.bottom()));
                 ui.painter().rect_filled(seg, 2.0, pal.accent);
                 ui.allocate_space(vec2(r.width(), 10.0));
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
             }
             settings_row(ui, false, tr.t("folders.auto_sync"), Some(tr.t("folders.auto_sync_hint")), |ui| {
                 if toggle_switch(ui, &mut app.config.auto_sync_library).changed() {

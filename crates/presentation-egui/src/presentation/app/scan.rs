@@ -30,6 +30,19 @@ fn send_request(request: ipc_mod::ScanRequest) {
 /// the way of the first frames.
 pub(crate) const STARTUP_SYNC_DELAY: Duration = Duration::from_secs(3);
 
+/// A quiet (automatic) scan shows the sidebar "Scanning…" row only once it has run this long:
+/// the usual incremental sync finishes sooner, and the row would just flash (and keep the
+/// spinner redrawing) for nothing.
+pub(crate) const QUIET_SCAN_ROW_DELAY: Duration = Duration::from_secs(1);
+
+/// How much longer the sidebar scan row stays hidden: `Some(remaining)` for a quiet scan that
+/// started `elapsed` ago and has not yet run for [`QUIET_SCAN_ROW_DELAY`], else `None` (show it).
+/// A scan this app did not request (`elapsed == None`) shows at once.
+pub(crate) fn quiet_scan_row_delay(quiet: bool, elapsed: Option<Duration>) -> Option<Duration> {
+    let elapsed = elapsed.filter(|_| quiet)?;
+    QUIET_SCAN_ROW_DELAY.checked_sub(elapsed).filter(|d| !d.is_zero())
+}
+
 /// Kind of a scan status line (the server publishes English strings).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScanPhase {
@@ -92,6 +105,7 @@ impl GuiApp {
         // A newer request replaces a running scan (the scan server cancels it first).
         self.startup_sync_at = None;
         self.scan_quiet = quiet;
+        self.scan_started_at = Some(Instant::now());
         self.last_scan_status = Some("Requested scan".to_string());
         self.scanning = true;
         self.save_state();
@@ -356,6 +370,18 @@ mod tests {
         // Removing a path that is not in the chosen list changes nothing.
         app.remove_folder("/nowhere", false);
         assert_eq!(app.scan_targets, ["/music/other".to_string()]);
+    }
+
+    #[test]
+    fn quiet_scans_show_the_sidebar_row_after_a_second() {
+        let ms = Duration::from_millis;
+        assert_eq!(quiet_scan_row_delay(true, Some(ms(0))), Some(ms(1000)));
+        assert_eq!(quiet_scan_row_delay(true, Some(ms(250))), Some(ms(750)));
+        assert_eq!(quiet_scan_row_delay(true, Some(ms(1000))), None);
+        assert_eq!(quiet_scan_row_delay(true, Some(ms(5000))), None);
+        // A scan the user asked for, or one this app did not start, shows at once.
+        assert_eq!(quiet_scan_row_delay(false, Some(ms(0))), None);
+        assert_eq!(quiet_scan_row_delay(true, None), None);
     }
 
     #[test]

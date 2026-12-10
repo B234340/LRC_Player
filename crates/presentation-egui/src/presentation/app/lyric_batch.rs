@@ -41,7 +41,7 @@ use crate::presentation::ui::{
     icons::paint_icon,
     theme,
     views::{settings_row, TrackRow},
-    widgets::{button, dialog, dialog_text, ButtonKind, DialogButton, DialogResult, DialogSpec},
+    widgets::{button, dialog, dialog_text, stepped_spinner_default, ButtonKind, DialogButton, DialogResult, DialogSpec},
     Icon, Page,
 };
 
@@ -776,11 +776,11 @@ pub(crate) fn lyrics_batch_row(app: &mut GuiApp, ui: &mut Ui, tr: Tr) {
             let text = egui::RichText::new(text).color(pal.text_muted);
             let text = if mono { text.monospace() } else { text };
             if spin && !rtl {
-                ui.add(egui::Spinner::new().size(14.0));
+                stepped_spinner_default(ui, 14.0);
             }
             ui.label(text);
             if spin && rtl {
-                ui.add(egui::Spinner::new().size(14.0));
+                stepped_spinner_default(ui, 14.0);
             }
         };
         match progress {

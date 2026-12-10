@@ -89,8 +89,10 @@ struct Stage {
     label: &'static str,
     detail: String,
     active: bool,
-    /// Warning color for the detail (limiter engaged).
+    /// Warning color for the detail (limiter engaged, shallow physical format).
     warn: bool,
+    /// Hover text for the detail.
+    hint: Option<&'static str>,
 }
 
 fn stages(s: &SignalPath, tr: Tr) -> Vec<Stage> {
@@ -104,7 +106,7 @@ fn stages(s: &SignalPath, tr: Tr) -> Vec<Stage> {
     if s.source_channels > 0 {
         src.push(format!("{} ch", s.source_channels));
     }
-    v.push(Stage { label: tr.t("signal.source"), detail: src.join(" · "), active: true, warn: false });
+    v.push(Stage { label: tr.t("signal.source"), detail: src.join(" · "), active: true, warn: false, hint: None });
     // resampling / channel mapping
     let mut conv = Vec::new();
     if s.resampled {
@@ -124,6 +126,7 @@ fn stages(s: &SignalPath, tr: Tr) -> Vec<Stage> {
         detail: if resampling { conv.join(" · ") } else { tr.t("signal.none").to_string() },
         active: resampling,
         warn: false,
+        hint: None,
     });
     // normalization
     let norm_active = s.normalization_db.abs() >= 0.05;
@@ -138,18 +141,18 @@ fn stages(s: &SignalPath, tr: Tr) -> Vec<Stage> {
         (false, Some(src)) => format!("0 dB ({src})"),
         (false, None) => tr.t("signal.norm_none").to_string(),
     };
-    v.push(Stage { label: tr.t("signal.normalization"), detail: norm_detail, active: norm_active, warn: false });
+    v.push(Stage { label: tr.t("signal.normalization"), detail: norm_detail, active: norm_active, warn: false, hint: None });
     let onoff = |on: bool| if on { tr.t("signal.on").to_string() } else { off.clone() };
-    v.push(Stage { label: tr.t("signal.eq"), detail: onoff(s.eq), active: s.eq, warn: false });
-    v.push(Stage { label: tr.t("signal.peq"), detail: onoff(s.parametric_eq), active: s.parametric_eq, warn: false });
+    v.push(Stage { label: tr.t("signal.eq"), detail: onoff(s.eq), active: s.eq, warn: false, hint: None });
+    v.push(Stage { label: tr.t("signal.peq"), detail: onoff(s.parametric_eq), active: s.parametric_eq, warn: false, hint: None });
     let xf = s.crossfeed.map(|l| match l {
         CrossfeedLevel::Weak => tr.t("crossfeed.weak"),
         CrossfeedLevel::Medium => tr.t("crossfeed.medium"),
         CrossfeedLevel::Strong => tr.t("crossfeed.strong"),
     });
-    v.push(Stage { label: tr.t("signal.crossfeed"), detail: xf.map(str::to_string).unwrap_or_else(|| off.clone()), active: xf.is_some(), warn: false });
+    v.push(Stage { label: tr.t("signal.crossfeed"), detail: xf.map(str::to_string).unwrap_or_else(|| off.clone()), active: xf.is_some(), warn: false, hint: None });
     let hr = s.headroom_db.abs() >= 0.05;
-    v.push(Stage { label: tr.t("signal.headroom"), detail: if hr { db_text(s.headroom_db) } else { "0 dB".into() }, active: hr, warn: false });
+    v.push(Stage { label: tr.t("signal.headroom"), detail: if hr { db_text(s.headroom_db) } else { "0 dB".into() }, active: hr, warn: false, hint: None });
     let vol_detail = if s.volume <= 0.0 {
         tr.t("signal.muted").to_string()
     } else if s.volume_active {
@@ -158,17 +161,55 @@ fn stages(s: &SignalPath, tr: Tr) -> Vec<Stage> {
         "0 dB".into()
     };
     let vol_detail = if s.limiter_engaged { format!("{vol_detail} · {}", tr.t("signal.limiter")) } else { vol_detail };
-    v.push(Stage { label: tr.t("signal.volume"), detail: vol_detail, active: s.volume_active || s.limiter_engaged, warn: s.limiter_engaged });
+    v.push(Stage { label: tr.t("signal.volume"), detail: vol_detail, active: s.volume_active || s.limiter_engaged, warn: s.limiter_engaged, hint: None });
     // output
     let o = &s.output;
-    let mut out = vec![rate_text(o.sample_rate), o.sample_format.clone(), format!("{} ch", o.channels)];
-    out.push(if o.exclusive { tr.t("signal.exclusive").to_string() } else { tr.t("signal.shared").to_string() });
+    // macOS: the system converts our stream to a shallow physical format (Audio MIDI Setup).
+    let shallow = o.physical_bits.filter(|b| *b <= 16);
+    let format = match shallow {
+        Some(b) => format!("{} → I{b} ({})", o.sample_format, tr.t("signal.physical")),
+        None => o.sample_format.clone(),
+    };
+    let mut out = vec![rate_text(o.sample_rate), format, format!("{} ch", o.channels)];
+    let raw = !o.exclusive && o.system_effects_bypassed;
+    out.push(
+        if o.exclusive {
+            tr.t("signal.exclusive")
+        } else if raw {
+            tr.t("signal.shared_raw")
+        } else {
+            tr.t("signal.shared")
+        }
+        .to_string(),
+    );
     // Dither is armed for the format but only runs while the sound is processed.
     if o.dither && !s.bit_perfect {
         out.push(tr.t("signal.dither").to_string());
     }
-    v.push(Stage { label: tr.t("signal.output"), detail: out.join(" · "), active: true, warn: false });
+    if let Some(ms) = latency_ms(o) {
+        out.push(tr.f("signal.latency", &[&format!("{ms:.0}")]));
+    }
+    // Warn (and point to the settings) only when the device has a deeper format to use.
+    let physical_hint = if o.physical_raisable { "signal.physical_hint" } else { "signal.physical_hint_native" };
+    v.push(Stage {
+        label: tr.t("signal.output"),
+        detail: out.join(" · "),
+        active: true,
+        warn: shallow.is_some() && o.physical_raisable,
+        hint: shallow.map(|_| tr.t(physical_hint)).or_else(|| raw.then(|| tr.t("signal.shared_raw_hint"))),
+    });
     v
+}
+
+/// Presentation latency of the output in ms, when it is worth showing (> 5 ms, e.g.
+/// Bluetooth/AirPlay; wired outputs are well below a millisecond).
+fn latency_ms(o: &lrc_player_application::infrastructure::audio::engine::DeviceInfo) -> Option<f64> {
+    let frames = o.presentation_latency_frames?;
+    if o.sample_rate == 0 {
+        return None;
+    }
+    let ms = frames as f64 * 1000.0 / o.sample_rate as f64;
+    (ms > 5.0).then_some(ms)
 }
 
 /// Pill with the badge text.
@@ -217,7 +258,10 @@ pub fn signal_path_view(ui: &mut Ui, signal: Option<&SignalPath>, tr: Tr) {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.add(egui::Label::new(RichText::new(st.label).size(12.5).color(fg)).wrap());
-                    ui.add(egui::Label::new(RichText::new(&st.detail).size(11.5).color(detail_fg)).wrap());
+                    let r = ui.add(egui::Label::new(RichText::new(&st.detail).size(11.5).color(detail_fg)).wrap());
+                    if let Some(h) = st.hint {
+                        r.on_hover_text(h);
+                    }
                 });
             } else {
                 ui.allocate_ui_with_layout(vec2(label_w, 18.0), Layout::left_to_right(Align::Center), |ui| {
@@ -225,7 +269,10 @@ pub fn signal_path_view(ui: &mut Ui, signal: Option<&SignalPath>, tr: Tr) {
                     ui.add(egui::Label::new(RichText::new(st.label).size(12.5).color(fg)).truncate());
                 });
                 ui.allocate_ui_with_layout(vec2((rest - label_w).max(40.0), 18.0), Layout::left_to_right(Align::Center), |ui| {
-                    ui.add(egui::Label::new(RichText::new(&st.detail).size(12.0).color(detail_fg)).wrap());
+                    let r = ui.add(egui::Label::new(RichText::new(&st.detail).size(12.0).color(detail_fg)).wrap());
+                    if let Some(h) = st.hint {
+                        r.on_hover_text(h);
+                    }
                 });
             }
         });
@@ -302,5 +349,60 @@ mod tests {
         let st = stages(&s, tr);
         assert_eq!(st[5].detail, tr.t("crossfeed.strong"));
         assert!(st[7].warn);
+    }
+
+    #[test]
+    fn output_row_shows_shallow_physical_format_and_latency() {
+        let tr = Tr::EN;
+        let mut s = sample(true, false);
+        s.output.sample_format = "F32".into();
+        let out = |s: &SignalPath| stages(s, tr).pop().unwrap();
+        // Float or deep physical formats and wired latency: nothing extra.
+        s.output.presentation_latency_frames = Some(28);
+        for phys in [None, Some(24), Some(32)] {
+            s.output.physical_bits = phys;
+            let o = out(&s);
+            assert_eq!(o.detail, "44.1 kHz · F32 · 2 ch · Shared", "{phys:?}");
+            assert!(!o.warn && o.hint.is_none());
+        }
+        // A 16-bit DAC (Audio MIDI Setup) and Bluetooth-size latency.
+        s.output.physical_bits = Some(16);
+        s.output.physical_raisable = true;
+        s.output.presentation_latency_frames = Some(8_820);
+        let o = out(&s);
+        assert_eq!(o.detail, "44.1 kHz · F32 → I16 (Audio MIDI Setup) · 2 ch · Shared · latency 200 ms");
+        assert!(o.warn);
+        assert_eq!(o.hint, Some(tr.t("signal.physical_hint")));
+        // A 16-bit-only DAC: nothing to switch on, so no warning and no such advice.
+        s.output.physical_raisable = false;
+        let o = out(&s);
+        assert!(o.detail.contains("F32 → I16"));
+        assert!(!o.warn);
+        assert_eq!(o.hint, Some(tr.t("signal.physical_hint_native")));
+        s.output.physical_raisable = true;
+        // Exactly 5 ms is not shown; above it is.
+        s.output.presentation_latency_frames = Some(220);
+        assert!(!out(&s).detail.contains("latency"));
+        s.output.presentation_latency_frames = Some(221);
+        assert!(out(&s).detail.ends_with("latency 5 ms"));
+        assert_eq!(latency_ms(&DeviceInfo { presentation_latency_frames: Some(10), ..Default::default() }), None);
+    }
+
+    #[test]
+    fn raw_shared_output_is_labelled_but_never_bit_perfect() {
+        let tr = Tr::EN;
+        let mut s = sample(true, false);
+        s.output.sample_format = "F32".into();
+        s.output.system_effects_bypassed = true;
+        let o = stages(&s, tr).pop().unwrap();
+        assert_eq!(o.detail, "44.1 kHz · F32 · 2 ch · Shared – system effects bypassed (Raw)");
+        assert_eq!(o.hint, Some(tr.t("signal.shared_raw_hint")));
+        // The badge rule is unchanged: shared (Raw or not) is never bit-perfect.
+        assert_eq!(quality_badge(&s), QualityBadge::Untouched);
+        // Exclusive ignores the flag.
+        s.output.exclusive = true;
+        let o = stages(&s, tr).pop().unwrap();
+        assert!(o.detail.ends_with("· Exclusive"), "{}", o.detail);
+        assert_eq!(o.hint, None);
     }
 }

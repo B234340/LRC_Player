@@ -1,7 +1,8 @@
-//! Small realtime-safe DSP building blocks: RBJ-cookbook biquads, the graphic EQ, the filter
-//! chain run by the renderer (graphic EQ -> parametric EQ -> crossfeed -> auto headroom), the
-//! output limiter and helpers for dB/linear conversion. Everything here is
-//! `Copy`/allocation-free so it can be handed to the audio callback through a lock-free queue.
+//! Small realtime-safe DSP building blocks: biquads (RBJ cookbook, plus a magnitude-matched
+//! peak for the graphic EQ) with f64 coefficients and state, the graphic EQ, the filter chain
+//! run by the renderer (graphic EQ -> parametric EQ -> crossfeed -> auto headroom), the output
+//! clamp and helpers for dB/linear conversion. Everything here is `Copy`/allocation-free so it
+//! can be handed to the audio callback through a lock-free queue.
 
 use super::crossfeed::{CrossfeedCoeffs, CrossfeedState};
 use super::peq::{FilterKind, ParametricEq, PeqCoeffs, PeqSide, PeqState};
@@ -22,7 +23,7 @@ const EQ_Q: f64 = 1.41;
 
 /// Tiny offset added to the biquad input so filter states never decay into denormals
 /// (denormal arithmetic can be 10-100x slower on x86 and cause callback overruns).
-pub(crate) const ANTI_DENORMAL: f32 = 1.0e-20;
+pub(crate) const ANTI_DENORMAL: f64 = 1.0e-20;
 
 /// Maximum number of output channels the EQ processes (extra channels pass through unfiltered).
 pub(crate) const EQ_MAX_CHANNELS: usize = 8;
@@ -52,13 +53,17 @@ pub(crate) fn db_to_linear(db: f32) -> f32 {
 }
 
 /// Normalised biquad coefficients (a0 == 1), transposed direct form II.
+///
+/// Coefficients and filter state are f64: with f32, low-frequency filters at high sample rates
+/// (poles very close to z = 1) are several dB off their design and the TDF2 roundoff noise
+/// reaches about -50 dBFS at 192-384 kHz.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct BiquadCoeffs {
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
 }
 
 impl BiquadCoeffs {
@@ -70,10 +75,20 @@ impl BiquadCoeffs {
         a2: 0.0,
     };
 
-    /// RBJ cookbook peaking EQ with the graphic EQ's Q. Returns identity for 0 dB or for a
-    /// centre frequency that cannot be represented at this sample rate.
+    /// Graphic-EQ peaking band with the graphic EQ's Q, magnitude-matched to the analog
+    /// prototype ([`peak_matched`]) so a band sounds the same at every sample rate (the RBJ
+    /// bilinear design cramps towards Nyquist: the 16 kHz band is several dB narrower at
+    /// 44.1/48 kHz than at 96 kHz+). Returns identity for 0 dB or for a centre frequency that
+    /// cannot be represented at this sample rate.
     pub(crate) fn peaking(sample_rate: u32, freq_hz: f32, gain_db: f32) -> Self {
-        Self::design(FilterKind::Peak, sample_rate, freq_hz, gain_db, EQ_Q as f32)
+        Self::design_with(
+            FilterKind::Peak,
+            sample_rate,
+            freq_hz,
+            gain_db,
+            EQ_Q as f32,
+            true,
+        )
     }
 
     /// RBJ cookbook biquad (computed in f64). Peaks and shelves at ~0 dB are identity; centre
@@ -85,6 +100,19 @@ impl BiquadCoeffs {
         freq_hz: f32,
         gain_db: f32,
         q: f32,
+    ) -> Self {
+        Self::design_with(kind, sample_rate, freq_hz, gain_db, q, false)
+    }
+
+    /// [`BiquadCoeffs::design`]; with `matched_peak` a [`FilterKind::Peak`] uses
+    /// [`peak_matched`] instead of the RBJ bilinear design (RBJ if that is not finite).
+    fn design_with(
+        kind: FilterKind,
+        sample_rate: u32,
+        freq_hz: f32,
+        gain_db: f32,
+        q: f32,
+        matched_peak: bool,
     ) -> Self {
         if sample_rate == 0 || !freq_hz.is_finite() || !gain_db.is_finite() || !q.is_finite() {
             return Self::IDENTITY;
@@ -104,6 +132,12 @@ impl BiquadCoeffs {
         // Keep the centre safely below Nyquist (e.g. the 16 kHz band on a 32 kHz device).
         let f0 = (freq_hz as f64).clamp(1.0, fs * 0.45);
         let q = (q as f64).max(1.0e-3);
+        if matched_peak && kind == FilterKind::Peak {
+            let (b0, b1, b2, a1, a2) = peak_matched(fs, f0, gain_db as f64, q);
+            if [b0, b1, b2, a1, a2].iter().all(|v| v.is_finite()) {
+                return Self { b0, b1, b2, a1, a2 };
+            }
+        }
         let a = 10f64.powf(gain_db as f64 / 40.0);
         let w0 = 2.0 * std::f64::consts::PI * f0 / fs;
         let (sin_w0, cos_w0) = w0.sin_cos();
@@ -157,30 +191,31 @@ impl BiquadCoeffs {
             ),
         };
         Self {
-            b0: (b0 / a0) as f32,
-            b1: (b1 / a0) as f32,
-            b2: (b2 / a0) as f32,
-            a1: (a1 / a0) as f32,
-            a2: (a2 / a0) as f32,
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
         }
     }
 
     /// One transposed-direct-form-II step with state `s`.
     #[inline(always)]
-    pub(crate) fn tick(&self, s: &mut [f32; 2], x: f32) -> f32 {
+    pub(crate) fn tick(&self, s: &mut [f64; 2], x: f64) -> f64 {
         let y = self.b0 * x + s[0];
         s[0] = self.b1 * x - self.a1 * y + s[1];
         s[1] = self.b2 * x - self.a2 * y;
         y
     }
 
-    /// Magnitude response (dB) at `freq_hz` (evaluated from the f32 coefficients actually used).
+    /// Magnitude response (dB) at `freq_hz`, evaluated from the coefficients the filter
+    /// actually runs with.
     pub(crate) fn magnitude_db(&self, freq_hz: f32, sample_rate: u32) -> f32 {
         let w = 2.0 * std::f64::consts::PI * freq_hz as f64 / sample_rate.max(1) as f64;
         let (s1, c1) = w.sin_cos();
         let (s2, c2) = (2.0 * w).sin_cos();
-        let (b0, b1, b2) = (self.b0 as f64, self.b1 as f64, self.b2 as f64);
-        let (a1, a2) = (self.a1 as f64, self.a2 as f64);
+        let (b0, b1, b2) = (self.b0, self.b1, self.b2);
+        let (a1, a2) = (self.a1, self.a2);
         // H(e^jw) = (b0 + b1 e^-jw + b2 e^-2jw) / (1 + a1 e^-jw + a2 e^-2jw)
         let nr = b0 + b1 * c1 + b2 * c2;
         let ni = -(b1 * s1 + b2 * s2);
@@ -190,6 +225,41 @@ impl BiquadCoeffs {
         let den = (dr * dr + di * di).max(1.0e-300);
         (10.0 * (num / den).max(1.0e-300).log10()) as f32
     }
+}
+
+/// Peaking EQ matched to the analog prototype's magnitude at DC, at `f0` and at Nyquist
+/// (M. Vicanek, "Matched Second Order Digital Filters", 2016), computed in f64. Unlike the RBJ
+/// bilinear design it does not cramp near Nyquist. `q_rbj` is the RBJ (cookbook) Q; it is
+/// mapped to the prototype's pole Q (`q_rbj * 10^(gain/40)`), so the bandwidth equals the RBJ
+/// definition. Returns `(b0, b1, b2, a1, a2)` with `a0 == 1`; the caller falls back to RBJ if
+/// any of them is not finite.
+fn peak_matched(fs: f64, f0: f64, gain_db: f64, q_rbj: f64) -> (f64, f64, f64, f64, f64) {
+    let w0 = 2.0 * std::f64::consts::PI * f0 / fs;
+    let g = 10f64.powf(gain_db / 20.0);
+    // RBJ Q -> prototype Q (pole damping 1 / (2 A Q)).
+    let q = q_rbj * 10f64.powf(gain_db / 40.0);
+    let z = 1.0 / (2.0 * q);
+    let e = (-z * w0).exp();
+    let a1 = if z <= 1.0 {
+        -2.0 * e * ((1.0 - z * z).sqrt() * w0).cos()
+    } else {
+        -2.0 * e * ((z * z - 1.0).sqrt() * w0).cosh()
+    };
+    let a2 = (-2.0 * z * w0).exp();
+    let (aa0, aa1, aa2) = ((1.0 + a1 + a2).powi(2), (1.0 - a1 + a2).powi(2), -4.0 * a2);
+    let p1 = (w0 * 0.5).sin().powi(2);
+    let p0 = 1.0 - p1;
+    let p2 = 4.0 * p0 * p1;
+    let r1 = (aa0 * p0 + aa1 * p1 + aa2 * p2) * g * g;
+    let r2 = (-aa0 + aa1 + 4.0 * (p0 - p1) * aa2) * g * g;
+    let bb0 = aa0;
+    let bb2 = (r1 - r2 * p1 - bb0) / (4.0 * p1 * p1);
+    let bb1 = r2 + bb0 + 4.0 * (p1 - p0) * bb2;
+    let w = 0.5 * (bb0.sqrt() + bb1.max(0.0).sqrt());
+    let b0 = 0.5 * (w + (w * w + bb2).max(0.0).sqrt());
+    let b1 = 0.5 * (bb0.sqrt() - bb1.max(0.0).sqrt());
+    let b2 = -bb2 / (4.0 * b0);
+    (b0, b1, b2, a1, a2)
 }
 
 /// Precomputed EQ (computed off the realtime thread, sent by value).
@@ -254,7 +324,7 @@ fn sanitize_db(v: f32) -> f32 {
 pub(crate) struct EqState {
     coeffs: EqCoeffs,
     /// [channel][band] = (s1, s2)
-    state: [[[f32; 2]; EQ_BANDS]; EQ_MAX_CHANNELS],
+    state: [[[f64; 2]; EQ_BANDS]; EQ_MAX_CHANNELS],
 }
 
 impl EqState {
@@ -265,9 +335,23 @@ impl EqState {
         }
     }
 
+    /// Switches coefficients. Bands keep their state across a coefficient change (the
+    /// renderer crossfades it), but a band that was off starts from a clean state: its memory
+    /// is from whenever it was last on, and would ring out as a low-frequency thump.
     pub(crate) fn set(&mut self, coeffs: EqCoeffs) {
         if !self.coeffs.active && coeffs.active {
             self.reset();
+        }
+        let on = coeffs.band_mask & !self.coeffs.band_mask;
+        if on != 0 {
+            for st in self.state.iter_mut() {
+                let mut m = on;
+                while m != 0 {
+                    let i = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    st[i] = [0.0; 2];
+                }
+            }
         }
         self.coeffs = coeffs;
     }
@@ -283,7 +367,7 @@ impl EqState {
 
     /// Filters one sample of channel `ch` (preamp NOT applied here).
     #[inline]
-    pub(crate) fn process(&mut self, ch: usize, x: f32) -> f32 {
+    pub(crate) fn process(&mut self, ch: usize, x: f64) -> f64 {
         if ch >= EQ_MAX_CHANNELS || self.coeffs.band_mask == 0 {
             return x;
         }
@@ -299,32 +383,10 @@ impl EqState {
     }
 }
 
-/// Soft-knee limiter threshold used when the EQ (which can boost) is active.
-const SOFT_KNEE: f32 = 0.9;
-
-/// Smooth saturation above [`SOFT_KNEE`]; identity below it. Output is bounded to ±1.
-#[inline]
-pub(crate) fn soft_limit(x: f32) -> f32 {
-    let a = x.abs();
-    if a <= SOFT_KNEE {
-        x
-    } else {
-        let room = 1.0 - SOFT_KNEE;
-        let y = SOFT_KNEE + room * ((a - SOFT_KNEE) / room).tanh();
-        y.copysign(x)
-    }
-}
-
 /// Hard clamp to the legal range (identity inside ±1, so pass-through stays bit-exact).
 #[inline]
 pub(crate) fn hard_limit(x: f32) -> f32 {
     x.clamp(-1.0, 1.0)
-}
-
-/// Soft-knee threshold: samples whose magnitude exceeds it were changed by the limiter.
-#[inline]
-pub(crate) fn soft_limit_engaged(x: f32) -> bool {
-    x.abs() > SOFT_KNEE
 }
 
 // ----- filter chain ---------------------------------------------------------------------------
@@ -381,18 +443,26 @@ impl ChainState {
         }
     }
 
-    /// Switches coefficients; filters that were idle start from a clean state.
+    /// Switches coefficients; filters that were idle start from a clean state, and parametric
+    /// filters keep the state of the filter they were before the edit (see
+    /// [`PeqState::remap`]).
     pub(crate) fn set(&mut self, c: ChainCoeffs) {
         self.eq.set(c.eq);
-        if !self.c.peq.has_filters() && c.peq.has_filters() {
-            self.peq.reset();
-        }
+        self.peq.remap(&self.c.peq, &c.peq);
         if !self.c.xfeed.active && c.xfeed.active {
             self.xf.reset();
         }
         self.c = c;
         self.active = c.active();
         self.gain = [0, 1].map(|i| c.eq.preamp * c.peq.sets[i].preamp * c.headroom);
+    }
+
+    /// Clears every filter memory (the input before this point counts as silence), keeping
+    /// the coefficients.
+    pub(crate) fn clear_state(&mut self) {
+        self.eq.reset();
+        self.peq.reset();
+        self.xf.reset();
     }
 
     #[inline]
@@ -412,14 +482,17 @@ impl ChainState {
         let peq_on = self.c.peq.has_filters();
         for (ch, s) in frame.iter_mut().enumerate() {
             let g = self.gain[usize::from(ch == 1)];
-            let mut y = *s;
+            let mut y = *s as f64;
             if eq_on {
                 y = self.eq.process(ch, y);
             }
             if peq_on {
                 y = self.peq.process(&self.c.peq, ch, y);
             }
-            *s = y * g;
+            // One rounding to f32 at the end. Without filters `y` is the input exactly and
+            // `(x * g as f64) as f32 == x * g` (the f64 product of two f32 values is exact), so a
+            // gain-only chain stays bit-identical.
+            *s = (y * g as f64) as f32;
         }
         if self.c.xfeed.active {
             if let [l, r] = frame {
@@ -457,7 +530,7 @@ pub(crate) fn max_boost_db(
         .enumerate()
         .filter(|(i, _)| eqc.band_mask & (1 << i) != 0)
         .map(|(_, b)| *b)
-        .chain(set.used().iter().copied())
+        .chain(set.used().copied())
         .collect();
     if filters.is_empty() || sample_rate == 0 {
         return 0.0;
@@ -541,7 +614,7 @@ pub fn combined_response_db(
         .enumerate()
         .filter(|(i, _)| eqc.active && eqc.band_mask & (1 << i) != 0)
         .map(|(_, b)| *b)
-        .chain(set.used().iter().copied())
+        .chain(set.used().copied())
         .collect();
     let pre = |active: bool, lin: f32| if active { 20.0 * lin.log10() } else { 0.0 };
     let preamps = pre(eqc.active, eqc.preamp) + pre(peqc.active, set.preamp);
@@ -592,7 +665,7 @@ mod tests {
         let mut peak = 0.0f32;
         for n in 0..fs as usize {
             let x = 0.25 * (2.0 * std::f32::consts::PI * 1000.0 * n as f32 / fs as f32).sin();
-            let y = st.process(0, x);
+            let y = st.process(0, x as f64) as f32;
             if n > fs as usize / 2 {
                 peak = peak.max(y.abs());
             }
@@ -725,14 +798,382 @@ mod tests {
         assert!((frame[2] - frame[0]).abs() < 1e-9, "channel 2 uses the left set");
     }
 
+    use super::super::peq::PeqFilter;
+
+    /// Amplitude of the `freq` component of `y` (least-squares projection onto sin/cos; `y`
+    /// should span a whole number of periods).
+    fn amplitude(y: &[f64], freq: f64, fs: f64, start: usize) -> f64 {
+        let (mut s, mut c) = (0.0, 0.0);
+        for (i, v) in y.iter().enumerate() {
+            let ph = 2.0 * std::f64::consts::PI * freq * (start + i) as f64 / fs;
+            s += v * ph.sin();
+            c += v * ph.cos();
+        }
+        2.0 * (s * s + c * c).sqrt() / y.len() as f64
+    }
+
+    fn pk(freq_hz: f32, gain_db: f32, q: f32) -> PeqFilter {
+        PeqFilter {
+            kind: FilterKind::Peak,
+            freq_hz,
+            gain_db,
+            q,
+        }
+    }
+
+    fn peq_of(filters: Vec<PeqFilter>) -> ParametricEq {
+        ParametricEq {
+            enabled: true,
+            filters,
+            ..Default::default()
+        }
+    }
+
+    /// With f32 coefficients and state a 20 Hz Q4 peak measured +6.3 dB at 192 kHz and
+    /// +11.1 dB at 384 kHz.
     #[test]
-    fn soft_limit_is_bounded_and_continuous() {
-        assert_eq!(soft_limit(0.5), 0.5);
-        assert!(soft_limit(10.0) <= 1.0);
-        assert!(soft_limit(-10.0) >= -1.0);
-        let below = soft_limit(SOFT_KNEE - 1e-6);
-        let above = soft_limit(SOFT_KNEE + 1e-6);
-        assert!((above - below).abs() < 1e-4);
+    fn low_frequency_peq_peak_is_accurate_at_high_rates() {
+        for fs in [192_000u32, 384_000] {
+            let c = PeqCoeffs::from_settings(&peq_of(vec![pk(20.0, 6.0, 4.0)]), fs);
+            let mut st = PeqState::new();
+            let total = fs as usize * 6;
+            // Measure the last 4 s (80 whole periods).
+            let start = total - fs as usize * 4;
+            let mut y = Vec::with_capacity(total - start);
+            for n in 0..total {
+                let x = 0.1 * (2.0 * std::f64::consts::PI * 20.0 * n as f64 / fs as f64).sin();
+                let v = st.process(&c, 0, x);
+                if n >= start {
+                    y.push(v);
+                }
+            }
+            let g = 20.0 * (amplitude(&y, 20.0, fs as f64, start) / 0.1).log10();
+            assert!((g - 6.0).abs() < 0.05, "{fs} Hz: {g} dB");
+        }
+    }
+
+    /// The graphic EQ's 31 Hz band at 384 kHz (about 2.2 dB off with f32 coefficients).
+    #[test]
+    fn graphic_eq_low_band_is_accurate_at_384k() {
+        let fs = 384_000u32;
+        let mut eq = EqSettings {
+            enabled: true,
+            ..Default::default()
+        };
+        eq.bands_db[0] = 12.0;
+        let mut st = EqState::new();
+        st.set(EqCoeffs::from_settings(&eq, fs));
+        let f = 31.0;
+        let total = fs as usize * 4;
+        // 62 whole periods of 31 Hz after 2 s of settling.
+        let start = fs as usize * 2;
+        let len = (62.0 * fs as f64 / f) as usize;
+        let mut y = Vec::with_capacity(len);
+        for n in 0..total {
+            let x = 0.1 * (2.0 * std::f64::consts::PI * f * n as f64 / fs as f64).sin();
+            let v = st.process(0, x);
+            if n >= start && y.len() < len {
+                y.push(v);
+            }
+        }
+        let g = 20.0 * (amplitude(&y, f, fs as f64, start) / 0.1).log10();
+        assert!((g - 12.0).abs() < 0.05, "{g} dB");
+    }
+
+    /// The production chain (f64 TDF2, f32 in/out) against an f64 direct-form-I reference with
+    /// the same coefficients: the only error left is the final rounding to f32.
+    #[test]
+    fn chain_roundoff_is_below_minus_120_dbfs_at_192k() {
+        let fs = 192_000u32;
+        let mut eq = EqSettings {
+            enabled: true,
+            preamp_db: -2.0,
+            ..Default::default()
+        };
+        eq.bands_db[0] = 6.0;
+        eq.bands_db[1] = -3.0;
+        eq.bands_db[5] = 2.0;
+        let peq = ParametricEq {
+            preamp_db: -3.0,
+            ..peq_of(vec![
+                pk(20.0, 6.0, 4.0),
+                PeqFilter {
+                    kind: FilterKind::LowShelf,
+                    freq_hz: 105.0,
+                    gain_db: 4.0,
+                    q: 0.7,
+                },
+                pk(1000.0, -4.0, 2.0),
+                PeqFilter {
+                    kind: FilterKind::HighPass,
+                    freq_hz: 15.0,
+                    gain_db: 0.0,
+                    q: 0.7,
+                },
+            ])
+        };
+        let c = ChainCoeffs {
+            eq: EqCoeffs::from_settings(&eq, fs),
+            peq: PeqCoeffs::from_settings(&peq, fs),
+            ..ChainCoeffs::BYPASS
+        };
+        let mut st = ChainState::new();
+        st.set(c);
+        let filters: Vec<BiquadCoeffs> = (0..EQ_BANDS)
+            .filter(|i| c.eq.band_mask & (1 << i) != 0)
+            .map(|i| c.eq.bands[i])
+            .chain(c.peq.sets[0].used().copied())
+            .collect();
+        assert_eq!(filters.len(), 7);
+        let gain = c.eq.preamp as f64 * c.peq.sets[0].preamp as f64;
+        // Direct form I state: (x1, x2, y1, y2) per filter.
+        let mut df1 = vec![[0.0f64; 4]; filters.len()];
+        let mut max_err = 0.0f64;
+        for n in 0..fs as usize {
+            let t = n as f64 / fs as f64;
+            // -12 dBFS peak: 40 Hz + 1 kHz.
+            let x = (0.125 * (2.0 * std::f64::consts::PI * 40.0 * t).sin()
+                + 0.125 * (2.0 * std::f64::consts::PI * 1000.0 * t).sin())
+                as f32;
+            let mut frame = [x];
+            st.process_frame(&mut frame);
+            let mut y = x as f64;
+            for (b, s) in filters.iter().zip(df1.iter_mut()) {
+                let out = b.b0 * y + b.b1 * s[0] + b.b2 * s[1] - b.a1 * s[2] - b.a2 * s[3];
+                *s = [y, s[0], out, s[2]];
+                y = out;
+            }
+            max_err = max_err.max((frame[0] as f64 - y * gain).abs());
+        }
+        let db = 20.0 * max_err.max(1e-300).log10();
+        assert!(db < -120.0, "error {db} dBFS");
+    }
+
+    /// Roots' largest magnitude of z^2 + a1 z + a2.
+    fn pole_radius(a1: f64, a2: f64) -> f64 {
+        let disc = a1 * a1 - 4.0 * a2;
+        if disc < 0.0 {
+            a2.sqrt()
+        } else {
+            let r = disc.sqrt();
+            ((-a1 + r) * 0.5).abs().max(((-a1 - r) * 0.5).abs())
+        }
+    }
+
+    #[test]
+    fn matched_peak_hits_its_gain_and_is_stable() {
+        let mut worst = (0.0f64, String::new());
+        for fs in [44_100.0f64, 48_000.0, 96_000.0, 192_000.0, 384_000.0] {
+            let mut f0 = 20.0f64;
+            while f0 <= 0.45 * fs {
+                for gain in [-30.0f64, -12.0, -6.0, -1.0, -0.1, 0.1, 1.0, 6.0, 12.0, 30.0] {
+                    for q in [0.025f64, 0.1, 0.5, 0.7, 1.41, 4.0, 10.0, 40.0] {
+                        let (b0, b1, b2, a1, a2) = peak_matched(fs, f0, gain, q);
+                        let ctx = format!("fs {fs} f0 {f0:.1} gain {gain} q {q}");
+                        assert!(
+                            [b0, b1, b2, a1, a2].iter().all(|v| v.is_finite()),
+                            "{ctx}"
+                        );
+                        assert!(pole_radius(a1, a2) < 1.0, "unstable: {ctx}");
+                        let b = BiquadCoeffs { b0, b1, b2, a1, a2 };
+                        let err = (b.magnitude_db(f0 as f32, fs as u32) as f64 - gain).abs();
+                        // Unity at DC (no level shift outside the band).
+                        let dc = 20.0 * ((b0 + b1 + b2) / (1.0 + a1 + a2)).abs().log10();
+                        assert!(dc.abs() < 1e-6, "DC {dc} dB: {ctx}");
+                        // Far below Nyquist RBJ is accurate: same bandwidth (the Q mapping).
+                        if f0 * 2.0 < fs / 20.0 && q >= 0.5 {
+                            let r = BiquadCoeffs::design(
+                                FilterKind::Peak,
+                                fs as u32,
+                                f0 as f32,
+                                gain as f32,
+                                q as f32,
+                            );
+                            for f in [f0 * 0.5, f0 * 2.0] {
+                                let (f, fsu) = (f as f32, fs as u32);
+                                let d = b.magnitude_db(f, fsu) - r.magnitude_db(f, fsu);
+                                assert!(d.abs() < 0.1, "{d} dB off RBJ at {f} Hz: {ctx}");
+                            }
+                        }
+                        if err > worst.0 {
+                            worst = (err, ctx);
+                        }
+                    }
+                }
+                f0 *= 1.5;
+            }
+            // And exactly at the 0.45 fs clamp.
+            let (b0, b1, b2, a1, a2) = peak_matched(fs, 0.45 * fs, 6.0, 1.41);
+            let b = BiquadCoeffs { b0, b1, b2, a1, a2 };
+            assert!((b.magnitude_db((0.45 * fs) as f32, fs as u32) - 6.0).abs() < 0.01);
+        }
+        assert!(worst.0 < 0.01, "worst error {} dB at {}", worst.0, worst.1);
+    }
+
+    /// The graphic EQ's 16 kHz band has the same shape at every rate (with RBJ the 18-20 kHz
+    /// response differed by ~3 dB between 44.1 and 192 kHz).
+    #[test]
+    fn graphic_eq_top_band_is_rate_independent() {
+        let mut eq = EqSettings {
+            enabled: true,
+            ..Default::default()
+        };
+        eq.bands_db[9] = 6.0;
+        for f in [12_000.0f32, 14_000.0, 16_000.0, 18_000.0, 20_000.0] {
+            let r: Vec<f32> = [44_100u32, 48_000, 96_000, 192_000]
+                .iter()
+                .map(|&fs| EqCoeffs::from_settings(&eq, fs).bands[9].magnitude_db(f, fs))
+                .collect();
+            let spread = r.iter().fold(f32::MIN, |a, &b| a.max(b))
+                - r.iter().fold(f32::MAX, |a, &b| a.min(b));
+            assert!(spread < 0.5, "{f} Hz: {r:?}");
+        }
+        // Still exactly +6 dB at the centre.
+        for fs in [44_100u32, 48_000, 96_000, 192_000] {
+            let b = EqCoeffs::from_settings(&eq, fs).bands[9];
+            assert!((b.magnitude_db(16_000.0, fs) - 6.0).abs() < 0.01, "{fs}");
+        }
+    }
+
+    /// The parametric EQ keeps its RBJ design (APO/AutoEq presets are defined with it).
+    #[test]
+    fn parametric_peak_stays_rbj() {
+        let fs = 48_000;
+        let b = PeqCoeffs::from_settings(&peq_of(vec![pk(16_000.0, 6.0, 1.41)]), fs).sets[0]
+            .filters[0];
+        assert_eq!(
+            b,
+            BiquadCoeffs::design(FilterKind::Peak, fs, 16_000.0, 6.0, 1.41)
+        );
+        assert_ne!(b, BiquadCoeffs::peaking(fs, 16_000.0, 6.0));
+    }
+
+    #[test]
+    fn flat_peq_filters_with_zero_preamp_stay_bypassed() {
+        let flat = peq_of(vec![pk(100.0, 0.0, 1.0), pk(1000.0, 0.0, 4.0)]);
+        let c = PeqCoeffs::from_settings(&flat, 48_000);
+        assert!(!c.active);
+        assert!(!c.has_filters());
+        assert!(!ChainCoeffs {
+            peq: c,
+            ..ChainCoeffs::BYPASS
+        }
+        .active());
+    }
+
+    /// Plays `steps` in turn, each for `secs` (the first from t = 0), switching like the
+    /// renderer does (20 ms linear crossfade between the old chain with its state and the new
+    /// one), and returns the largest deviation, from `skip_ms` after the last switch on, from
+    /// a chain that ran the last step from the start. Input: 0.3 sin 50 Hz + 0.2 sin 1 kHz,
+    /// stereo, 48 kHz.
+    fn switch_deviation(steps: &[ChainCoeffs], secs: f64, skip_ms: usize) -> f32 {
+        let fs = 48_000usize;
+        let input = |n: usize| {
+            let t = n as f64 / fs as f64;
+            (0.3 * (2.0 * std::f64::consts::PI * 50.0 * t).sin()
+                + 0.2 * (2.0 * std::f64::consts::PI * 1000.0 * t).sin()) as f32
+        };
+        let seg = (secs * fs as f64) as usize;
+        let mut st = ChainState::new();
+        st.set(steps[0]);
+        let mut reference = ChainState::new();
+        reference.set(*steps.last().unwrap());
+        let last_switch = seg * (steps.len() - 1);
+        let xfade = fs / 50;
+        let mut old = ChainState::new();
+        let mut switch_at = 0;
+        let mut max_dev = 0.0f32;
+        for n in 0..seg * steps.len() {
+            let x = input(n);
+            let mut r = [x, x];
+            reference.process_frame(&mut r);
+            if n > 0 && n % seg == 0 {
+                old = st;
+                st.set(steps[n / seg]);
+                switch_at = n;
+            }
+            let mut y = [x, x];
+            st.process_frame(&mut y);
+            let left = (switch_at + xfade).saturating_sub(n);
+            if switch_at > 0 && left > 0 {
+                let a = 1.0 - left as f32 / xfade as f32;
+                let mut yo = [x, x];
+                old.process_frame(&mut yo);
+                for (s, o) in y.iter_mut().zip(yo) {
+                    *s = o + (*s - o) * a;
+                }
+            }
+            if n >= last_switch + fs * skip_ms / 1000 {
+                for (s, r) in y.iter().zip(r) {
+                    max_dev = max_dev.max((s - r).abs());
+                }
+            }
+        }
+        max_dev
+    }
+
+    fn peq_chain(filters: Vec<PeqFilter>) -> ChainCoeffs {
+        ChainCoeffs {
+            peq: PeqCoeffs::from_settings(&peq_of(filters), 48_000),
+            ..ChainCoeffs::BYPASS
+        }
+    }
+
+    /// Setting a filter to 0 dB used to shift the filters after it into its state slot (a
+    /// 20 Hz Q4 peak inheriting a 3 kHz peak's state thumps for hundreds of ms).
+    #[test]
+    fn peq_edit_keeps_each_filter_state() {
+        let a = pk(3000.0, 4.0, 2.0);
+        let b = pk(20.0, 6.0, 4.0);
+        let dev = switch_deviation(
+            &[
+                peq_chain(vec![a, b]),
+                peq_chain(vec![pk(3000.0, 0.0, 2.0), b]),
+            ],
+            0.3,
+            25,
+        );
+        assert!(dev < 1e-3, "edit: deviation {dev}");
+    }
+
+    #[test]
+    fn peq_delete_moves_states_with_their_filters() {
+        let a = pk(3000.0, 4.0, 2.0);
+        let b = pk(20.0, 6.0, 4.0);
+        let c = PeqFilter {
+            kind: FilterKind::LowShelf,
+            freq_hz: 80.0,
+            gain_db: 3.0,
+            q: 0.7,
+        };
+        let dev = switch_deviation(
+            &[peq_chain(vec![a, b, c]), peq_chain(vec![b, c])],
+            0.3,
+            25,
+        );
+        assert!(dev < 1e-3, "delete: deviation {dev}");
+    }
+
+    /// A graphic-EQ band switched off and back on later must not resume with the memory it
+    /// had when it was switched off.
+    #[test]
+    fn graphic_eq_band_reenabled_starts_clean() {
+        let eq_chain = |db: f32| {
+            let mut eq = EqSettings {
+                enabled: true,
+                ..Default::default()
+            };
+            eq.bands_db[1] = db;
+            // Another band keeps the EQ active throughout (no full reset on re-enable).
+            eq.bands_db[7] = -1.0;
+            ChainCoeffs {
+                eq: EqCoeffs::from_settings(&eq, 48_000),
+                ..ChainCoeffs::BYPASS
+            }
+        };
+        let dev = switch_deviation(&[eq_chain(6.0), eq_chain(0.0), eq_chain(0.5)], 2.0, 25);
+        // ~3.6e-4 with a clean start; resuming the stale +6 dB state gives ~5e-3.
+        assert!(dev < 2e-3, "deviation {dev}");
     }
 
     /// Throughput of the full chain (10 bands + 20 PEQ filters + crossfeed, stereo).

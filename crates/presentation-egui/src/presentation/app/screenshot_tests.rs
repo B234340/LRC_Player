@@ -891,6 +891,7 @@ fn processed_chain() -> SignalPath {
             follows_default: true,
             exclusive: false,
             dither: false,
+            ..Default::default()
         },
         eq: true,
         parametric_eq: true,
@@ -924,6 +925,7 @@ fn bit_perfect_chain(exclusive: bool) -> SignalPath {
             follows_default: false,
             exclusive,
             dither: exclusive,
+            ..Default::default()
         },
         eq: false,
         parametric_eq: false,

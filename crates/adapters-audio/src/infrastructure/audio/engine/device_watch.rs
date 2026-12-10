@@ -36,13 +36,18 @@ pub(crate) struct PresentPolicy {
     pub preferred_missing: bool,
     /// Host where device probes are cheap enough to run at the base interval.
     pub cheap_probes: bool,
+    /// Check the open device itself (macOS: its nominal sample rate, which can be changed
+    /// behind our back in Audio MIDI Setup), even when it is the preferred device.
+    pub watch_rate: bool,
 }
 
 impl PresentPolicy {
     /// Interval of the periodic check, or `None` when there is nothing to check.
     pub(crate) fn interval(&self, base: Duration) -> Option<Duration> {
         match (self.follow_default, self.preferred_missing, self.cheap_probes) {
-            (_, _, true) if self.follow_default || self.preferred_missing => Some(base),
+            (_, _, true) if self.follow_default || self.preferred_missing || self.watch_rate => {
+                Some(base)
+            }
             (_, true, false) => Some(base.max(ALSA_PREFERRED_RECHECK)),
             _ => None,
         }
@@ -140,6 +145,7 @@ mod tests {
             follow_default: false,
             preferred_missing: false,
             cheap_probes: true,
+            watch_rate: false,
         }
     }
 
@@ -220,6 +226,7 @@ mod tests {
             follow_default,
             preferred_missing,
             cheap_probes,
+            watch_rate: false,
         };
         // WASAPI/CoreAudio: follow the default device at the base interval.
         assert_eq!(p(true, false, true).interval(base), Some(base));
@@ -234,6 +241,15 @@ mod tests {
             p(true, true, false).interval(base),
             Some(ALSA_PREFERRED_RECHECK)
         );
+        // macOS: the open (preferred) device's nominal rate is watched at the base interval.
+        let rate = |follow_default, preferred_missing, cheap_probes| PresentPolicy {
+            watch_rate: true,
+            ..p(follow_default, preferred_missing, cheap_probes)
+        };
+        assert_eq!(rate(false, false, true).interval(base), Some(base));
+        assert_eq!(rate(true, false, true).interval(base), Some(base));
+        // Never on hosts where probing is expensive (ALSA has no CoreAudio rate anyway).
+        assert_eq!(rate(false, false, false).interval(base), None);
     }
 
     #[test]
