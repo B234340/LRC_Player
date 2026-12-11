@@ -5,7 +5,7 @@ use std::path::Path;
 use crate::presentation::app::artwork_loader::ALBUM_COVER_CANDIDATES;
 use eframe::egui::{self, Ui};
 
-use super::{back_nav, hash_key, loading, tracks_summary};
+use super::{back_nav, hash_key, loading};
 use crate::presentation::app::{shell::playlist_entries, GuiApp};
 use crate::presentation::ui::{
     i18n::Tr,
@@ -135,11 +135,11 @@ fn detail(app: &mut GuiApp, ui: &mut Ui, tr: Tr, key: &str) -> Vec<UiAction> {
         rows_idx.iter().map(|&i| library.rows[i].clone()).collect()
     });
     let cover = app.artwork.album_cover(&album.key, || app.library.album_paths(&album.key, ALBUM_COVER_CANDIDATES));
-    let mut meta = tracks_summary(&app.ui.detail_rows.rows, &tr);
+    let mut meta = app.ui.detail_rows.summary(&tr);
     if let Some(y) = album.year {
         meta = format!("{y} · {meta}");
     }
-    let paths: Vec<std::path::PathBuf> = app.ui.detail_rows.rows.iter().map(|r| r.path.clone()).collect();
+    let rows = &app.ui.detail_rows;
     let link = detail_header(
         ui,
         |ui| {
@@ -154,10 +154,10 @@ fn detail(app: &mut GuiApp, ui: &mut Ui, tr: Tr, key: &str) -> Vec<UiAction> {
                 actions.push(UiAction::PlayAlbum(album.key.clone()));
             }
             if button(ui, ButtonKind::Secondary, Some(Icon::Next), tr.t("menu.play_next")).clicked() {
-                actions.push(UiAction::PlayNext(paths.clone()));
+                actions.push(UiAction::PlayNext(rows.paths()));
             }
             if button(ui, ButtonKind::Secondary, Some(Icon::Queue), tr.t("menu.add_to_queue")).clicked() {
-                actions.push(UiAction::Enqueue(paths.clone()));
+                actions.push(UiAction::Enqueue(rows.paths()));
             }
         },
     );

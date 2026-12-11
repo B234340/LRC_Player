@@ -12,7 +12,9 @@ use std::time::Duration;
 ///
 /// Version 3: the scanner now reads ID3 tags (MP3 tracks were stored without title, artist
 /// or album), so every known file is read once more (see `migrate_data`).
-const SCHEMA_VERSION: i64 = 3;
+/// Version 4: indexes on the tracks' album / artist columns, and one `hashes` row per
+/// (content, algorithm) (duplicates are removed before the unique index is created).
+const SCHEMA_VERSION: i64 = 4;
 
 /// How long `MetaCache::new` keeps retrying when the file is locked by another connection.
 const OPEN_RETRIES: u32 = 80;
@@ -44,6 +46,83 @@ const STATEMENT_CACHE_CAPACITY: usize = 64;
 /// SQLite's default host-parameter limit is 32766 on the bundled build; stay
 /// far below it so a batch lookup works on any build.
 const BATCH_LOOKUP_CHUNK: usize = 500;
+
+const UPSERT_FILE_SQL: &str = "INSERT INTO files (path,norm_path,size,mtime,device,inode,stable_key,parsed_at,status)
+     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+     ON CONFLICT(path) DO UPDATE SET
+       norm_path=excluded.norm_path,
+       size=excluded.size,
+       mtime=excluded.mtime,
+       device=excluded.device,
+       inode=excluded.inode,
+       stable_key=excluded.stable_key,
+       parsed_at=excluded.parsed_at,
+       status=excluded.status";
+
+const UPSERT_TRACK_SQL: &str = "INSERT INTO tracks (content_id,title,artist,album_artist,composer,album,canonical_location_id,created_at)
+     VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+     ON CONFLICT(content_id) DO UPDATE SET
+       title=excluded.title,
+       artist=excluded.artist,
+       album_artist=excluded.album_artist,
+       composer=excluded.composer,
+       album=excluded.album,
+       canonical_location_id=excluded.canonical_location_id,
+       created_at=excluded.created_at";
+
+const UPSERT_LOCATION_SQL: &str = "INSERT INTO locations (content_id,path,device,inode,size,mtime,last_seen,preferred,available)
+     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+     ON CONFLICT(path) DO UPDATE SET
+       content_id=excluded.content_id,
+       device=excluded.device,
+       inode=excluded.inode,
+       size=excluded.size,
+       mtime=excluded.mtime,
+       last_seen=excluded.last_seen,
+       preferred=excluded.preferred,
+       available=excluded.available";
+
+/// One row per (content, algorithm): a rescan replaces the hash instead of adding a row.
+const UPSERT_HASH_SQL: &str = "INSERT INTO hashes (content_id,algo,full_hash,partial_hash,computed_at)
+     VALUES (?1,?2,?3,?4,?5)
+     ON CONFLICT(content_id, algo) DO UPDATE SET
+       full_hash=excluded.full_hash,
+       partial_hash=excluded.partial_hash,
+       computed_at=excluded.computed_at";
+
+const UPSERT_LYRICS_SQL: &str = "INSERT INTO lyrics (content_id, path, size, mtime, last_seen, available)
+     VALUES (?1, ?2, ?3, ?4, ?5, 1)
+     ON CONFLICT(path) DO UPDATE SET
+       content_id = excluded.content_id,
+       size = excluded.size,
+       mtime = excluded.mtime,
+       last_seen = excluded.last_seen,
+       available = excluded.available";
+
+/// Lower-cased file name of a stored path (the whole path when it has none): the sort key of
+/// track lists.
+fn file_name_key(path: &str) -> String {
+    Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path).to_ascii_lowercase()
+}
+
+/// One row a scan writes, for [`MetaCache::apply_scan_batch`]. A track is a `File`, `Track`,
+/// `Location` and `Hash` with the same path / content id; lyrics are one `Lyrics` row.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScanWrite {
+    File { path: String, norm_path: String, size: i64, mtime: i64, stable_key: Option<String>, parsed_at: i64 },
+    Track {
+        content_id: String,
+        title: Option<String>,
+        artist: Option<String>,
+        album_artist: Option<String>,
+        composer: Option<String>,
+        album: Option<String>,
+        created_at: i64,
+    },
+    Location { content_id: String, path: String, size: i64, mtime: i64, last_seen: i64 },
+    Hash { content_id: String, algo: String, partial_hash: Option<String>, computed_at: i64 },
+    Lyrics { content_id: Option<String>, path: String, size: i64, mtime: i64, last_seen: i64 },
+}
 
 /// Display metadata for a track location, as returned by
 /// [`MetaCache::track_metadata_many`]. Missing values are empty strings.
@@ -101,6 +180,12 @@ impl MetaCache {
         conn.pragma_update(None, "synchronous", "NORMAL")
             .context("set synchronous to NORMAL")?;
         conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
+        // Sorts and temporary tables (`sync_after_scan`) in memory, a 16 MiB page cache and a
+        // 64 MiB memory map for reads. Only performance hints: a build or platform that
+        // refuses one (e.g. no mmap) works the same without it.
+        for (name, value) in [("temp_store", "MEMORY"), ("cache_size", "-16384"), ("mmap_size", "67108864")] {
+            let _ = conn.pragma_update(None, name, value);
+        }
 
         let cache = MetaCache {
             conn,
@@ -308,6 +393,19 @@ COMMIT;
 
         self.ensure_track_columns()?;
 
+        // After the columns exist (older databases get album_artist / composer added above).
+        // Duplicate hashes (scans used to append a row per rescan) go before the unique index.
+        self.conn
+            .execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album);
+                 CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist);
+                 CREATE INDEX IF NOT EXISTS idx_tracks_album_artist ON tracks(album_artist);
+                 DELETE FROM hashes WHERE id NOT IN
+                     (SELECT MAX(id) FROM hashes GROUP BY content_id, algo);
+                 CREATE UNIQUE INDEX IF NOT EXISTS idx_hashes_content_algo ON hashes(content_id, algo);",
+            )
+            .context("creating meta cache indexes")?;
+
         Ok(())
     }
 
@@ -363,17 +461,9 @@ COMMIT;
         mtime: i64,
         last_seen: i64,
     ) -> anyhow::Result<()> {
-        self.conn.execute(
-            "INSERT INTO lyrics (content_id, path, size, mtime, last_seen, available)
-             VALUES (?1, ?2, ?3, ?4, ?5, 1)
-             ON CONFLICT(path) DO UPDATE SET
-               content_id = excluded.content_id,
-               size = excluded.size,
-               mtime = excluded.mtime,
-               last_seen = excluded.last_seen,
-               available = excluded.available",
-            params![content_id, path, size, mtime, last_seen],
-        )?;
+        self.conn
+            .prepare_cached(UPSERT_LYRICS_SQL)?
+            .execute(params![content_id, path, size, mtime, last_seen])?;
         Ok(())
     }
 
@@ -446,19 +536,7 @@ COMMIT;
             Err(_) => 0,
         };
 
-        self.conn.execute(
-            "INSERT INTO files (path,norm_path,size,mtime,device,inode,stable_key,parsed_at,status)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
-             ON CONFLICT(path) DO UPDATE SET
-               norm_path=excluded.norm_path,
-               size=excluded.size,
-               mtime=excluded.mtime,
-               device=excluded.device,
-               inode=excluded.inode,
-               stable_key=excluded.stable_key,
-               parsed_at=excluded.parsed_at,
-               status=excluded.status
-            ",
+        self.conn.prepare_cached(UPSERT_FILE_SQL)?.execute(
             params![
                 path,
                 norm_path,
@@ -524,18 +602,7 @@ COMMIT;
         canonical_location_id: Option<i64>,
         created_at: i64,
     ) -> anyhow::Result<()> {
-        self.conn.execute(
-            "INSERT INTO tracks (content_id,title,artist,album_artist,composer,album,canonical_location_id,created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
-             ON CONFLICT(content_id) DO UPDATE SET
-               title=excluded.title,
-               artist=excluded.artist,
-               album_artist=excluded.album_artist,
-               composer=excluded.composer,
-               album=excluded.album,
-               canonical_location_id=excluded.canonical_location_id,
-               created_at=excluded.created_at
-            ",
+        self.conn.prepare_cached(UPSERT_TRACK_SQL)?.execute(
             params![
                 content_id,
                 title,
@@ -601,19 +668,7 @@ COMMIT;
         preferred: bool,
         available: bool,
     ) -> anyhow::Result<()> {
-        self.conn.execute(
-            "INSERT INTO locations (content_id,path,device,inode,size,mtime,last_seen,preferred,available)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
-             ON CONFLICT(path) DO UPDATE SET
-               content_id=excluded.content_id,
-               device=excluded.device,
-               inode=excluded.inode,
-               size=excluded.size,
-               mtime=excluded.mtime,
-               last_seen=excluded.last_seen,
-               preferred=excluded.preferred,
-               available=excluded.available
-            ",
+        self.conn.prepare_cached(UPSERT_LOCATION_SQL)?.execute(
             params![
                 content_id,
                 path,
@@ -678,11 +733,13 @@ COMMIT;
         partial_hash: Option<&str>,
         computed_at: i64,
     ) -> anyhow::Result<()> {
-        self.conn.execute(
-            "INSERT INTO hashes (content_id,algo,full_hash,partial_hash,computed_at)
-             VALUES (?1,?2,?3,?4,?5)",
-            params![content_id, algo, full_hash, partial_hash, computed_at],
-        )?;
+        self.conn.prepare_cached(UPSERT_HASH_SQL)?.execute(params![
+            content_id,
+            algo,
+            full_hash,
+            partial_hash,
+            computed_at
+        ])?;
         Ok(())
     }
 
@@ -720,12 +777,84 @@ COMMIT;
     SELECT content_id,path,device,inode,size,mtime,last_seen,preferred,available FROM locations_staging;
     DELETE FROM locations_staging;
 
-    INSERT INTO hashes (content_id,algo,full_hash,partial_hash,computed_at)
-    SELECT content_id,algo,full_hash,partial_hash,computed_at FROM hashes_staging;
+    INSERT OR REPLACE INTO hashes (content_id,algo,full_hash,partial_hash,computed_at)
+    SELECT content_id,algo,full_hash,partial_hash,computed_at FROM hashes_staging ORDER BY id;
     DELETE FROM hashes_staging;
     "#;
 
         self.in_transaction(sql)
+    }
+
+    /// Writes one batch of scan results straight into the library tables, in one write
+    /// transaction with cached statements (instead of one autocommit per row plus a copy out
+    /// of the staging tables). All or nothing: on an error the batch is rolled back.
+    pub fn apply_scan_batch(&self, batch: &[ScanWrite]) -> anyhow::Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = batch.iter().try_for_each(|w| self.apply_scan_write(w));
+        let result = result.and_then(|()| Ok(self.conn.execute_batch("COMMIT")?));
+        if result.is_err() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+        result
+    }
+
+    fn apply_scan_write(&self, write: &ScanWrite) -> anyhow::Result<()> {
+        match write {
+            ScanWrite::File { path, norm_path, size, mtime, stable_key, parsed_at } => {
+                self.conn.prepare_cached(UPSERT_FILE_SQL)?.execute(params![
+                    path,
+                    norm_path,
+                    size,
+                    mtime,
+                    Option::<i64>::None,
+                    Option::<i64>::None,
+                    stable_key,
+                    parsed_at,
+                    "enumerated"
+                ])?;
+            }
+            ScanWrite::Track { content_id, title, artist, album_artist, composer, album, created_at } => {
+                self.conn.prepare_cached(UPSERT_TRACK_SQL)?.execute(params![
+                    content_id,
+                    title,
+                    artist,
+                    album_artist,
+                    composer,
+                    album,
+                    Option::<i64>::None,
+                    created_at
+                ])?;
+            }
+            ScanWrite::Location { content_id, path, size, mtime, last_seen } => {
+                self.conn.prepare_cached(UPSERT_LOCATION_SQL)?.execute(params![
+                    content_id,
+                    path,
+                    Option::<i64>::None,
+                    Option::<i64>::None,
+                    size,
+                    mtime,
+                    last_seen,
+                    false,
+                    true
+                ])?;
+            }
+            ScanWrite::Hash { content_id, algo, partial_hash, computed_at } => {
+                self.conn.prepare_cached(UPSERT_HASH_SQL)?.execute(params![
+                    content_id,
+                    algo,
+                    Option::<String>::None,
+                    partial_hash,
+                    computed_at
+                ])?;
+            }
+            ScanWrite::Lyrics { content_id, path, size, mtime, last_seen } => {
+                self.conn.prepare_cached(UPSERT_LYRICS_SQL)?.execute(params![content_id, path, size, mtime, last_seen])?;
+            }
+        }
+        Ok(())
     }
 
     /// Runs the statements in `body` as one write transaction. A failing statement (e.g. the
@@ -857,19 +986,7 @@ COMMIT;
     }
 
     fn sort_location_paths(paths: &mut [String]) {
-        paths.sort_by(|a, b| {
-            let a_name = Path::new(a)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(a)
-                .to_ascii_lowercase();
-            let b_name = Path::new(b)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(b)
-                .to_ascii_lowercase();
-            a_name.cmp(&b_name)
-        });
+        paths.sort_by_cached_key(|p| file_name_key(p));
     }
 
     /// Return distinct album names in the library.
@@ -1009,25 +1126,7 @@ COMMIT;
             items.push(row?);
         }
 
-        items.sort_by(|(album_a, path_a), (album_b, path_b)| {
-            let a_key = album_a.to_ascii_lowercase();
-            let b_key = album_b.to_ascii_lowercase();
-            let ord = a_key.cmp(&b_key);
-            if ord != std::cmp::Ordering::Equal {
-                return ord;
-            }
-            let file_a = Path::new(path_a)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(path_a)
-                .to_ascii_lowercase();
-            let file_b = Path::new(path_b)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(path_b)
-                .to_ascii_lowercase();
-            file_a.cmp(&file_b)
-        });
+        items.sort_by_cached_key(|(album, path)| (album.to_ascii_lowercase(), file_name_key(path)));
 
         Ok(items.into_iter().map(|(_, path)| path).collect())
     }
@@ -1189,35 +1288,27 @@ COMMIT;
 
     /// Return playable location paths under the given directory path.
     pub fn library_tracks_by_directory(&self, directory: &str) -> anyhow::Result<Vec<String>> {
-        let mut pattern = directory.to_string();
-        if !pattern.ends_with(MAIN_SEPARATOR) {
-            pattern.push(MAIN_SEPARATOR);
+        // Everything under `directory/` is the half-open range [`directory/`, `directory0`)
+        // (`0` follows `/` and `]` follows `\\`), which the unique index on `locations.path`
+        // answers directly; a `LIKE` pattern scanned every location (and treated `_` / `%` in
+        // folder names as wildcards).
+        let mut lower = directory.to_string();
+        if !lower.ends_with(MAIN_SEPARATOR) {
+            lower.push(MAIN_SEPARATOR);
         }
-        pattern.push('%');
+        let mut upper = lower[..lower.len() - MAIN_SEPARATOR.len_utf8()].to_string();
+        upper.push(char::from(MAIN_SEPARATOR as u8 + 1));
 
         let mut stmt = self.conn.prepare_cached(
-            "SELECT DISTINCT l.path FROM tracks t JOIN locations l ON l.content_id = t.content_id WHERE l.available = 1 AND (l.path = ?1 OR l.path LIKE ?2)",
+            "SELECT DISTINCT l.path FROM tracks t JOIN locations l ON l.content_id = t.content_id
+             WHERE l.available = 1 AND (l.path = ?1 OR (l.path >= ?2 AND l.path < ?3))",
         )?;
-        let rows = stmt.query_map(params![directory, pattern], |row| row.get::<_, String>(0))?;
+        let rows = stmt.query_map(params![directory, lower, upper], |row| row.get::<_, String>(0))?;
         let mut paths = Vec::new();
         for path in rows {
             paths.push(path?);
         }
-
-        paths.sort_by(|a, b| {
-            let a_name = Path::new(a)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(a)
-                .to_ascii_lowercase();
-            let b_name = Path::new(b)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(b)
-                .to_ascii_lowercase();
-            a_name.cmp(&b_name)
-        });
-
+        Self::sort_location_paths(&mut paths);
         Ok(paths)
     }
 
@@ -1508,6 +1599,94 @@ mod tests {
         drop(guard);
         assert_eq!(mem.try_with(|c| c.library_counts().unwrap()), Some((0, 0)));
     }
+
+    fn track_writes(path: &str, title: &str) -> Vec<ScanWrite> {
+        vec![
+            ScanWrite::File { path: path.into(), norm_path: path.into(), size: 10, mtime: 20, stable_key: Some("k".into()), parsed_at: 1 },
+            ScanWrite::Track {
+                content_id: path.into(),
+                title: Some(title.into()),
+                artist: Some("A".into()),
+                album_artist: Some("A".into()),
+                composer: None,
+                album: Some("B".into()),
+                created_at: 1,
+            },
+            ScanWrite::Location { content_id: path.into(), path: path.into(), size: 10, mtime: 20, last_seen: 1 },
+            ScanWrite::Hash { content_id: path.into(), algo: "p".into(), partial_hash: Some("h".into()), computed_at: 1 },
+        ]
+    }
+
+    fn count(cache: &MetaCache, sql: &str) -> i64 {
+        cache.connection().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn scan_batches_upsert_and_rescans_do_not_duplicate_hashes() {
+        let cache = MetaCache::new(":memory:").unwrap();
+        let mut batch = track_writes("/m/a.flac", "one");
+        batch.extend(track_writes("/m/b.flac", "two"));
+        batch.push(ScanWrite::Lyrics { content_id: Some("/m/a.flac".into()), path: "/m/a.lrc".into(), size: 1, mtime: 2, last_seen: 3 });
+        cache.apply_scan_batch(&batch).unwrap();
+        // A rescan of a changed file rewrites its rows.
+        cache.apply_scan_batch(&track_writes("/m/a.flac", "renamed")).unwrap();
+        assert_eq!(cache.library_counts().unwrap(), (1, 2));
+        assert_eq!(count(&cache, "SELECT count(*) FROM hashes"), 2);
+        assert_eq!(count(&cache, "SELECT count(*) FROM files"), 2);
+        assert_eq!(count(&cache, "SELECT count(*) FROM lyrics WHERE content_id = '/m/a.flac'"), 1);
+        let (title, _, _) = cache.track_metadata_by_location("/m/a.flac").unwrap().unwrap();
+        assert_eq!(title, "renamed");
+    }
+
+    #[test]
+    fn a_failing_scan_batch_writes_nothing() {
+        let cache = MetaCache::new(":memory:").unwrap();
+        cache.connection().execute_batch("CREATE TRIGGER no_b BEFORE INSERT ON locations WHEN NEW.path = '/m/b.flac' BEGIN SELECT RAISE(ABORT, 'no'); END;").unwrap();
+        let mut batch = track_writes("/m/a.flac", "one");
+        batch.extend(track_writes("/m/b.flac", "two"));
+        assert!(cache.apply_scan_batch(&batch).is_err());
+        assert_eq!(count(&cache, "SELECT count(*) FROM tracks"), 0);
+        // The connection is usable afterwards (no transaction left open).
+        cache.apply_scan_batch(&track_writes("/m/a.flac", "one")).unwrap();
+        assert_eq!(count(&cache, "SELECT count(*) FROM tracks"), 1);
+    }
+
+    #[test]
+    fn opening_an_older_database_removes_duplicate_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("old.db");
+        {
+            let cache = MetaCache::new(&db).unwrap();
+            let c = cache.connection();
+            c.execute_batch(
+                "DROP INDEX idx_hashes_content_algo;
+                 INSERT INTO tracks (content_id) VALUES ('/a'), ('/b');
+                 INSERT INTO hashes (content_id, algo, partial_hash) VALUES ('/a', 'p', 'old'), ('/a', 'p', 'new'), ('/b', 'p', 'x');
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        }
+        let cache = MetaCache::new(&db).unwrap();
+        assert_eq!(count(&cache, "SELECT count(*) FROM hashes"), 2);
+        let kept: String = cache.connection().query_row("SELECT partial_hash FROM hashes WHERE content_id = '/a'", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, "new", "the latest row survives");
+        assert_eq!(count(&cache, "SELECT count(*) FROM sqlite_master WHERE name = 'idx_hashes_content_algo'"), 1);
+        assert_eq!(count(&cache, "PRAGMA user_version"), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn tracks_by_directory_is_a_path_prefix_match() {
+        let cache = MetaCache::new(":memory:").unwrap();
+        let sep = MAIN_SEPARATOR;
+        let path = |p: &str| p.replace('/', &sep.to_string());
+        let mut batch = Vec::new();
+        for p in ["/m/a_b/2.flac", "/m/a_b/1.FLAC", "/m/a_b/sub/3.flac", "/m/axb/4.flac", "/m/a_b2/5.flac", "/m/A_B/6.flac"] {
+            batch.extend(track_writes(&path(p), "t"));
+        }
+        cache.apply_scan_batch(&batch).unwrap();
+        let got = cache.library_tracks_by_directory(&path("/m/a_b")).unwrap();
+        // `_` is not a wildcard, a sibling with the same prefix is not inside, sorted by file name.
+        assert_eq!(got, ["/m/a_b/1.FLAC", "/m/a_b/2.flac", "/m/a_b/sub/3.flac"].map(path));
+        assert_eq!(cache.library_tracks_by_directory(&path("/m/a_b/")).unwrap().len(), 3);
+    }
 }
-
-

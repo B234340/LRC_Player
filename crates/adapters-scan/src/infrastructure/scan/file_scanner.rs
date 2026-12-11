@@ -15,6 +15,33 @@ const LRC_EXTENSIONS: &[&str] = &["lrc", "LRC"];
 #[derive(Default)]
 pub struct FileScanner;
 
+/// Excluded folders: absolute ones match as a path prefix, relative ones as a substring of
+/// the path (both prepared once per walk, not per file).
+struct Excludes<'a> {
+    absolute: Vec<&'a Path>,
+    relative: Vec<String>,
+}
+
+impl<'a> Excludes<'a> {
+    fn new(excludes: &'a [PathBuf]) -> Self {
+        let (absolute, relative): (Vec<&PathBuf>, Vec<&PathBuf>) = excludes.iter().partition(|e| e.is_absolute());
+        Self {
+            absolute: absolute.into_iter().map(PathBuf::as_path).collect(),
+            relative: relative.into_iter().map(|e| e.to_string_lossy().into_owned()).collect(),
+        }
+    }
+
+    fn matches(&self, path: &Path) -> bool {
+        if self.absolute.iter().any(|e| path.starts_with(e)) {
+            return true;
+        }
+        !self.relative.is_empty() && {
+            let p = path.to_string_lossy();
+            self.relative.iter().any(|e| p.contains(e.as_str()))
+        }
+    }
+}
+
 /// Result of walking one root.
 #[derive(Debug, Default)]
 pub struct Enumeration {
@@ -87,56 +114,57 @@ impl FileScanner {
     }
 
     fn collect_paths(&self, path: &Path, out: &mut Enumeration, is_root: bool, excludes: &[PathBuf]) {
-        if self.is_excluded(path, excludes) {
+        let excludes = Excludes::new(excludes);
+        if excludes.matches(path) {
             return;
         }
-
-        // A root may itself be a symlink (e.g. ~/Music -> /data/music); links below it are
-        // skipped so a loop can never be followed.
-        let metadata = if is_root { fs::metadata(path) } else { fs::symlink_metadata(path) };
-        let metadata = match metadata {
-            Ok(m) => m,
+        // A root may itself be a symlink (e.g. ~/Music -> /data/music), so it is followed;
+        // links below it are skipped so a loop can never be followed.
+        match fs::metadata(path) {
+            Ok(m) if m.is_file() => {
+                if self.is_supported_file(path) {
+                    out.files.push(path.to_path_buf());
+                }
+            }
+            Ok(m) if m.is_dir() => self.walk_dir(path, out, &excludes),
+            Ok(_) => {}
             Err(_) => {
                 if is_root {
                     out.unreadable.push(path.to_path_buf());
                 }
+            }
+        }
+    }
+
+    /// Lists `dir` recursively. Entry types come from the directory listing itself (no `stat`
+    /// per file on Windows and on Linux file systems that report them), and do not follow
+    /// symlinks.
+    fn walk_dir(&self, dir: &Path, out: &mut Enumeration, excludes: &Excludes) {
+        let read_dir = match fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(_) => {
+                out.unreadable.push(dir.to_path_buf());
                 return;
             }
         };
-
-        if metadata.file_type().is_symlink() {
-            return;
-        }
-
-        if metadata.is_file() {
-            if self.is_supported_file(path) && (is_root || !self.is_hidden(path)) {
-                out.files.push(path.to_path_buf());
-            }
-            return;
-        }
-
-        if metadata.is_dir() {
-            if !is_root && self.is_hidden(path) {
-                return;
-            }
-
-            let read_dir = match fs::read_dir(path) {
-                Ok(rd) => rd,
+        for entry in read_dir {
+            let entry = match entry {
+                Ok(entry) => entry,
+                // The listing broke off part-way: what was not listed is unknown.
                 Err(_) => {
-                    out.unreadable.push(path.to_path_buf());
-                    return;
+                    out.unreadable.push(dir.to_path_buf());
+                    break;
                 }
             };
-
-            for entry in read_dir {
-                match entry {
-                    Ok(entry) => self.collect_paths(&entry.path(), out, false, excludes),
-                    // The listing broke off part-way: what was not listed is unknown.
-                    Err(_) => {
-                        out.unreadable.push(path.to_path_buf());
-                        break;
-                    }
-                }
+            let path = entry.path();
+            if excludes.matches(&path) || self.is_hidden(&path) {
+                continue;
+            }
+            let Ok(file_type) = entry.file_type() else { continue };
+            if file_type.is_dir() {
+                self.walk_dir(&path, out, excludes);
+            } else if file_type.is_file() && self.is_supported_file(&path) {
+                out.files.push(path);
             }
         }
     }
@@ -146,17 +174,6 @@ impl FileScanner {
             .and_then(|name| name.to_str())
             .map(|name| name.starts_with('.'))
             .unwrap_or(false)
-    }
-
-    fn is_excluded(&self, path: &Path, excludes: &[PathBuf]) -> bool {
-        excludes.iter().any(|exclude| {
-            if exclude.is_absolute() {
-                path.starts_with(exclude)
-            } else {
-                path.to_string_lossy()
-                    .contains(&exclude.to_string_lossy().to_string())
-            }
-        })
     }
 
     fn is_supported_file(&self, path: &Path) -> bool {

@@ -27,7 +27,13 @@ pub struct QueueItem<'a> {
 }
 
 pub struct QueueProps<'a> {
-    pub items: &'a [QueueItem<'a>],
+    /// Number of entries.
+    pub len: usize,
+    /// Entry `i` (`i < len`). Only visible rows are asked for, so a long queue costs nothing
+    /// per frame beyond what is on screen.
+    pub item: &'a dyn Fn(usize) -> QueueItem<'a>,
+    /// Sum of the known durations (ms), computed when the queue changes.
+    pub total_duration_ms: u64,
     pub current: Option<usize>,
     pub playing: bool,
     pub tr: Tr,
@@ -52,16 +58,15 @@ pub fn queue_panel(ui: &mut Ui, props: &QueueProps<'_>) -> Vec<UiAction> {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             ui.label(theme::title(ui, tr.t("queue.title")).color(pal.text));
-            let total: u64 = props.items.iter().filter_map(|i| i.duration_ms).sum();
-            let sub = format!("{} {} · {}", format_count(props.items.len()), tr.t("table.tracks_count"), format_total(total));
+            let sub = format!("{} {} · {}", format_count(props.len), tr.t("table.tracks_count"), format_total(props.total_duration_ms));
             ui.label(theme::caption(ui, sub));
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_enabled_ui(!props.items.is_empty(), |ui| {
+            ui.add_enabled_ui(props.len > 0, |ui| {
                 if button(ui, ButtonKind::Ghost, None, tr.t("queue.clear")).clicked() {
                     actions.push(UiAction::QueueClear);
                 }
-                let save = icon_button_ex(ui, Icon::Playlist, 16.0, IconButtonStyle { enabled: !props.items.is_empty(), ..Default::default() }, tr.t("queue.save_as_playlist"));
+                let save = icon_button_ex(ui, Icon::Playlist, 16.0, IconButtonStyle { enabled: props.len > 0, ..Default::default() }, tr.t("queue.save_as_playlist"));
                 if save.clicked() {
                     actions.push(UiAction::QueueSaveAsPlaylist);
                 }
@@ -70,7 +75,7 @@ pub fn queue_panel(ui: &mut Ui, props: &QueueProps<'_>) -> Vec<UiAction> {
     });
     ui.add_space(6.0);
 
-    if props.items.is_empty() {
+    if props.len == 0 {
         actions.extend(queue_empty(ui, id, tr));
         return actions;
     }
@@ -121,7 +126,7 @@ pub fn queue_rows(ui: &mut Ui, id: Id, props: &QueueProps<'_>, first: usize) -> 
     let width = ui.available_width();
     let mut drop: Option<(usize, usize)> = None;
     let mut insert: Option<(Vec<std::path::PathBuf>, usize)> = None;
-    let count = props.items.len().saturating_sub(first);
+    let count = props.len.saturating_sub(first);
     let out = ScrollArea::vertical()
         .id_salt(id.with("scroll"))
         .auto_shrink([false, false])
@@ -129,7 +134,7 @@ pub fn queue_rows(ui: &mut Ui, id: Id, props: &QueueProps<'_>, first: usize) -> 
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             for row in range {
                 let i = first + row;
-                let item = &props.items[i];
+                let item = (props.item)(i);
                 // Fixed-size row with a stable id; everything hover-dependent below only
                 // changes what is painted, never the layout.
                 let (rect, _) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::hover());
@@ -227,7 +232,7 @@ pub fn queue_rows(ui: &mut Ui, id: Id, props: &QueueProps<'_>, first: usize) -> 
             insertion_line(ui, rest, rest.top() + 1.0, pal.accent);
         }
         if let Some(p) = r.dnd_release_payload::<TrackDragPayload>() {
-            insert = Some((p.paths.clone(), props.items.len()));
+            insert = Some((p.paths.clone(), props.len));
         }
     }
     if let Some((from, to)) = drop {
@@ -240,7 +245,7 @@ pub fn queue_rows(ui: &mut Ui, id: Id, props: &QueueProps<'_>, first: usize) -> 
     }
     // ghost
     if let Some(p) = egui::DragAndDrop::payload::<QueueDrag>(ui.ctx()) {
-        if let (Some(pos), Some(item)) = (ui.ctx().pointer_interact_pos(), props.items.get(p.from)) {
+        if let (Some(pos), Some(item)) = (ui.ctx().pointer_interact_pos(), (p.from < props.len).then(|| (props.item)(p.from))) {
             let painter = ui.ctx().layer_painter(LayerId::new(Order::Tooltip, id.with("ghost")));
             let mut j = LayoutJob::simple_singleline(item.title.to_owned(), text::font_id(item.title, 13.0, false), pal.text);
             j.wrap = egui::text::TextWrapping::truncate_at_width(220.0);
@@ -348,7 +353,9 @@ mod tests {
                 .iter()
                 .map(|t| QueueItem { title: t, artist: "A", duration_ms: Some(200_000), artwork: None, seed: t })
                 .collect();
-            let _ = queue_panel(ui, &QueueProps { items: &items, current: Some(0), playing: true, tr: Tr::JA });
+            let item = |i: usize| items[i];
+            let props = QueueProps { len: items.len(), item: &item, total_duration_ms: 600_000, current: Some(0), playing: true, tr: Tr::JA };
+            let _ = queue_panel(ui, &props);
         });
         h.run_steps(3);
         let rest = read_rows(&h);

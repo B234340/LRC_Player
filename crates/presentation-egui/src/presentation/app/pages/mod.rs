@@ -26,23 +26,43 @@ use crate::presentation::ui::{
     Page, UiAction,
 };
 
+pub(crate) use artists::ArtistFilter;
+
 /// Cached rows of a detail page (album / artist / playlist).
 #[derive(Default)]
 pub(crate) struct DetailRows {
     key: u64,
     pub(crate) rows: Vec<TrackRow>,
+    /// Sum of the rows' known durations (ms).
+    pub(crate) total_duration_ms: u64,
     /// Bumped when `rows` is rebuilt (track-table cache key).
     pub(crate) revision: u64,
 }
 
 impl DetailRows {
+    /// Whether [`Self::ensure`] with `key` would rebuild.
+    pub(crate) fn is_stale(&self, key: u64) -> bool {
+        self.key != key || self.revision == 0
+    }
+
     /// Rebuilds `rows` with `build` when `key` changed.
     pub(crate) fn ensure(&mut self, key: u64, build: impl FnOnce() -> Vec<TrackRow>) {
-        if self.key != key || self.revision == 0 {
+        if self.is_stale(key) {
             self.rows = build();
+            self.total_duration_ms = self.rows.iter().filter_map(|r| r.duration_ms).sum();
             self.key = key;
             self.revision += 1;
         }
+    }
+
+    /// "N tracks · total" of the rows.
+    pub(crate) fn summary(&self, tr: &Tr) -> String {
+        tracks_summary_total(self.rows.len(), self.total_duration_ms, tr)
+    }
+
+    /// Paths of the rows (built on demand: a button click, not every frame).
+    pub(crate) fn paths(&self) -> Vec<std::path::PathBuf> {
+        self.rows.iter().map(|r| r.path.clone()).collect()
     }
 }
 
@@ -53,12 +73,12 @@ pub(crate) fn hash_key(parts: impl Hash) -> u64 {
 }
 
 /// "N 曲 · 1:02:03" for a set of rows.
-pub(crate) fn tracks_summary(rows: &[TrackRow], tr: &Tr) -> String {
-    let total: u64 = rows.iter().filter_map(|r| r.duration_ms).sum();
-    if total > 0 {
-        format!("{} {} · {}", format_count(rows.len()), tr.t("table.tracks_count"), format_total(total))
+/// "N tracks · total" from a count and a precomputed total duration (ms).
+pub(crate) fn tracks_summary_total(count: usize, total_ms: u64, tr: &Tr) -> String {
+    if total_ms > 0 {
+        format!("{} {} · {}", format_count(count), tr.t("table.tracks_count"), format_total(total_ms))
     } else {
-        format!("{} {}", format_count(rows.len()), tr.t("table.tracks_count"))
+        format!("{} {}", format_count(count), tr.t("table.tracks_count"))
     }
 }
 

@@ -177,27 +177,38 @@ pub(crate) fn parse_offset_value(value: &str) -> Option<i64> {
 /// "save offset" would write back into the file in release builds).
 pub(crate) const MAX_TIMESTAMP_MS: u64 = 100 * 3_600_000;
 
-/// `mm:ss`, `mm:ss.x`, `mm:ss.xx`, `mm:ss.xxx` (extra digits are truncated).
+/// `mm:ss`, `mm:ss.x`, `mm:ss.xx`, `mm:ss.xxx` (extra digits are truncated). No allocation.
 pub(crate) fn parse_timestamp(tag: &str) -> Option<u64> {
-    let mut parts = tag.splitn(2, ':');
-    let minutes = parts.next()?.parse::<u64>().ok()?;
-    let seconds_part = parts.next()?;
-    let mut sec_parts = seconds_part.splitn(2, '.');
-    let seconds = sec_parts.next()?.parse::<u64>().ok()?;
-    let millis = match sec_parts.next() {
-        Some(frac) => {
-            let normalized = match frac.len() {
-                0 => "000".to_string(),
-                1 => format!("{}00", frac),
-                2 => format!("{}0", frac),
-                _ => frac.chars().take(3).collect(),
-            };
-            normalized.parse::<u64>().ok()?
-        }
+    let (minutes, seconds_part) = tag.split_once(':')?;
+    let minutes = minutes.parse::<u64>().ok()?;
+    let (seconds, frac) = match seconds_part.split_once('.') {
+        Some((s, f)) => (s, Some(f)),
+        None => (seconds_part, None),
+    };
+    let seconds = seconds.parse::<u64>().ok()?;
+    let millis = match frac {
+        Some(frac) => match frac.len() {
+            0 => 0,
+            1 => padded_number(frac, 2)?,
+            2 => padded_number(frac, 1)?,
+            // The first three characters.
+            _ => padded_number(frac.char_indices().nth(3).map_or(frac, |(i, _)| &frac[..i]), 0)?,
+        },
         None => 0,
     };
     let total = minutes.checked_mul(60_000)?.checked_add(seconds.checked_mul(1_000)?)?.checked_add(millis)?;
     (total <= MAX_TIMESTAMP_MS).then_some(total)
+}
+
+/// `s` followed by `pad` zeros, parsed as a `u64` the way `str::parse` would (an optional
+/// leading `+`, then ASCII digits; at most 3 characters, so it cannot overflow).
+fn padded_number(s: &str, pad: u32) -> Option<u64> {
+    let digits = s.strip_prefix('+').unwrap_or(s);
+    if (digits.is_empty() && pad == 0) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let v = digits.bytes().fold(0u64, |v, b| v * 10 + u64::from(b - b'0'));
+    Some(v * 10u64.pow(pad))
 }
 
 fn non_blank_count(segments: &[RawSegment]) -> usize {
@@ -573,6 +584,43 @@ mod tests {
         assert_eq!(parse_timestamp("99999:00"), None, "over 100 hours");
         let timeline = LyricsTimeline::parse("[99999999999999:00.00]boom\n[00:01.00]fine\n");
         assert_eq!(timeline.lines().len(), 1, "the malformed line is skipped, the rest still parses");
+    }
+
+    /// The parser before it stopped allocating, kept as the reference.
+    fn parse_timestamp_reference(tag: &str) -> Option<u64> {
+        let mut parts = tag.splitn(2, ':');
+        let minutes = parts.next()?.parse::<u64>().ok()?;
+        let mut sec_parts = parts.next()?.splitn(2, '.');
+        let seconds = sec_parts.next()?.parse::<u64>().ok()?;
+        let millis = match sec_parts.next() {
+            Some(frac) => {
+                let normalized = match frac.len() {
+                    0 => "000".to_string(),
+                    1 => format!("{}00", frac),
+                    2 => format!("{}0", frac),
+                    _ => frac.chars().take(3).collect(),
+                };
+                normalized.parse::<u64>().ok()?
+            }
+            None => 0,
+        };
+        let total = minutes.checked_mul(60_000)?.checked_add(seconds.checked_mul(1_000)?)?.checked_add(millis)?;
+        (total <= MAX_TIMESTAMP_MS).then_some(total)
+    }
+
+    #[test]
+    fn timestamp_parser_matches_the_reference() {
+        let cases = [
+            "00:00", "01:02", "1:2", "01:02.", "01:02.5", "01:02.50", "01:02.500", "01:02.5009", "01:02.12345",
+            "01:02.+", "01:02.+5", "01:02.+50", "01:02.+500", "01:02.++5", "01:02.-5", "01:02.a", "01:02.5a",
+            "01:02.ab", "01:02.12a", "01:02.あいう", "01:02.1あ", "01:02.12あ", "01:02.123あ", "+01:+02.3",
+            "01:02:03", "01", ":", ":02", "01:", "01:.5", "a:02", "01:b", " 01:02", "01:02 ", "6000:00",
+            "6000:00.001", "5999:59.999", "99999999999999:00", "18446744073709551615:59.999", "00:99999999999999999",
+            "01:02.5.6", "",
+        ];
+        for tag in cases {
+            assert_eq!(parse_timestamp(tag), parse_timestamp_reference(tag), "{tag:?}");
+        }
     }
 
     use super::*;

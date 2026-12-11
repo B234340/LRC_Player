@@ -364,6 +364,9 @@ impl GuiApp {
             playlists,
             queue,
             queue_rows: Default::default(),
+            queue_revision: 1,
+            ui_ran_since_logic: false,
+            playlists_revision: 1,
 
             meta,
             library,
@@ -412,6 +415,7 @@ impl GuiApp {
                 window: state.window,
                 desktop_lyrics: super::desktop_lyrics::DesktopLyrics::new(state.desktop_lyrics_window),
                 detail_rows: Default::default(),
+                artist_filter: Default::default(),
             },
             media: MediaControlsBridge::new(opts.media_controls),
             config: cfg,
@@ -493,7 +497,8 @@ impl GuiApp {
         self.state_dirty = true;
     }
 
-    /// Serializes the state now and queues it on the background saver (no disk I/O here).
+    /// Snapshots the state and queues it on the background saver (serialized and written
+    /// there; no JSON or disk I/O on this thread).
     pub(crate) fn submit_state_now(&mut self) {
         self.state_dirty = false;
         self.state_last_submit = Some(Instant::now());
@@ -503,7 +508,7 @@ impl GuiApp {
         let state = self.build_state_dto();
         match &self.state_saver {
             Some(saver) => {
-                if let Err(err) = saver.save(&state) {
+                if let Err(err) = saver.submit(state) {
                     tracing::warn!("state save failed: {err:#}");
                 }
             }

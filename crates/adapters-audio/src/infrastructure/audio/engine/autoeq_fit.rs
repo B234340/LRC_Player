@@ -576,11 +576,19 @@ impl Fp {
 
     /// Magnitude response (dB) at the points of `grid` into `out`.
     fn response_into(&self, grid: &Points, out: &mut [f64]) {
+        self.power_into(grid, out);
+        for o in out.iter_mut() {
+            *o = 10.0 * o.log10();
+        }
+    }
+
+    /// Squared magnitude `|H|²` (a power ratio, no log) at the points of `grid` into `out`.
+    fn power_into(&self, grid: &Points, out: &mut [f64]) {
         let p = self.poly();
         for ((o, c1), c2) in out.iter_mut().zip(&grid.c1).zip(&grid.c2) {
             let num = p[0] + p[1] * c1 + p[2] * c2;
             let den = p[3] + p[4] * c1 + p[5] * c2;
-            *o = 10.0 * (num.max(1e-300) / den.max(1e-300)).log10();
+            *o = num.max(1e-300) / den.max(1e-300);
         }
     }
 
@@ -639,10 +647,6 @@ struct Problem {
 }
 
 impl Problem {
-    fn rows(&self, nf: usize) -> usize {
-        self.r.len() + self.treble.len() + nf
-    }
-
     /// Residual vector for the summed response `total` and the filters (for the gain term).
     fn residuals(&self, filters: &[Fp], total: &[f64], out: &mut Vec<f64>) {
         out.clear();
@@ -657,9 +661,16 @@ impl Problem {
         }
     }
 
-    fn cost(&self, filters: &[Fp], resp: &[Vec<f64>], scratch: &mut Vec<f64>) -> f64 {
-        let total = sum_responses(resp, self.r.len());
-        self.residuals(filters, &total, scratch);
+    /// Cost of `filters` whose power ratios are `pow` (`total` receives their summed dB).
+    fn cost(
+        &self,
+        filters: &[Fp],
+        pow: &[Vec<f64>],
+        total: &mut [f64],
+        scratch: &mut Vec<f64>,
+    ) -> f64 {
+        total_db_into(pow, total);
+        self.residuals(filters, total, scratch);
         scratch.iter().map(|e| e * e).sum()
     }
 
@@ -695,86 +706,110 @@ impl Problem {
     }
 
     /// Projected Levenberg–Marquardt on every free parameter of `filters`.
+    ///
+    /// Filters are tracked as power ratios (`|H|²` per point), so the summed response costs one
+    /// `log10` per point and the forward-difference Jacobian none in practice (see
+    /// [`ln_ratio`]). The gain-regularisation rows (one nonzero each) are not stored: they are
+    /// folded straight into the normal equations' diagonal and gradient.
     fn optimize(&self, filters: &mut [Fp], max_iter: usize) {
         if filters.is_empty() {
             return;
         }
         let m = self.r.len();
-        let rows = self.rows(filters.len());
+        let nt = self.treble.len();
+        // Jacobian rows: data + treble hinge (regularisation handled analytically).
+        let rows = m + nt;
         let free: Vec<(usize, usize)> = filters
             .iter()
             .enumerate()
             .flat_map(|(i, f)| (0..f.free_params()).map(move |k| (i, k)))
             .collect();
         let p = free.len();
-        let mut resp: Vec<Vec<f64>> = filters.iter().map(|f| f.response(&self.pts)).collect();
-        let mut scratch = Vec::with_capacity(rows);
-        let mut cost = self.cost(filters, &resp, &mut scratch);
+        let mut pow: Vec<Vec<f64>> = filters
+            .iter()
+            .map(|f| {
+                let mut v = vec![0.0; m];
+                f.power_into(&self.pts, &mut v);
+                v
+            })
+            .collect();
+        let mut cand_pow = pow.clone();
+        let mut total = vec![0.0; m];
+        let mut scratch = Vec::with_capacity(rows + filters.len());
+        let mut cost = self.cost(filters, &pow, &mut total, &mut scratch);
         let mut lambda = 1e-2;
         let mut jac = vec![0.0; p * rows];
         let mut pert = vec![0.0; m];
-        let mut e = Vec::with_capacity(rows);
-        let mut cand_resp = resp.clone();
+        let mut e = Vec::with_capacity(rows + filters.len());
+        let mut a = vec![0.0; p * p];
+        let mut damped = vec![0.0; p * p];
+        let mut g = vec![0.0; p];
+        let mut step = vec![0.0; p];
+        let mut tmp = vec![0.0; p];
+        let mut cand: Vec<Fp> = filters.to_vec();
         for _ in 0..max_iter {
-            let total = sum_responses(&resp, m);
+            total_db_into(&pow, &mut total);
             self.residuals(filters, &total, &mut e);
             // Jacobian, column by column (forward differences on one filter at a time).
-            jac.iter_mut().for_each(|v| *v = 0.0);
             for (c, &(i, k)) in free.iter().enumerate() {
                 let h = if k == 1 { 1e-4 } else { 1e-5 };
                 let mut fp = filters[i];
                 fp.set(k, fp.get(k) + h);
-                fp.response_into(&self.pts, &mut pert);
+                fp.power_into(&self.pts, &mut pert);
+                let base = &pow[i];
+                let scale = DB_PER_NEPER / h;
                 let col = &mut jac[c * rows..(c + 1) * rows];
                 for j in 0..m {
-                    col[j] = self.sw[j] * (pert[j] - resp[i][j]) / h;
+                    col[j] = self.sw[j] * scale * ln_ratio(pert[j] / base[j]);
                 }
                 for (t, &j) in self.treble.iter().enumerate() {
-                    if total[j] > self.treble_limit {
-                        col[m + t] = self.sh * (pert[j] - resp[i][j]) / h;
-                    }
-                }
-                if k == 1 {
-                    col[m + self.treble.len() + i] = self.sreg;
+                    col[m + t] = if total[j] > self.treble_limit {
+                        self.sh * scale * ln_ratio(pert[j] / base[j])
+                    } else {
+                        0.0
+                    };
                 }
             }
-            // Normal equations.
-            let mut a = vec![0.0; p * p];
-            let mut g = vec![0.0; p];
+            // Normal equations (+ the regularisation rows: sreg in the gain columns only).
             for c in 0..p {
                 let cc = &jac[c * rows..(c + 1) * rows];
-                g[c] = dot(cc, &e);
+                g[c] = dot(cc, &e[..rows]);
                 for d in 0..=c {
                     let v = dot(cc, &jac[d * rows..(d + 1) * rows]);
                     a[c * p + d] = v;
                     a[d * p + c] = v;
                 }
+                let (i, k) = free[c];
+                if k == 1 {
+                    g[c] += self.sreg * e[rows + i];
+                    a[c * p + c] += self.sreg * self.sreg;
+                }
             }
             let mut improved = None;
             while lambda < 1e9 {
-                let mut damped = a.clone();
+                damped.copy_from_slice(&a);
                 for c in 0..p {
                     damped[c * p + c] += lambda * a[c * p + c].max(1e-9) + 1e-12;
                 }
-                let Some(step) = cholesky_solve(&mut damped, &g, p) else {
+                if !cholesky_solve(&mut damped, &g, p, &mut tmp, &mut step) {
                     lambda *= 4.0;
                     continue;
-                };
-                let mut cand: Vec<Fp> = filters.to_vec();
+                }
+                cand.copy_from_slice(filters);
                 for (c, &(i, k)) in free.iter().enumerate() {
                     let v = cand[i].get(k) - step[c];
                     cand[i].set(k, v);
                 }
                 for (i, f) in cand.iter_mut().enumerate() {
                     self.project(f);
-                    f.response_into(&self.pts, &mut cand_resp[i]);
+                    f.power_into(&self.pts, &mut cand_pow[i]);
                 }
-                let cand_cost = self.cost(&cand, &cand_resp, &mut scratch);
+                let cand_cost = self.cost(&cand, &cand_pow, &mut total, &mut scratch);
                 if cand_cost < cost {
                     improved = Some(cost - cand_cost);
                     cost = cand_cost;
                     filters.copy_from_slice(&cand);
-                    std::mem::swap(&mut resp, &mut cand_resp);
+                    std::mem::swap(&mut pow, &mut cand_pow);
                     lambda = (lambda / 3.0).max(1e-7);
                     break;
                 }
@@ -841,6 +876,35 @@ impl Problem {
     }
 }
 
+/// dB per neper of power: `10 log10(x) = DB_PER_NEPER * ln(x)`.
+const DB_PER_NEPER: f64 = 10.0 / std::f64::consts::LN_10;
+
+/// `ln(x)` for a ratio of two power responses. A forward-difference step changes a response
+/// by a ratio within about 1e-4 of 1, where a short series is exact to rounding (relative
+/// error below 1e-9 for |x − 1| < 1e-2), so the Jacobian needs no `ln` call.
+#[inline(always)]
+fn ln_ratio(x: f64) -> f64 {
+    let q = x - 1.0;
+    if q.abs() < 1e-2 {
+        q * (1.0 - q * (0.5 - q * (1.0 / 3.0 - q * 0.25)))
+    } else {
+        x.ln()
+    }
+}
+
+/// Summed response (dB) of filters given as power ratios: one `log10` per point.
+fn total_db_into(pow: &[Vec<f64>], total: &mut [f64]) {
+    total.fill(1.0);
+    for r in pow {
+        for (t, v) in total.iter_mut().zip(r) {
+            *t *= v;
+        }
+    }
+    for t in total.iter_mut() {
+        *t = 10.0 * t.log10();
+    }
+}
+
 fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
@@ -856,8 +920,9 @@ fn sum_responses(resp: &[Vec<f64>], m: usize) -> Vec<f64> {
 }
 
 /// Solves `A x = b` for a symmetric positive definite `A` (n×n, overwritten by its Cholesky
-/// factor). `None` if `A` is not positive definite.
-fn cholesky_solve(a: &mut [f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
+/// factor) into `x`, with `y` as scratch (both of length `n`). `false` if `A` is not positive
+/// definite.
+fn cholesky_solve(a: &mut [f64], b: &[f64], n: usize, y: &mut [f64], x: &mut [f64]) -> bool {
     for i in 0..n {
         for j in 0..=i {
             let mut s = a[i * n + j];
@@ -866,7 +931,7 @@ fn cholesky_solve(a: &mut [f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
             }
             if i == j {
                 if s <= 0.0 || !s.is_finite() {
-                    return None;
+                    return false;
                 }
                 a[i * n + i] = s.sqrt();
             } else {
@@ -874,7 +939,6 @@ fn cholesky_solve(a: &mut [f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
             }
         }
     }
-    let mut y = vec![0.0; n];
     for i in 0..n {
         let mut s = b[i];
         for k in 0..i {
@@ -882,7 +946,6 @@ fn cholesky_solve(a: &mut [f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
         }
         y[i] = s / a[i * n + i];
     }
-    let mut x = vec![0.0; n];
     for i in (0..n).rev() {
         let mut s = y[i];
         for k in i + 1..n {
@@ -890,7 +953,7 @@ fn cholesky_solve(a: &mut [f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
         }
         x[i] = s / a[i * n + i];
     }
-    Some(x)
+    true
 }
 
 fn round_to(v: f64, step: f64) -> f64 {
