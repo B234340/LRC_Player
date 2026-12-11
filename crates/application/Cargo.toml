@@ -6,7 +6,7 @@ edition = "2021"
 [dependencies]
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "fs", "net", "io-util", "time"] }
+tokio = { version = "1", features = ["rt", "sync"] }
 hex = "0.4"
 rand = "0.8"
 serde_json = "1.0"

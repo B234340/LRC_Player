@@ -54,13 +54,13 @@ impl LyricsTimeline {
     /// segments (marked `estimated`). Lines with real timing are unchanged.
     pub fn with_estimated_karaoke(&self) -> Self {
         let mut out = self.clone();
-        // Han-only lines in a Japanese song are Japanese too.
-        let japanese_song = self.lines.iter().any(|l| l.text.chars().any(is_kana));
+        // Han-only lines in a Japanese song are Japanese too (and a line with kana makes the
+        // song Japanese, so this one scan decides every line).
+        let japanese = self.lines.iter().any(|l| l.text.chars().any(is_kana));
         for line in &mut out.lines {
             if line.is_karaoke() || line.is_blank() {
                 continue;
             }
-            let japanese = japanese_song || line.text.chars().any(is_kana);
             let weights: Vec<f64> = line.text.chars().map(|c| char_weight(c, japanese)).collect();
             let total: f64 = weights.iter().sum();
             let span = line.end_ms.saturating_sub(line.start_ms);
