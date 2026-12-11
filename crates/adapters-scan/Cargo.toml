@@ -8,11 +8,12 @@ anyhow = "1.0"
 rand = "0.8"
 crossbeam-channel = "0.5"
 symphonia = { version = "0.5", features = ["mp3", "aac", "isomp4", "alac", "aiff", "caf", "opt-simd"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "io-util"] }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 lrc_player_adapters_persistence = { path = "../adapters-persistence" }
 lrc_player_adapters_lyrics = { path = "../adapters-lyrics" }
 lrc_player_domain = { path = "../domain" }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 tempfile = "3"
 encoding_rs = "0.8"

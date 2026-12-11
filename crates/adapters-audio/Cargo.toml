@@ -12,7 +12,7 @@ rtrb = "0.3"
 rubato = "5"
 # EBU R128 loudness (engine/loudness.rs): integrated loudness + true peak for normalization.
 ebur128 = "0.1.11"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "io-util"] }
+tokio = { version = "1", features = ["sync"] }
 crossbeam-channel = "0.5"
 tracing = "0.1"
 lrc_player_ports = { path = "../ports" }
