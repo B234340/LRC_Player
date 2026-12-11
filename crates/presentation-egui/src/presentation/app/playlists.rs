@@ -125,7 +125,10 @@ pub(crate) fn validate_name(playlists: &[PlaylistDto], name: &str, except: Optio
 }
 
 impl GuiApp {
+    /// Call after every playlist edit: refreshes the favorites and the playlists revision, and
+    /// writes the file.
     pub(crate) fn save_playlists(&mut self) {
+        self.playlists_revision = self.playlists_revision.wrapping_add(1);
         self.favorites = favorite_set(&self.playlists);
         if !self.persist {
             return;

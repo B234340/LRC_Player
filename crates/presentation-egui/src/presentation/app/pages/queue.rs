@@ -3,8 +3,8 @@
 
 use eframe::egui::{self, vec2, Id, Ui};
 
-use super::tracks_summary;
-use crate::presentation::app::GuiApp;
+use super::tracks_summary_total;
+use crate::presentation::app::{shell::queue_item, GuiApp};
 use crate::presentation::ui::{
     format::format_count,
     i18n::Tr,
@@ -18,7 +18,7 @@ use crate::presentation::ui::{
 pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
     let mut actions = Vec::new();
     app.refresh_queue_rows();
-    let sub = tracks_summary(&app.queue_rows.rows, &tr);
+    let sub = tracks_summary_total(app.queue_rows.rows.len(), app.queue_rows.total_duration_ms, &tr);
     let has_queue = !app.queue.is_empty();
     // Narrow central area (minimum window size, right panel open): icon-only buttons.
     let compact = ui.available_width() < 560.0;
@@ -122,9 +122,16 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
     }
     ui.add_space(2.0);
     let arts = app.queue_arts();
-    let items = app.queue_items(arts);
-    let playing = app.is_playing();
-    let props = QueueProps { items: &items, current: app.current_queue_index, playing, tr };
+    let rows = &app.queue_rows;
+    let item = |i: usize| queue_item(&rows.rows[i], arts.get(&i).copied());
+    let props = QueueProps {
+        len: rows.rows.len(),
+        item: &item,
+        total_duration_ms: rows.total_duration_ms,
+        current: app.current_queue_index,
+        playing: app.is_playing(),
+        tr,
+    };
     ui.allocate_ui(vec2(ui.available_width(), ui.available_height()), |ui| {
         actions.extend(queue_rows(ui, id, &props, first));
     });

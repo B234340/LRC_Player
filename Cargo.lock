@@ -2679,6 +2679,7 @@ dependencies = [
  "alsa",
  "anyhow",
  "cpal",
+ "criterion",
  "crossbeam-channel",
  "ebur128",
  "libc",
@@ -2711,10 +2712,12 @@ name = "lrc_player_adapters_persistence"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "criterion",
  "lrc_player_shared",
  "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -2722,6 +2725,7 @@ name = "lrc_player_adapters_scan"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "crossbeam-channel",
  "encoding_rs",
  "lrc_player_adapters_lyrics",
  "lrc_player_adapters_persistence",

@@ -14,7 +14,7 @@ use super::convert::Converter;
 use super::crossfeed::CrossfeedCoeffs;
 use super::device_watch::{DeviceWatch, PresentPolicy};
 use super::dither::{DitherControl, DitherMode};
-use super::dsp::{auto_headroom_db, db_to_linear, EqCoeffs, EqSettings};
+use super::dsp::{auto_headroom_db_from, db_to_linear, EqCoeffs, EqSettings};
 use super::normalization::{resolve_gain, GainSource, TrackGain};
 use super::output;
 #[cfg(target_os = "macos")]
@@ -1922,23 +1922,23 @@ impl EngineThread {
 
     /// Renderer commands carrying the DSP settings for an output of `rate`/`channels`.
     fn dsp_commands(&mut self, part: DspPart, rate: u32, channels: usize) -> Vec<RtCommand> {
+        // Each design once: the commands, the headroom and the info all share them.
+        let eqc = EqCoeffs::from_settings(&self.eq, rate);
+        let peqc = PeqCoeffs::from_settings(&self.peq, rate);
+        let xfc = CrossfeedCoeffs::new(&self.xfeed, rate, channels);
         let mut v = Vec::with_capacity(4);
         if matches!(part, DspPart::All | DspPart::Eq) {
-            v.push(RtCommand::SetEq(EqCoeffs::from_settings(&self.eq, rate)));
+            v.push(RtCommand::SetEq(eqc));
         }
         if matches!(part, DspPart::All | DspPart::Filters) {
-            v.push(RtCommand::SetPeq(PeqCoeffs::from_settings(&self.peq, rate)));
+            v.push(RtCommand::SetPeq(peqc));
         }
         if matches!(part, DspPart::All | DspPart::Crossfeed) {
-            v.push(RtCommand::SetCrossfeed(CrossfeedCoeffs::new(
-                &self.xfeed,
-                rate,
-                channels,
-            )));
+            v.push(RtCommand::SetCrossfeed(xfc));
         }
         if part != DspPart::Crossfeed {
             self.headroom_db = if self.auto_headroom {
-                auto_headroom_db(&self.eq, &self.peq, rate)
+                auto_headroom_db_from(&eqc, &peqc, &self.peq, rate)
             } else {
                 0.0
             };
@@ -1950,11 +1950,9 @@ impl EngineThread {
             v.push(RtCommand::SetHeadroom(g));
         }
         self.dsp_info = DspInfo {
-            eq: EqCoeffs::from_settings(&self.eq, rate).active,
-            peq: PeqCoeffs::from_settings(&self.peq, rate).active,
-            crossfeed: CrossfeedCoeffs::new(&self.xfeed, rate, channels)
-                .active
-                .then_some(self.xfeed.level),
+            eq: eqc.active,
+            peq: peqc.active,
+            crossfeed: xfc.active.then_some(self.xfeed.level),
             headroom_db: self.headroom_db,
             resampler: self.cfg.resampler,
         };

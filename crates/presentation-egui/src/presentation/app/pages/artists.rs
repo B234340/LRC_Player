@@ -5,8 +5,8 @@ use std::path::Path;
 use crate::presentation::app::artwork_loader::ALBUM_COVER_CANDIDATES;
 use eframe::egui::{self, pos2, vec2, CursorIcon, FontId, Rect, ScrollArea, Sense, Ui};
 
-use super::{albums::{detail_art_size, detail_header}, avatar, back_nav, hash_key, loading, tracks_summary};
-use crate::presentation::app::{shell::playlist_entries, ArtistViewMode, GuiApp};
+use super::{albums::{detail_art_size, detail_header}, avatar, back_nav, hash_key, loading};
+use crate::presentation::app::{library_index::ArtistEntry, shell::playlist_entries, ArtistViewMode, GuiApp};
 use crate::presentation::ui::{
     collate::collate,
     format::format_count,
@@ -19,6 +19,32 @@ use crate::presentation::ui::{
 };
 
 const ROW_H: f32 = 56.0;
+
+/// The artist list's search: normalized names per library revision and view mode, and the
+/// matching rows per query (instead of normalizing every name every frame).
+#[derive(Default)]
+pub(crate) struct ArtistFilter {
+    names_key: Option<(u64, ArtistViewMode)>,
+    names: Vec<String>,
+    query: Option<String>,
+    visible: Vec<usize>,
+}
+
+impl ArtistFilter {
+    fn visible(&mut self, artists: &[ArtistEntry], revision: u64, mode: ArtistViewMode, query: &str) -> &[usize] {
+        if self.names_key != Some((revision, mode)) || self.names.len() != artists.len() {
+            self.names = artists.iter().map(|a| normalize(&a.name)).collect();
+            self.names_key = Some((revision, mode));
+            self.query = None;
+        }
+        let q = normalize(query.trim());
+        if self.query.as_deref() != Some(q.as_str()) {
+            self.visible = (0..self.names.len()).filter(|&i| q.is_empty() || self.names[i].contains(&q)).collect();
+            self.query = Some(q);
+        }
+        &self.visible
+    }
+}
 
 fn other_mode(mode: ArtistViewMode) -> ArtistViewMode {
     if mode == ArtistViewMode::AlbumArtist {
@@ -60,15 +86,8 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
         loading(ui, tr.t("library.loading"));
         return actions;
     }
-    let q = normalize(app.ui.artist_query.trim());
-    let visible: Vec<usize> = app
-        .library
-        .artists_for(mode)
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| q.is_empty() || normalize(&a.name).contains(&q))
-        .map(|(i, _)| i)
-        .collect();
+    let visible =
+        app.ui.artist_filter.visible(app.library.artists_for(mode), app.library.revision, mode, &app.ui.artist_query);
     if visible.is_empty() {
         let (title, hint) = if app.library.artists_for(mode).is_empty() {
             (tr.t("artists.empty"), tr.t("library.empty_hint"))
@@ -123,7 +142,7 @@ fn detail(app: &mut GuiApp, ui: &mut Ui, tr: Tr, name: &str) -> Vec<UiAction> {
     }
     ui.add_space(8.0);
     let mode = app.artist_view_mode;
-    let Some(entry) = app.library.artist(name, mode).or_else(|| app.library.artist(name, other_mode(mode))).cloned() else {
+    let Some(entry) = app.library.artist(name, mode).or_else(|| app.library.artist(name, other_mode(mode))) else {
         if app.library.loaded {
             ui.label(theme::muted(ui, tr.t("artists.not_found")));
         } else {
@@ -151,9 +170,9 @@ fn detail(app: &mut GuiApp, ui: &mut Ui, tr: Tr, name: &str) -> Vec<UiAction> {
         "{} {} · {}",
         format_count(entry.albums.len()),
         tr.t("albums.count"),
-        tracks_summary(&app.ui.detail_rows.rows, &tr)
+        app.ui.detail_rows.summary(&tr)
     );
-    let paths: Vec<std::path::PathBuf> = app.ui.detail_rows.rows.iter().map(|r| r.path.clone()).collect();
+    let rows = &app.ui.detail_rows;
     detail_header(
         ui,
         |ui| {
@@ -165,10 +184,10 @@ fn detail(app: &mut GuiApp, ui: &mut Ui, tr: Tr, name: &str) -> Vec<UiAction> {
         &meta,
         |ui| {
             if button(ui, ButtonKind::Primary, Some(Icon::Play), tr.t("artists.play_all")).clicked() {
-                actions.push(UiAction::PlayTracks { paths: paths.clone(), start: 0 });
+                actions.push(UiAction::PlayTracks { paths: rows.paths(), start: 0 });
             }
             if button(ui, ButtonKind::Secondary, Some(Icon::Queue), tr.t("menu.add_to_queue")).clicked() {
-                actions.push(UiAction::Enqueue(paths.clone()));
+                actions.push(UiAction::Enqueue(rows.paths()));
             }
         },
     );

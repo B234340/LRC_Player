@@ -8,7 +8,7 @@ pub mod state_file;
 
 pub use json_store::JsonStore;
 pub use library_sync::{FileStamp, ScanSync, SyncStats};
-pub use meta_cache::{MetaCache, SharedMetaCache, TrackMetadataRow};
+pub use meta_cache::{MetaCache, ScanWrite, SharedMetaCache, TrackMetadataRow};
 pub use playlists_file::PlaylistsFile;
 pub use sqlite_store::SqliteStore;
 pub use state_file::StateFile;

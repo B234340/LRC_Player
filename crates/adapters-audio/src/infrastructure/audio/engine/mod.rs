@@ -21,6 +21,9 @@
 //! ```
 
 mod autoeq_fit;
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod bench_support;
 pub(crate) mod channel_map;
 mod convert;
 mod crossfeed;

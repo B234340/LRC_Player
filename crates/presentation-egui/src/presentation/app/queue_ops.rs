@@ -27,6 +27,7 @@ impl GuiApp {
     /// (`navigator.inserted` / `removed` / `remap`): rebuilding it here would reshuffle the
     /// whole cycle and replay what was already heard.
     pub(crate) fn on_queue_changed(&mut self) {
+        self.queue_changed();
         self.update_gapless_next();
         self.save_state();
     }
@@ -39,6 +40,7 @@ impl GuiApp {
         }
         let start = start.min(paths.len() - 1);
         self.queue = paths;
+        self.queue_changed();
         self.current_queue_index = None;
         self.navigator.invalidate();
         if self.navigator.shuffle() {

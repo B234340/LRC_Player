@@ -154,14 +154,42 @@ fn hires_side(needed_px: f32) -> Option<u32> {
 /// Play-tab artwork result: (track, regular, blurred background).
 pub(crate) type PlayArtwork = (String, Option<egui::TextureHandle>, Option<egui::TextureHandle>);
 
+/// Per-track slots by artwork mode, so a lookup borrows the track path instead of building a
+/// `(String, mode)` key for every visible row every frame.
+#[derive(Default)]
+struct TrackSlots(HashMap<ArtworkMode, HashMap<String, TrackSlot>>);
+
+impl TrackSlots {
+    fn get(&self, track: &str, mode: ArtworkMode) -> Option<&TrackSlot> {
+        self.0.get(&mode)?.get(track)
+    }
+
+    fn insert(&mut self, (track, mode): TrackKey, slot: TrackSlot) {
+        self.0.entry(mode).or_default().insert(track, slot);
+    }
+
+    fn remove(&mut self, (track, mode): &TrackKey) {
+        if let Some(m) = self.0.get_mut(mode) {
+            m.remove(track);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 pub(crate) struct ArtworkLoader {
     queue: Arc<(Mutex<Queue>, Condvar)>,
     rx: Receiver<Done>,
     /// Sources uploaded (or being decoded) — shared with the worker to skip re-decoding.
     known_sources: Arc<Mutex<HashSet<String>>>,
-    tracks: HashMap<TrackKey, TrackSlot>,
+    tracks: TrackSlots,
     sources: HashMap<String, SourceTexture>,
     albums: HashMap<String, AlbumSlot>,
+    /// `AlbumSlot::Ready` entries in `albums` (textures held), kept in step by
+    /// [`Self::set_album`] / [`Self::remove_album`].
+    ready_albums: usize,
     play_result: Option<PlayArtwork>,
     /// The track whose Play-tab artwork was requested last; results for others are stale.
     play_wanted: String,
@@ -187,9 +215,10 @@ impl ArtworkLoader {
             queue,
             rx,
             known_sources,
-            tracks: HashMap::new(),
+            tracks: TrackSlots::default(),
             sources: HashMap::new(),
             albums: HashMap::new(),
+            ready_albums: 0,
             play_result: None,
             play_wanted: String::new(),
             hires: None,
@@ -208,27 +237,21 @@ impl ArtworkLoader {
 
     /// Thumbnail for a list row; `None` while loading or when the track has no artwork.
     pub(crate) fn track_thumbnail(&mut self, track: &str, mode: ArtworkMode) -> Option<egui::TextureHandle> {
-        let key = (track.to_string(), mode);
-        match self.tracks.get(&key) {
-            Some(TrackSlot::Pending) | Some(TrackSlot::Missing) => None,
-            Some(TrackSlot::Source(source)) => match self.sources.get_mut(source) {
-                Some(entry) => {
+        match self.tracks.get(track, mode) {
+            Some(TrackSlot::Pending) | Some(TrackSlot::Missing) => return None,
+            Some(TrackSlot::Source(source)) => {
+                if let Some(entry) = self.sources.get_mut(source) {
                     entry.last_used = self.frame;
-                    Some(entry.texture.clone())
+                    return Some(entry.texture.clone());
                 }
-                None => {
-                    // Evicted: ask again.
-                    self.tracks.insert(key.clone(), TrackSlot::Pending);
-                    self.push(Job::Track { key });
-                    None
-                }
-            },
-            None => {
-                self.tracks.insert(key.clone(), TrackSlot::Pending);
-                self.push(Job::Track { key });
-                None
+                // Evicted: ask again.
             }
+            None => {}
         }
+        let key = (track.to_string(), mode);
+        self.tracks.insert(key.clone(), TrackSlot::Pending);
+        self.push(Job::Track { key });
+        None
     }
 
     /// Cover for an album card; `None` while loading or when the album has no artwork.
@@ -242,7 +265,7 @@ impl ArtworkLoader {
             }
             Some(_) => None,
             None => {
-                self.albums.insert(key.to_string(), AlbumSlot::Pending);
+                self.set_album(key.to_string(), AlbumSlot::Pending);
                 self.push(Job::Album { key: key.to_string(), tracks: tracks() });
                 None
             }
@@ -341,10 +364,10 @@ impl ArtworkLoader {
                         ),
                         None => AlbumSlot::Missing,
                     };
-                    self.albums.insert(key, slot);
+                    self.set_album(key, slot);
                 }
                 Done::AlbumDropped { key } => {
-                    self.albums.remove(&key);
+                    self.remove_album(&key);
                 }
                 Done::Play { track, regular, blur } => {
                     let regular = regular.map(|img| {
@@ -382,18 +405,26 @@ impl ArtworkLoader {
         }
     }
 
+    fn set_album(&mut self, key: String, slot: AlbumSlot) {
+        let ready = matches!(slot, AlbumSlot::Ready(..));
+        let was_ready = matches!(self.albums.insert(key, slot), Some(AlbumSlot::Ready(..)));
+        self.ready_albums = self.ready_albums + usize::from(ready) - usize::from(was_ready);
+    }
+
+    fn remove_album(&mut self, key: &str) {
+        if matches!(self.albums.remove(key), Some(AlbumSlot::Ready(..))) {
+            self.ready_albums -= 1;
+        }
+    }
+
     /// Advances the LRU clock and evicts textures beyond the budget.
     pub(crate) fn end_frame(&mut self) {
         self.frame += 1;
         if self.hires.as_ref().is_some_and(|h| h.last_used + HIRES_GRACE_FRAMES < self.frame) {
             self.hires = None;
         }
-        let ready_albums = self
-            .albums
-            .values()
-            .filter(|s| matches!(s, AlbumSlot::Ready(..)))
-            .count();
-        let total = self.sources.len() + ready_albums;
+        debug_assert_eq!(self.ready_albums, self.albums.values().filter(|s| matches!(s, AlbumSlot::Ready(..))).count());
+        let total = self.sources.len() + self.ready_albums;
         if total <= MAX_TEXTURES {
             return;
         }
@@ -416,8 +447,11 @@ impl ArtworkLoader {
                 break;
             }
             if is_album {
-                // Forget it entirely so it is reloaded when visible again.
-                self.albums.remove(&key);
+                // Forget it entirely so it is reloaded when visible again (a candidate is
+                // always a ready album).
+                if matches!(self.albums.remove(&key), Some(AlbumSlot::Ready(..))) {
+                    self.ready_albums -= 1;
+                }
             } else {
                 self.sources.remove(&key);
                 if let Some(known) = known.as_mut() {
@@ -434,6 +468,7 @@ impl ArtworkLoader {
         self.tracks.clear();
         self.sources.clear();
         self.albums.clear();
+        self.ready_albums = 0;
         if let Ok(mut known) = self.known_sources.lock() {
             known.clear();
         }

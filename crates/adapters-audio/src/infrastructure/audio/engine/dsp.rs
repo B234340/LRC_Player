@@ -211,20 +211,41 @@ impl BiquadCoeffs {
     /// Magnitude response (dB) at `freq_hz`, evaluated from the coefficients the filter
     /// actually runs with.
     pub(crate) fn magnitude_db(&self, freq_hz: f32, sample_rate: u32) -> f32 {
-        let w = 2.0 * std::f64::consts::PI * freq_hz as f64 / sample_rate.max(1) as f64;
-        let (s1, c1) = w.sin_cos();
-        let (s2, c2) = (2.0 * w).sin_cos();
-        let (b0, b1, b2) = (self.b0, self.b1, self.b2);
-        let (a1, a2) = (self.a1, self.a2);
-        // H(e^jw) = (b0 + b1 e^-jw + b2 e^-2jw) / (1 + a1 e^-jw + a2 e^-2jw)
-        let nr = b0 + b1 * c1 + b2 * c2;
-        let ni = -(b1 * s1 + b2 * s2);
-        let dr = 1.0 + a1 * c1 + a2 * c2;
-        let di = -(a1 * s1 + a2 * s2);
-        let num = nr * nr + ni * ni;
-        let den = (dr * dr + di * di).max(1.0e-300);
-        (10.0 * (num / den).max(1.0e-300).log10()) as f32
+        cascade_magnitude_db(std::slice::from_ref(self), freq_hz, sample_rate)
     }
+
+    /// |H(e^jw)|² from `cos w`, `sin w`, `cos 2w`, `sin 2w`.
+    #[inline(always)]
+    fn power(&self, c1: f64, s1: f64, c2: f64, s2: f64) -> (f64, f64) {
+        // H(e^jw) = (b0 + b1 e^-jw + b2 e^-2jw) / (1 + a1 e^-jw + a2 e^-2jw)
+        let nr = self.b0 + self.b1 * c1 + self.b2 * c2;
+        let ni = -(self.b1 * s1 + self.b2 * s2);
+        let dr = 1.0 + self.a1 * c1 + self.a2 * c2;
+        let di = -(self.a1 * s1 + self.a2 * s2);
+        (nr * nr + ni * ni, dr * dr + di * di)
+    }
+}
+
+/// Magnitude response (dB) of the cascade of `filters` at `freq_hz`: one `sin_cos` per
+/// frequency and one `log10` per cascade instead of per filter. The per-filter ratio is
+/// clamped like a single filter's response, so the result equals the sum of the filters'
+/// own responses (in dB).
+pub(crate) fn cascade_magnitude_db(filters: &[BiquadCoeffs], freq_hz: f32, sample_rate: u32) -> f32 {
+    let w = 2.0 * std::f64::consts::PI * freq_hz as f64 / sample_rate.max(1) as f64;
+    let (s1, c1) = w.sin_cos();
+    let (c2, s2) = (2.0 * c1 * c1 - 1.0, 2.0 * s1 * c1);
+    let mut db = 0.0f64;
+    let mut ratio = 1.0f64;
+    for b in filters {
+        let (num, den) = b.power(c1, s1, c2, s2);
+        ratio *= (num / den.max(1.0e-300)).max(1.0e-300);
+        // Keep the product in range; flush it into the dB sum before it under/overflows.
+        if !(1.0e-150..=1.0e150).contains(&ratio) {
+            db += 10.0 * ratio.log10();
+            ratio = 1.0;
+        }
+    }
+    (db + 10.0 * ratio.log10()) as f32
 }
 
 /// Peaking EQ matched to the analog prototype's magnitude at DC, at `f0` and at Nyquist
@@ -515,6 +536,7 @@ const HEADROOM_GRID: usize = 512;
 /// sit), so narrow high-Q peaks are not missed between grid points. Interacting filters
 /// (overlapping boosts, a cut inside a boost) are therefore accounted for exactly, unlike the
 /// cruder "sum of all positive gains" bound which over-attenuates.
+#[cfg(test)]
 pub(crate) fn max_boost_db(
     eq: &EqSettings,
     peq: &ParametricEq,
@@ -523,6 +545,17 @@ pub(crate) fn max_boost_db(
 ) -> f32 {
     let eqc = EqCoeffs::from_settings(eq, sample_rate);
     let peqc = PeqCoeffs::from_settings(peq, sample_rate);
+    max_boost_db_from(&eqc, &peqc, peq, side, sample_rate)
+}
+
+/// [`max_boost_db`] from already designed coefficients (`peq` gives the centre frequencies).
+fn max_boost_db_from(
+    eqc: &EqCoeffs,
+    peqc: &PeqCoeffs,
+    peq: &ParametricEq,
+    side: PeqSide,
+    sample_rate: u32,
+) -> f32 {
     let set = peqc.side(side);
     let filters: Vec<BiquadCoeffs> = eqc
         .bands
@@ -537,28 +570,22 @@ pub(crate) fn max_boost_db(
     }
     let hi = sample_rate as f32 * 0.49;
     let lo = 10.0f32.min(hi);
-    let mut freqs: Vec<f32> = (0..HEADROOM_GRID)
-        .map(|i| lo * (hi / lo).powf(i as f32 / (HEADROOM_GRID - 1) as f32))
-        .collect();
-    if eqc.active {
-        freqs.extend(EQ_FREQUENCIES_HZ.iter().copied());
-    }
-    if peqc.active {
-        freqs.extend(
-            peq.used_filters(side)
-                .iter()
-                .map(|f| f.sanitized().freq_hz),
-        );
-    }
-    freqs
+    let grid =
+        (0..HEADROOM_GRID).map(|i| lo * (hi / lo).powf(i as f32 / (HEADROOM_GRID - 1) as f32));
+    let centres_eq = eqc
+        .active
+        .then_some(EQ_FREQUENCIES_HZ.iter().copied())
         .into_iter()
+        .flatten();
+    let centres_peq = peqc
+        .active
+        .then(|| peq.used_filters(side).iter().map(|f| f.sanitized().freq_hz))
+        .into_iter()
+        .flatten();
+    grid.chain(centres_eq)
+        .chain(centres_peq)
         .filter(|f| *f > 0.0 && *f <= hi)
-        .map(|f| {
-            filters
-                .iter()
-                .map(|b| b.magnitude_db(f, sample_rate))
-                .sum::<f32>()
-        })
+        .map(|f| cascade_magnitude_db(&filters, f, sample_rate))
         .fold(f32::MIN, f32::max)
 }
 
@@ -569,6 +596,17 @@ pub(crate) fn max_boost_db(
 pub(crate) fn auto_headroom_db(eq: &EqSettings, peq: &ParametricEq, sample_rate: u32) -> f32 {
     let eqc = EqCoeffs::from_settings(eq, sample_rate);
     let peqc = PeqCoeffs::from_settings(peq, sample_rate);
+    auto_headroom_db_from(&eqc, &peqc, peq, sample_rate)
+}
+
+/// [`auto_headroom_db`] from already designed coefficients (`peq` gives the PEQ's sides and
+/// centre frequencies).
+pub(crate) fn auto_headroom_db_from(
+    eqc: &EqCoeffs,
+    peqc: &PeqCoeffs,
+    peq: &ParametricEq,
+    sample_rate: u32,
+) -> f32 {
     if !eqc.active && !peqc.active {
         return 0.0;
     }
@@ -577,7 +615,7 @@ pub(crate) fn auto_headroom_db(eq: &EqSettings, peq: &ParametricEq, sample_rate:
         .sides()
         .iter()
         .map(|&side| {
-            max_boost_db(eq, peq, side, sample_rate)
+            max_boost_db_from(eqc, peqc, peq, side, sample_rate)
                 + pre(eqc.active, eqc.preamp)
                 + pre(peqc.active, peqc.side(side).preamp)
         })
@@ -620,13 +658,7 @@ pub fn combined_response_db(
     let preamps = pre(eqc.active, eqc.preamp) + pre(peqc.active, set.preamp);
     freqs
         .iter()
-        .map(|&f| {
-            preamps
-                + filters
-                    .iter()
-                    .map(|b| b.magnitude_db(f, sample_rate))
-                    .sum::<f32>()
-        })
+        .map(|&f| preamps + cascade_magnitude_db(&filters, f, sample_rate))
         .collect()
 }
 
@@ -639,6 +671,26 @@ pub fn auto_headroom_preview_db(eq: &EqSettings, peq: &ParametricEq, sample_rate
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cascade_response_is_the_sum_of_the_filters_responses() {
+        let fs = 48_000;
+        let mut eq = EqSettings {
+            enabled: true,
+            ..Default::default()
+        };
+        for (i, g) in eq.bands_db.iter_mut().enumerate() {
+            *g = if i % 2 == 0 { 9.0 } else { -11.0 };
+        }
+        let c = EqCoeffs::from_settings(&eq, fs);
+        let filters: Vec<BiquadCoeffs> = c.bands.to_vec();
+        for f in [10.0f32, 31.0, 440.0, 1000.0, 7_777.0, 20_000.0, 23_500.0] {
+            let sum: f32 = filters.iter().map(|b| b.magnitude_db(f, fs)).sum();
+            let cascade = cascade_magnitude_db(&filters, f, fs);
+            assert!((sum - cascade).abs() < 1e-3, "{f} Hz: {sum} vs {cascade}");
+        }
+        assert_eq!(cascade_magnitude_db(&[], 1000.0, fs), 0.0);
+    }
 
     #[test]
     fn zero_gain_eq_is_bypass() {
