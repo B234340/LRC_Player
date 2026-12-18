@@ -25,7 +25,10 @@
 //!   the page stops asking (page left, window shrunk, track changed);
 //! * the Play-tab artwork may come from a larger cover downloaded for the album
 //!   (`cover_fetch.rs`), passed with the request; the size of the source it was made from is
-//!   reported back ([`PlayArtwork::source_side`]) so a small cover can be replaced.
+//!   reported back ([`PlayArtwork::source_side`]) so a small cover can be replaced;
+//! * queue thumbnails and album cards use that downloaded cover too ([`OnlineArt`], passed
+//!   with the request) when the album's own artwork is small or missing; their slots are
+//!   rebuilt when a cover is downloaded for the album ([`ArtworkLoader::forget_online_key`]).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
@@ -83,10 +86,29 @@ pub(crate) const ALBUM_COVER_CANDIDATES: usize = 32;
 
 type TrackKey = (String, ArtworkMode);
 
+/// The downloaded cover of a track's or album card's album, passed with thumbnail requests.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct OnlineArt {
+    /// Cache key of the album (`cover_fetch::cover_key`): the thumbnail is rebuilt when a cover
+    /// is downloaded for it ([`ArtworkLoader::forget_online_key`]).
+    pub(crate) key: Option<String>,
+    /// The cached cover, when the setting is on and one exists; used when the album's own
+    /// artwork is under [`LOW_RES_SIDE`] px or missing.
+    pub(crate) path: Option<PathBuf>,
+}
+
+/// Thumbnail slots that depend on an album's downloaded cover.
+#[derive(Default)]
+struct OnlineSlots {
+    tracks: Vec<TrackKey>,
+    albums: Vec<String>,
+}
+
 enum Job {
-    Track { key: TrackKey },
+    /// `online`: the album's downloaded cover (used when its own artwork is small or missing).
+    Track { key: TrackKey, online: Option<PathBuf> },
     /// Cover of the album `key` (title + owner), searched in these track files.
-    Album { key: String, tracks: Vec<String> },
+    Album { key: String, tracks: Vec<String>, online: Option<PathBuf> },
     /// `online`: a downloaded cover tried before the track's own artwork.
     Play { track: String, online: Option<PathBuf> },
     PlayHires { track: String, side: u32, online: Option<PathBuf> },
@@ -214,6 +236,8 @@ pub(crate) struct ArtworkLoader {
     play_wanted: String,
     /// Downloaded cover passed with that request (also used for the sharper copy).
     play_online: Option<PathBuf>,
+    /// Slots to rebuild when a cover is downloaded for an album, by cover key.
+    online_slots: HashMap<String, OnlineSlots>,
     hires: Option<HiresArt>,
     frame: u64,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -243,6 +267,7 @@ impl ArtworkLoader {
             play_result: None,
             play_wanted: String::new(),
             play_online: None,
+            online_slots: HashMap::new(),
             hires: None,
             frame: 0,
             worker,
@@ -258,7 +283,8 @@ impl ArtworkLoader {
     }
 
     /// Thumbnail for a list row; `None` while loading or when the track has no artwork.
-    pub(crate) fn track_thumbnail(&mut self, track: &str, mode: ArtworkMode) -> Option<egui::TextureHandle> {
+    /// `online` (the album's downloaded cover) is only called when the thumbnail is requested.
+    pub(crate) fn track_thumbnail(&mut self, track: &str, mode: ArtworkMode, online: impl FnOnce() -> OnlineArt) -> Option<egui::TextureHandle> {
         match self.tracks.get(track, mode) {
             Some(TrackSlot::Pending) | Some(TrackSlot::Missing) => return None,
             Some(TrackSlot::Source(source)) => {
@@ -272,14 +298,19 @@ impl ArtworkLoader {
         }
         let key = (track.to_string(), mode);
         self.tracks.insert(key.clone(), TrackSlot::Pending);
-        self.push(Job::Track { key });
+        let online = online();
+        if let Some(cover_key) = online.key {
+            self.online_slots.entry(cover_key).or_default().tracks.push(key.clone());
+        }
+        self.push(Job::Track { key, online: online.path });
         None
     }
 
     /// Cover for an album card; `None` while loading or when the album has no artwork.
-    /// `key` identifies the album (title + owner: two albums may share a title); `tracks`
-    /// lists its track files, only called when the cover has to be requested.
-    pub(crate) fn album_cover(&mut self, key: &str, tracks: impl FnOnce() -> Vec<String>) -> Option<egui::TextureHandle> {
+    /// `key` identifies the album (title + owner: two albums may share a title); `request`
+    /// gives its track files and its downloaded cover, only called when the cover has to be
+    /// requested.
+    pub(crate) fn album_cover(&mut self, key: &str, request: impl FnOnce() -> (Vec<String>, OnlineArt)) -> Option<egui::TextureHandle> {
         match self.albums.get_mut(key) {
             Some(AlbumSlot::Ready(texture, last_used)) => {
                 *last_used = self.frame;
@@ -288,7 +319,11 @@ impl ArtworkLoader {
             Some(_) => None,
             None => {
                 self.set_album(key.to_string(), AlbumSlot::Pending);
-                self.push(Job::Album { key: key.to_string(), tracks: tracks() });
+                let (tracks, online) = request();
+                if let Some(cover_key) = online.key {
+                    self.online_slots.entry(cover_key).or_default().albums.push(key.to_string());
+                }
+                self.push(Job::Album { key: key.to_string(), tracks, online: online.path });
                 None
             }
         }
@@ -441,6 +476,18 @@ impl ArtworkLoader {
         }
     }
 
+    /// A cover was downloaded for the album `cover_key`: its queue thumbnails and album cards
+    /// are requested again (and pick it up when their own artwork is small or missing).
+    pub(crate) fn forget_online_key(&mut self, cover_key: &str) {
+        let Some(slots) = self.online_slots.remove(cover_key) else { return };
+        for key in &slots.tracks {
+            self.tracks.remove(key);
+        }
+        for key in &slots.albums {
+            self.remove_album(key);
+        }
+    }
+
     /// Advances the LRU clock and evicts textures beyond the budget.
     pub(crate) fn end_frame(&mut self) {
         self.frame += 1;
@@ -489,6 +536,7 @@ impl ArtworkLoader {
     /// Forgets everything (after a scan / library clear); the worker drops its folder cache.
     pub(crate) fn clear(&mut self) {
         self.hires = None;
+        self.online_slots.clear();
         self.tracks.clear();
         self.sources.clear();
         self.albums.clear();
@@ -568,7 +616,7 @@ impl Worker {
             while q.jobs.len() > MAX_PENDING_JOBS {
                 if let Some(job) = q.jobs.pop_front() {
                     let dropped = match job {
-                        Job::Track { key } => Some(Done::TrackDropped { key }),
+                        Job::Track { key, .. } => Some(Done::TrackDropped { key }),
                         Job::Album { key, .. } => Some(Done::AlbumDropped { key }),
                         Job::PlayHires { track, side, .. } => Some(Done::PlayHiresDropped { track, side }),
                         Job::Play { .. } | Job::ClearCaches => None,
@@ -595,8 +643,8 @@ impl Worker {
     fn run(mut self) {
         while let Some(job) = self.next_job() {
             let done = match job {
-                Job::Track { key } => self.load_track(key),
-                Job::Album { key, tracks } => Done::Album { image: self.load_album(&tracks), key },
+                Job::Track { key, online } => self.load_track(key, online.as_deref()),
+                Job::Album { key, tracks, online } => Done::Album { image: self.load_album(&tracks, online.as_deref()), key },
                 Job::Play { track, online } => self.load_play(track, online.as_deref()),
                 Job::PlayHires { track, side, online } => {
                     let image = self.load_play_hires(&track, side, online.as_deref());
@@ -642,18 +690,31 @@ impl Worker {
         larger_cover(own, pick_cover_file(&listing, None))
     }
 
-    fn load_track(&mut self, key: TrackKey) -> Done {
+    /// Short side of a track's own artwork as `mode` would find it (headers only; 0 = none).
+    fn own_side(&mut self, track: &Path, mode: ArtworkMode) -> u32 {
+        let file = self.cover_file(track).map_or(0, |f| file_image_side(&f));
+        if mode == ArtworkMode::FileOnly || file >= LOW_RES_SIDE {
+            return file;
+        }
+        file.max(extract_embedded_bytes(track).map_or(0, |b| bytes_image_side(&b)))
+    }
+
+    fn load_track(&mut self, key: TrackKey, online: Option<&Path>) -> Done {
         let track = PathBuf::from(&key.0);
         let file_source = |w: &mut Worker| {
             w.cover_file(&track)
                 .map(|p| (p.to_string_lossy().into_owned(), Some(p)))
         };
         let embedded_source = || (format!("embedded:{}", key.0), None::<PathBuf>);
-        let order: Vec<Option<(String, Option<PathBuf>)>> = match key.1 {
+        let mut order: Vec<Option<(String, Option<PathBuf>)>> = match key.1 {
             ArtworkMode::FileOnly => vec![file_source(self)],
             ArtworkMode::FileFirst => vec![file_source(self), Some(embedded_source())],
             ArtworkMode::EmbeddedFirst => vec![Some(embedded_source()), file_source(self)],
         };
+        // The album's downloaded cover first when the track's own artwork is small or missing.
+        if let Some(online) = online.filter(|_| self.own_side(&track, key.1) < LOW_RES_SIDE) {
+            order.insert(0, Some((online.to_string_lossy().into_owned(), Some(online.to_path_buf()))));
+        }
         for (source, file) in order.into_iter().flatten() {
             let already = self
                 .known_sources
@@ -679,7 +740,21 @@ impl Worker {
         Done::TrackMissing { key }
     }
 
-    fn load_album(&mut self, candidates: &[String]) -> Option<egui::ColorImage> {
+    fn load_album(&mut self, candidates: &[String], online: Option<&Path>) -> Option<egui::ColorImage> {
+        if let Some(online) = online {
+            // The downloaded cover when the album's own artwork is small or missing.
+            let own = candidates
+                .iter()
+                .find_map(|t| self.cover_file(Path::new(t)))
+                .map(|f| file_image_side(&f))
+                .filter(|&s| s >= LOW_RES_SIDE)
+                .unwrap_or_else(|| candidates.first().map_or(0, |t| self.own_side(Path::new(t), ArtworkMode::FileFirst)));
+            if own < LOW_RES_SIDE {
+                if let Some(img) = decode_file_thumb(online, ALBUM_THUMB_SIDE) {
+                    return Some(to_color_image(square_thumbnail(img, ALBUM_THUMB_SIDE)));
+                }
+            }
+        }
         for location in candidates {
             if let Some(cover) = self.cover_file(Path::new(location)) {
                 if let Some(img) = decode_file_thumb(&cover, ALBUM_THUMB_SIDE) {
@@ -1099,6 +1174,55 @@ mod tests {
         assert_eq!(find_cover_file(&track), Some(disc.join("cover.png")));
     }
 
+    /// Album cards and queue thumbnails use the album's downloaded cover when its own artwork
+    /// is small or missing, and keep a large own cover.
+    #[test]
+    fn thumbnails_use_the_downloaded_cover_only_for_small_or_missing_art() {
+        let dir = tempfile::tempdir().unwrap();
+        let save = |path: &Path, side: u32, rgb: [u8; 3]| image::RgbImage::from_pixel(side, side, image::Rgb(rgb)).save(path).unwrap();
+        let online = dir.path().join("online.png");
+        save(&online, 900, [0, 0, 255]);
+        let blue = egui::Color32::from_rgb(0, 0, 255);
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut worker = Worker::new(Arc::default(), Arc::default(), tx, egui::Context::default());
+        for (name, own, expect_online) in [("small", Some(300), true), ("large", Some(800), false), ("none", None, true)] {
+            let album = dir.path().join(name);
+            std::fs::create_dir_all(&album).unwrap();
+            if let Some(side) = own {
+                save(&album.join("cover.png"), side, [255, 0, 0]);
+            }
+            let track = album.join("01.flac").to_string_lossy().into_owned();
+            let card = worker.load_album(std::slice::from_ref(&track), Some(&online));
+            assert_eq!(card.map(|c| c.pixels[0] == blue), Some(expect_online), "album {name}");
+            assert!(worker.load_album(std::slice::from_ref(&track), None).is_some() == own.is_some(), "without download: {name}");
+            match worker.load_track((track.clone(), ArtworkMode::FileFirst), Some(&online)) {
+                Done::TrackDecoded { source, image, .. } => {
+                    assert_eq!(source == online.to_string_lossy(), expect_online, "track {name}");
+                    assert_eq!(image.pixels[0] == blue, expect_online);
+                }
+                Done::TrackLinked { source, .. } => assert!(expect_online && source == online.to_string_lossy(), "shared source: {name}"),
+                _ => panic!("track {name}: no thumbnail"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_downloaded_cover_rebuilds_the_albums_thumbnails() {
+        let ctx = egui::Context::default();
+        let mut loader = ArtworkLoader::new(ctx);
+        let art = || OnlineArt { key: Some("k".into()), path: None };
+        loader.album_cover("album", || (vec![], art()));
+        loader.track_thumbnail("/m/t.flac", ArtworkMode::FileFirst, art);
+        loader.album_cover("other", || (vec![], OnlineArt::default()));
+        assert!(loader.albums.contains_key("album") && loader.tracks.get("/m/t.flac", ArtworkMode::FileFirst).is_some());
+        loader.forget_online_key("unknown");
+        assert!(loader.albums.contains_key("album"));
+        loader.forget_online_key("k");
+        assert!(!loader.albums.contains_key("album"), "requested again when drawn");
+        assert!(loader.tracks.get("/m/t.flac", ArtworkMode::FileFirst).is_none());
+        assert!(loader.albums.contains_key("other"), "other albums keep theirs");
+    }
+
     #[test]
     fn hires_side_policy() {
         assert_eq!(hires_side(0.0), None);
@@ -1122,8 +1246,8 @@ mod tests {
         }
         let (tx, _rx) = crossbeam_channel::unbounded();
         let mut worker = Worker::new(Arc::default(), Arc::default(), tx, egui::Context::default());
-        let queen = worker.load_album(&tracks[0]).expect("cover of the first album");
-        let abba = worker.load_album(&tracks[1]).expect("cover of the second album");
+        let queen = worker.load_album(&tracks[0], None).expect("cover of the first album");
+        let abba = worker.load_album(&tracks[1], None).expect("cover of the second album");
         assert_ne!(queen.pixels[0], abba.pixels[0], "same title, different albums: different covers");
         assert_eq!(queen.pixels[0], egui::Color32::from_rgb(255, 0, 0));
         let _ = std::fs::remove_dir_all(&root);
@@ -1207,7 +1331,7 @@ mod tests {
             let (lock, cvar) = &*loader.queue;
             let mut q = lock.lock().unwrap();
             q.jobs.push_back(Job::Play { track: "x".into(), online: None });
-            q.jobs.push_back(Job::Album { key: "k".into(), tracks: vec![] });
+            q.jobs.push_back(Job::Album { key: "k".into(), tracks: vec![], online: None });
             cvar.notify_one();
         }
         loader.clear();

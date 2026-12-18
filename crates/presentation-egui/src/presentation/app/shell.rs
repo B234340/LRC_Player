@@ -268,12 +268,15 @@ impl GuiApp {
         let cur = self.current_queue_index.unwrap_or(0);
         let near = cur.saturating_sub(10)..(cur + 60).min(len);
         let mut arts = QueueArts::new();
+        let online_dir = self.online_art_dir();
         for i in (0..30.min(len)).chain(near) {
             if arts.contains_key(&i) {
                 continue;
             }
-            let path = self.queue_rows.rows[i].path.to_string_lossy();
-            if let Some(t) = self.artwork.track_thumbnail(&path, super::ArtworkMode::FileFirst).as_ref() {
+            let row = &self.queue_rows.rows[i];
+            let path = row.path.to_string_lossy();
+            let online = || super::cover_fetch::online_art(online_dir.as_deref(), &row.artist, &row.album);
+            if let Some(t) = self.artwork.track_thumbnail(&path, super::ArtworkMode::FileFirst, online).as_ref() {
                 arts.insert(i, Tex::from(t));
             }
         }

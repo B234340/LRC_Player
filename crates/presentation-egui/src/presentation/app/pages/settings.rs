@@ -74,6 +74,8 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
             settings_row(ui, false, tr.t("settings.fetch_artwork"), Some(tr.t("settings.fetch_artwork_hint")), |ui| {
                 if toggle_switch(ui, &mut app.config.fetch_artwork_online).changed() {
                     app.save_config();
+                    // Thumbnails use downloaded covers only while it is on: rebuild them.
+                    app.artwork.clear();
                 }
             });
             crate::presentation::app::cover_batch::cover_batch_row(app, ui, tr);

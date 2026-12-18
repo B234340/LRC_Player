@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::presentation::app::artwork_loader::ALBUM_COVER_CANDIDATES;
+use crate::presentation::app::cover_fetch::album_art_request;
 use eframe::egui::{self, pos2, vec2, CursorIcon, FontId, Rect, ScrollArea, Sense, Ui};
 
 use super::{albums::{detail_art_size, detail_header}, avatar, back_nav, hash_key, loading};
@@ -199,6 +199,7 @@ fn detail(app: &mut GuiApp, ui: &mut Ui, tr: Tr, name: &str) -> Vec<UiAction> {
         ui.label(theme::title(ui, tr.t("nav.albums")).color(pal.text));
         ui.add_space(6.0);
         let card = 118.0;
+        let online_dir = app.online_art_dir();
         ScrollArea::horizontal().id_salt(("artist_albums", name)).max_height(card + 46.0).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 16.0;
@@ -208,7 +209,7 @@ fn detail(app: &mut GuiApp, ui: &mut Ui, tr: Tr, name: &str) -> Vec<UiAction> {
                     let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(&album.title);
                     let art = Rect::from_min_size(rect.min, vec2(card, card));
                     if ui.is_rect_visible(rect) {
-                        let tex = app.artwork.album_cover(&album.key, || app.library.album_paths(&album.key, ALBUM_COVER_CANDIDATES));
+                        let tex = app.artwork.album_cover(&album.key, || album_art_request(&app.library, &album.key, online_dir.as_deref()));
                         paint_artwork(ui, art, tex.as_ref().map(Tex::from), 8, &album.title);
                         if resp.hovered() {
                             ui.painter().rect_filled(art, 8.0, egui::Color32::from_black_alpha(40));

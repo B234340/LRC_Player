@@ -438,8 +438,9 @@ impl GuiApp {
                 }
             }
         }
-        // The playing track's album got a cover: show it now.
+        // Thumbnails of the album are rebuilt; the playing track's album shows it now.
         for (key, path) in saved {
+            self.artwork.forget_online_key(&key);
             let playing = cover_key(self.play_artist.as_deref(), self.play_album.as_deref());
             if self.config.fetch_artwork_online && playing.as_deref() == Some(key.as_str()) && self.play_online_cover.is_none() {
                 self.use_online_cover(path);

@@ -21,6 +21,8 @@ use eframe::egui;
 use lrc_player_application::config::Language;
 use lrc_player_application::infrastructure::artwork::online_cover::{self, CoverQuery, CoverSource};
 
+use crate::presentation::app::artwork_loader::{OnlineArt, ALBUM_COVER_CANDIDATES};
+use crate::presentation::app::library_index::LibraryIndex;
 use crate::presentation::app::GuiApp;
 
 /// Artwork whose source is smaller than this (short side, px) gets a lookup.
@@ -132,6 +134,25 @@ fn prune(dir: &Path, keep: usize) {
     }
 }
 
+/// The downloaded cover of the album (`artist`, `album`) for a thumbnail request; `dir` is
+/// [`GuiApp::online_art_dir`] (`None` while the setting is off: then nothing).
+pub(crate) fn online_art(dir: Option<&Path>, artist: &str, album: &str) -> OnlineArt {
+    let Some(dir) = dir else { return OnlineArt::default() };
+    let Some(key) = cover_key(Some(artist), Some(album)) else { return OnlineArt::default() };
+    OnlineArt { path: cached_cover(dir, &key), key: Some(key) }
+}
+
+/// What an album card of the library album `key` asks the artwork loader for: the track files
+/// searched for its cover and its downloaded cover (keyed by its first track's artist + album,
+/// like the playback lookup).
+pub(crate) fn album_art_request(library: &LibraryIndex, key: &str, dir: Option<&Path>) -> (Vec<String>, OnlineArt) {
+    let online = library.album_rows(key).first().map_or_else(OnlineArt::default, |&i| {
+        let row = &library.rows[i];
+        online_art(dir, &row.artist, &row.album)
+    });
+    (library.album_paths(key, ALBUM_COVER_CANDIDATES), online)
+}
+
 /// iTunes store countries to search, the UI language's first.
 pub(crate) fn countries(language: Language) -> [&'static str; 2] {
     match language {
@@ -144,6 +165,12 @@ impl GuiApp {
     /// Cover cache folder (none without persistence, e.g. in tests).
     pub(crate) fn online_covers_dir(&self) -> Option<PathBuf> {
         if self.persist { online_covers_dir() } else { None }
+    }
+
+    /// Cover cache folder for thumbnails: `None` while the setting is off (downloaded covers are
+    /// shown only while it is on) or without persistence.
+    pub(crate) fn online_art_dir(&self) -> Option<PathBuf> {
+        if self.config.fetch_artwork_online { self.online_covers_dir() } else { None }
     }
 
     /// The downloaded cover of the playing track's album, when the setting is on and one is
@@ -233,6 +260,7 @@ impl GuiApp {
         match result {
             Ok(CoverOutcome::Saved { path, side, source }) => {
                 tracing::info!("album art: {side} px cover from {source:?} for {track}");
+                self.artwork.forget_online_key(key);
                 // Still the same album playing (the track may have changed to another of it).
                 let same_album = cover_key(self.play_artist.as_deref(), self.play_album.as_deref()).as_deref() == Some(key);
                 if self.config.fetch_artwork_online && same_album && self.play_online_cover.is_none() {
