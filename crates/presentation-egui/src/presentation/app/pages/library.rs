@@ -10,7 +10,7 @@ use crate::presentation::ui::{
     format::format_count,
     i18n::Tr,
     views::{track_table, Column, IndexMode, TableLinks, TrackTableProps},
-    widgets::{search_box, section_header},
+    widgets::{search_box, section_header, ButtonKind},
     UiAction,
 };
 
@@ -39,22 +39,28 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
         format!("{} / {} {}", format_count(shown), format_count(total), tr.t("table.tracks_count"))
     };
     let focus = app.ui.focus_search;
+    let scanning = app.scanning;
     let query = &mut app.ui.library_query;
+    let mut rescan = None;
+    // Header actions are laid out right to left: [search] [rescan].
     section_header(ui, tr.t("nav.library"), Some(&count), |ui| {
+        rescan = super::rescan_button(ui, &tr, ButtonKind::Ghost, scanning);
         let w = (ui.available_width() * 0.5).clamp(180.0, 320.0);
         search_box(ui, egui::Id::new("library_search"), query, w, focus, &tr);
     });
+    let mut actions = Vec::new();
+    super::apply_rescan_click(app, rescan, &mut actions);
     ui.add_space(12.0);
     if !app.library.loaded {
         loading(ui, tr.t("library.loading"));
-        return Vec::new();
+        return actions;
     }
     let columns = library_columns(&app.ui.library_columns);
     let playing = app.is_playing();
     let entries = playlist_entries(&app.playlists, &tr);
     let now = (!app.play_path.is_empty()).then(|| Path::new(app.play_path.as_str()));
     let favorites = crate::presentation::app::playlists::favorite_lookup(&app.favorites);
-    track_table(
+    actions.extend(track_table(
         ui,
         &TrackTableProps {
             id_salt: "library",
@@ -75,5 +81,6 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
             tr,
         },
         &mut app.ui.library_table,
-    )
+    ));
+    actions
 }

@@ -6,6 +6,7 @@ use lrc_player_application::infrastructure::audio::engine::{Crossfeed, Crossfeed
 
 use crate::presentation::app::GuiApp;
 use crate::presentation::ui::{
+    format::format_count,
     i18n::Tr,
     icons::paint_icon,
     shortcuts::SHORTCUT_LIST,
@@ -93,6 +94,16 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
         });
 
         // ---------------- playback ----------------
+        let scanning = app.scanning;
+        let mut rescan = None;
+        settings_section(ui, tr.t("settings.library"), None, |ui| {
+            let tracks = format!("{} {}", format_count(app.library.rows.len()), tr.t("table.tracks_count"));
+            settings_row(ui, true, tr.t("settings.rescan"), Some(tr.t("settings.rescan_hint")), |ui| {
+                rescan = super::rescan_button(ui, &tr, ButtonKind::Secondary, scanning);
+                ui.label(theme::muted(ui, &tracks));
+            });
+        });
+        super::apply_rescan_click(app, rescan, &mut actions);
         settings_section(ui, tr.t("settings.playback"), Some(tr.t("settings.playback_hint")), |ui| {
             let active = app.active_output_device.clone();
             settings_row(ui, true, tr.t("settings.output_device"), active.as_deref(), |ui| {

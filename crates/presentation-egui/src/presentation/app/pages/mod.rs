@@ -28,6 +28,35 @@ use crate::presentation::ui::{
 
 pub(crate) use artists::ArtistFilter;
 
+/// What the rescan button was clicked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RescanClick {
+    Rescan,
+    Cancel,
+}
+
+/// [再スキャン], or [スキャンを中止] while a scan runs: the Folders page button, also on the
+/// Library page and in Settings.
+pub(super) fn rescan_button(ui: &mut Ui, tr: &Tr, kind: ButtonKind, scanning: bool) -> Option<RescanClick> {
+    if scanning {
+        button(ui, kind, Some(Icon::Close), tr.t("folders.cancel_scan")).clicked().then_some(RescanClick::Cancel)
+    } else {
+        button(ui, kind, Some(Icon::Refresh), tr.t("folders.rescan"))
+            .on_hover_text(tr.t("library.rescan_hint"))
+            .clicked()
+            .then_some(RescanClick::Rescan)
+    }
+}
+
+/// Applies a [`rescan_button`] click.
+pub(super) fn apply_rescan_click(app: &mut GuiApp, click: Option<RescanClick>, actions: &mut Vec<UiAction>) {
+    match click {
+        Some(RescanClick::Rescan) => actions.push(UiAction::Rescan),
+        Some(RescanClick::Cancel) => app.request_scan_cancel(),
+        None => {}
+    }
+}
+
 /// Cached rows of a detail page (album / artist / playlist).
 #[derive(Default)]
 pub(crate) struct DetailRows {
