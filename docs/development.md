@@ -81,13 +81,17 @@ APP_SCREENS_DIR=/tmp/screens \
 ## ポータブル版を作る
 
 ```bash
-python3 tools/package/package_portable.py
+python3 tools/package/package_portable.py                    # Windows（既定）
 # → dist/LRC_Player-<バージョン>-win64-portable.zip
+python3 tools/package/package_portable.py --platform macos   # macOS（Apple Silicon、Mac でビルド）
+# → dist/LRC_Player-<バージョン>-macos-arm64-portable.zip
 ```
 
-- `dist` プロファイル（release ＋ シンボル削除 ＋ thin LTO）で Windows 向けにビルドし、
-  1 つのフォルダー `LRC_Player-<バージョン>-win64-portable/` を zip にします。
-- 中身：`LRCPlayer.exe`、`README.txt`（利用者向けの説明）、`tools/lrc_align/`。
+- `dist` プロファイル（release ＋ シンボル削除 ＋ thin LTO）でビルドし、
+  1 つのフォルダー `LRC_Player-<バージョン>-<プラットフォーム>-portable/` を zip にします。
+- 中身：`LRCPlayer.exe`（macOS は `LRCPlayer`）、`README.txt`（利用者向けの説明）、`tools/lrc_align/`。
+  macOS 版の zip は実行権限を保ったまま格納します。
+- `README.txt` の文面はスクリプト内にあります（インターネット接続の説明は両方で共通）。
 - ビルド済みのものをまとめ直すだけなら `--no-build`。
 - バージョンは `apps/gui/Cargo.toml` の `version` から取ります。
 
