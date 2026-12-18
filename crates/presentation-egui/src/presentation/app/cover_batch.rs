@@ -6,8 +6,8 @@
 //!   a cover saved here is found when a track of the album plays. Covers go to
 //!   `data/cache/online_covers`; music files are never changed.
 //! - **Which albums:** those whose artwork (cover file next to the track, else the embedded
-//!   picture; read from the image header only) is under [`LOW_RES_SIDE`] px. Albums with no
-//!   artwork at all are left alone, as in the single lookup. Albums with a cached cover, or
+//!   picture; read from the image header only) is under [`LOW_RES_SIDE`] px, or that have no
+//!   artwork at all, as in the single lookup. Albums with a cached cover, or
 //!   looked up without success less than 30 days ago, are skipped.
 //! - **Explicit action, setting on:** the row is enabled only while "Fetch better album art"
 //!   is on (covers are shown only then), and nothing is sent until the dialog is confirmed.
@@ -65,7 +65,7 @@ const PROBE_TRACKS: usize = 3;
 pub(crate) struct AlbumItem {
     pub key: String,
     pub query: CoverQuery,
-    /// Short side of the album's own artwork (px, > 0 and < [`LOW_RES_SIDE`]).
+    /// Short side of the album's own artwork (px, < [`LOW_RES_SIDE`]; 0 = none).
     pub side: u32,
 }
 
@@ -107,7 +107,7 @@ pub(crate) fn find_candidates(rows: &[TrackRow], dir: &Path, now: SystemTime, si
             continue;
         }
         let side = tracks.iter().map(|t| side_of(t)).find(|&s| s > 0).unwrap_or(0);
-        if side > 0 && side < LOW_RES_SIDE {
+        if side < LOW_RES_SIDE {
             out.items.push(AlbumItem { key, query, side });
         }
     }
@@ -690,7 +690,7 @@ mod tests {
     }
 
     #[test]
-    fn candidates_are_small_art_albums_without_cache_or_recent_miss() {
+    fn candidates_are_small_or_missing_art_albums_without_cache_or_recent_miss() {
         let dir = tempfile::tempdir().unwrap();
         let rows = [
             row("/m/a1.flac", "A", "Small"),
@@ -716,7 +716,7 @@ mod tests {
             }
         };
         let f = find_candidates(&rows, d, SystemTime::now(), &mut side_of);
-        assert_eq!(f.items, vec![item("A", "Small", 300), item("G", "Second Track Has Art", 300)]);
+        assert_eq!(f.items, vec![item("A", "Small", 300), item("C", "No Art", 0), item("G", "Second Track Has Art", 300)]);
         assert_eq!((f.cached, f.recent), (1, 1));
         assert!(!probed.contains(&"/m/a2.flac".to_string()), "one track with artwork is enough");
         assert!(!probed.iter().any(|p| p.contains("/m/d") || p.contains("/m/e")), "cached / missed albums are not probed");

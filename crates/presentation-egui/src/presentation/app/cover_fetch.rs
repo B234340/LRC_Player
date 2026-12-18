@@ -1,8 +1,8 @@
-//! Larger album art from online catalogues when the playing track's own artwork is small.
+//! Album art from online catalogues when the playing track's own artwork is small or missing.
 //!
 //! When "Fetch better album art" is on (off by default) and the Now Playing cover was made
 //! from an image whose short side is under [`LOW_RES_SIDE`] px (a small embedded picture or
-//! cover file), the album title + artist are looked up once per album and session
+//! cover file), or the track has no artwork at all, the album title + artist are looked up once per album and session
 //! (`online_cover`: iTunes Search API, then MusicBrainz + Cover Art Archive). A found cover is
 //! kept only when it decodes and is clearly larger ([`MIN_FETCHED_SIDE`] px and more than the
 //! current one), and is saved to `data/cache/online_covers/<key>.<ext>`; the audio files and
@@ -11,8 +11,7 @@
 //! remembered (tried again next session).
 //!
 //! A cached cover is used for the Now Playing page (cover, sharper copy and backdrop), the
-//! desktop lyrics window and the OS media overlay, only while the setting is on. Tracks with
-//! no artwork at all are left alone.
+//! desktop lyrics window and the OS media overlay, only while the setting is on.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -170,7 +169,8 @@ impl GuiApp {
             // Tags of files outside the library arrive with the probe.
             && self.lyrics_discovered_for == self.play_path
             && self.play_online_cover.is_none()
-            && self.play_art_source_side.is_some_and(|s| s > 0 && s < LOW_RES_SIDE);
+            // Small artwork, or none at all (0).
+            && self.play_art_source_side.is_some_and(|s| s < LOW_RES_SIDE);
         if !wanted {
             return None;
         }
@@ -308,7 +308,7 @@ mod tests {
     }
 
     #[test]
-    fn lookups_are_opt_in_and_only_for_small_artwork() {
+    fn lookups_are_opt_in_and_only_for_small_or_missing_artwork() {
         use crate::presentation::app::tests::test_app;
         let dir = tempfile::tempdir().unwrap();
         let ctx = egui::Context::default();
@@ -323,10 +323,14 @@ mod tests {
 
         app.config.fetch_artwork_online = true;
         let key = app.better_cover_wanted().expect("small artwork, setting on");
-        for side in [0, LOW_RES_SIDE, 1400] {
+        for side in [LOW_RES_SIDE, 1400] {
             app.play_art_source_side = Some(side);
-            assert!(app.better_cover_wanted().is_none(), "no artwork or large enough: {side}");
+            assert!(app.better_cover_wanted().is_none(), "large enough: {side}");
         }
+        app.play_art_source_side = Some(0);
+        assert!(app.better_cover_wanted().is_some(), "no artwork at all");
+        app.play_art_source_side = None;
+        assert!(app.better_cover_wanted().is_none(), "artwork not loaded yet");
         app.play_art_source_side = Some(300);
         app.play_album = None;
         assert!(app.better_cover_wanted().is_none(), "album unknown");
