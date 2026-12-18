@@ -414,6 +414,7 @@ impl GuiApp {
                 cover_job: None,
                 cover_tried: Default::default(),
                 lyric_batch: Default::default(),
+                cover_batch: Default::default(),
                 exclude_input: String::new(),
                 last_toast: None,
                 window: state.window,

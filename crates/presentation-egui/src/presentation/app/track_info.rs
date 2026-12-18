@@ -25,30 +25,9 @@ pub(crate) struct TrackInfoResult {
     pub(crate) cover: Option<PathBuf>,
 }
 
-/// Cover file next to the track (cover/folder/front.*, then `<stem>.*`).
+/// Cover file of the track (next to it, or in the album folder above a disc folder).
 pub(crate) fn find_cover_file(track: &Path) -> Option<PathBuf> {
-    let parent = track.parent()?;
-    let stem = track.file_stem()?.to_string_lossy().to_lowercase();
-    let mut best: Option<(u8, u64, PathBuf)> = None;
-    for entry in std::fs::read_dir(parent).ok()?.flatten() {
-        let name = entry.file_name().to_string_lossy().to_lowercase();
-        let Some((base, ext)) = name.rsplit_once('.') else { continue };
-        if !matches!(ext, "jpg" | "jpeg" | "png" | "webp") {
-            continue;
-        }
-        let priority = if matches!(base, "cover" | "folder" | "front") {
-            1
-        } else if base == stem {
-            2
-        } else {
-            continue;
-        };
-        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-        if best.as_ref().is_none_or(|(bp, bs, _)| priority < *bp || (priority == *bp && size > *bs)) {
-            best = Some((priority, size, entry.path()));
-        }
-    }
-    best.map(|(_, _, p)| p)
+    crate::presentation::app::artwork_loader::find_cover_file(track)
 }
 
 /// Cached embedded covers kept at most (the oldest are deleted beyond this).

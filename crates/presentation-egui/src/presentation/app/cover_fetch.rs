@@ -29,11 +29,12 @@ pub(crate) const LOW_RES_SIDE: u32 = 600;
 /// A downloaded cover smaller than this (short side, px) is not worth using.
 const MIN_FETCHED_SIDE: u32 = 800;
 /// Size asked from the iTunes artwork server (the Now Playing page shows up to 2048 px).
-const REQUEST_SIDE: u32 = 2048;
+pub(crate) const REQUEST_SIDE: u32 = 2048;
 /// How long a "no usable cover" result stops new lookups of the album.
 const MISS_RETRY: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-/// Cached covers (and miss markers) kept at most; the oldest are deleted beyond this.
-const MAX_CACHED: usize = 500;
+/// Cached covers (and miss markers) kept at most; the oldest are deleted beyond this. Large
+/// enough for a bulk run over a big library (`cover_batch.rs`) not to evict its own results.
+const MAX_CACHED: usize = 5000;
 const COVER_EXTS: [&str; 3] = ["jpg", "png", "webp"];
 
 /// Result of a lookup (computed on the worker, including writing the cache file).
@@ -78,13 +79,13 @@ fn miss_path(dir: &Path, key: &str) -> PathBuf {
 }
 
 /// Whether `key` was looked up without a usable result less than [`MISS_RETRY`] ago.
-fn recent_miss(dir: &Path, key: &str, now: SystemTime) -> bool {
+pub(crate) fn recent_miss(dir: &Path, key: &str, now: SystemTime) -> bool {
     std::fs::metadata(miss_path(dir, key))
         .and_then(|m| m.modified())
         .is_ok_and(|at| now.duration_since(at).map_or(true, |age| age < MISS_RETRY))
 }
 
-fn mark_miss(dir: &Path, key: &str) {
+pub(crate) fn mark_miss(dir: &Path, key: &str) {
     if std::fs::create_dir_all(dir).is_ok() {
         let _ = std::fs::write(miss_path(dir, key), b"");
         prune(dir, MAX_CACHED);
@@ -133,7 +134,7 @@ fn prune(dir: &Path, keep: usize) {
 }
 
 /// iTunes store countries to search, the UI language's first.
-fn countries(language: Language) -> [&'static str; 2] {
+pub(crate) fn countries(language: Language) -> [&'static str; 2] {
     match language {
         Language::Ja => ["JP", "US"],
         _ => ["US", "JP"],
@@ -142,7 +143,7 @@ fn countries(language: Language) -> [&'static str; 2] {
 
 impl GuiApp {
     /// Cover cache folder (none without persistence, e.g. in tests).
-    fn online_covers_dir(&self) -> Option<PathBuf> {
+    pub(crate) fn online_covers_dir(&self) -> Option<PathBuf> {
         if self.persist { online_covers_dir() } else { None }
     }
 
@@ -157,7 +158,7 @@ impl GuiApp {
     }
 
     /// Shows `path` as the playing track's artwork (the current cover stays until it is ready).
-    fn use_online_cover(&mut self, path: PathBuf) {
+    pub(crate) fn use_online_cover(&mut self, path: PathBuf) {
         self.play_online_cover = Some(path.clone());
         self.artwork.request_play_artwork(&self.play_path, Some(path));
     }

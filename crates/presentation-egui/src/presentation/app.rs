@@ -23,6 +23,7 @@
 //! [`UiAction`]: crate::presentation::ui::UiAction
 
 mod artwork;
+mod cover_batch;
 mod cover_fetch;
 mod audio_quality;
 mod auto_eq;
@@ -197,6 +198,8 @@ pub(crate) struct UiShell {
     pub(crate) cover_tried: std::collections::HashSet<String>,
     /// Bulk lyrics download for library tracks without lyrics (see `app/lyric_batch.rs`).
     pub(crate) lyric_batch: lyric_batch::LyricBatch,
+    /// Bulk album-art download for albums with small artwork (see `app/cover_batch.rs`).
+    pub(crate) cover_batch: cover_batch::CoverBatch,
     /// Running external lyric-timing job (see `app/lyric_align.rs`).
     pub(crate) align_job: Option<lyric_align::AlignJob>,
     /// Settings "Check" for the timing command.
@@ -516,6 +519,7 @@ impl App for GuiApp {
         self.artwork.poll(ctx);
         self.ensure_play_artwork();
         self.poll_cover_fetch(ctx);
+        self.poll_cover_batch();
         self.media.ensure_attached(frame, ctx);
         self.poll_media_controls();
         window_scale::install(frame);

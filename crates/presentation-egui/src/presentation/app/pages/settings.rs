@@ -76,6 +76,7 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
                     app.save_config();
                 }
             });
+            crate::presentation::app::cover_batch::cover_batch_row(app, ui, tr);
             settings_row(ui, false, tr.t("settings.lyric_size"), Some(tr.t("settings.lyric_size_hint")), |ui| {
                 let mut size = app.config.lyric_font_size;
                 ui.spacing_mut().slider_width = slider_width(ui, 160.0);

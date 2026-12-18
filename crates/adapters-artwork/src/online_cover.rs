@@ -66,6 +66,17 @@ impl CoverQuery {
 /// `countries` are iTunes store codes tried in turn (e.g. `["JP", "US"]`). `Ok(None)` when no
 /// catalogue has a matching album with artwork; `Err` only when every lookup failed (offline).
 pub fn fetch(query: &CoverQuery, countries: &[&str], side: u32) -> Result<Option<FoundCover>> {
+    fetch_with(query, countries, side, false)
+}
+
+/// [`fetch`] for bulk runs: `Ok(None)` only when every catalogue answered. When any lookup
+/// failed (offline, rate limited, server error) and no cover was found, the error is returned,
+/// so the caller does not remember the album as "not found" because of a transient failure.
+pub fn fetch_strict(query: &CoverQuery, countries: &[&str], side: u32) -> Result<Option<FoundCover>> {
+    fetch_with(query, countries, side, true)
+}
+
+fn fetch_with(query: &CoverQuery, countries: &[&str], side: u32, strict: bool) -> Result<Option<FoundCover>> {
     if !query.is_searchable() {
         return Ok(None);
     }
@@ -105,7 +116,7 @@ pub fn fetch(query: &CoverQuery, countries: &[&str], side: u32) -> Result<Option
     }
 
     match last_err {
-        Some(e) if !answered => Err(e),
+        Some(e) if strict || !answered => Err(e),
         _ => Ok(None),
     }
 }

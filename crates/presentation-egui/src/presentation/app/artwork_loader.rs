@@ -613,33 +613,7 @@ impl Worker {
         if let Some(listing) = self.dirs.get(dir) {
             return Arc::clone(listing);
         }
-        let mut entries = Vec::new();
-        if let Ok(read) = fs::read_dir(dir) {
-            for entry in read.flatten() {
-                let Some(name) = entry.file_name().to_str().map(|s| s.to_lowercase()) else {
-                    continue;
-                };
-                if !(name.ends_with(".jpg")
-                    || name.ends_with(".jpeg")
-                    || name.ends_with(".png")
-                    || name.ends_with(".webp"))
-                {
-                    continue;
-                }
-                let Ok(meta) = entry.metadata() else {
-                    continue;
-                };
-                if !meta.is_file() {
-                    continue;
-                }
-                entries.push(DirEntryInfo {
-                    lower_name: name,
-                    path: entry.path(),
-                    size: meta.len(),
-                });
-            }
-        }
-        let listing = Arc::new(entries);
+        let listing = Arc::new(list_image_files(dir));
         if self.dirs.len() >= MAX_DIR_CACHE {
             if let Some(old) = self.dir_order.pop_front() {
                 self.dirs.remove(&old);
@@ -656,25 +630,12 @@ impl Worker {
         let parent = track.parent()?;
         let stem = track.file_stem()?.to_string_lossy().to_lowercase();
         let listing = self.dir_listing(parent);
-        let mut best: Option<(u8, u64, &PathBuf)> = None;
-        for entry in listing.iter() {
-            let (base, _ext) = entry.lower_name.rsplit_once('.').unwrap_or((&entry.lower_name, ""));
-            let priority = if matches!(base, "cover" | "folder" | "front") {
-                1
-            } else if base == stem {
-                2
-            } else {
-                continue;
-            };
-            let better = match best {
-                None => true,
-                Some((bp, bs, _)) => priority < bp || (priority == bp && entry.size > bs),
-            };
-            if better {
-                best = Some((priority, entry.size, &entry.path));
-            }
+        if let Some(cover) = pick_cover_file(&listing, Some(&stem)) {
+            return Some(cover);
         }
-        best.map(|(_, _, p)| p.clone())
+        let album_dir = album_dir_of_disc(parent)?;
+        let listing = self.dir_listing(album_dir);
+        pick_cover_file(&listing, None)
     }
 
     fn load_track(&mut self, key: TrackKey) -> Done {
@@ -771,6 +732,94 @@ impl Worker {
             source_side,
         }
     }
+}
+
+/// Image files (jpg / jpeg / png / webp) directly in `dir`.
+fn list_image_files(dir: &Path) -> Vec<DirEntryInfo> {
+    let mut entries = Vec::new();
+    if let Ok(read) = fs::read_dir(dir) {
+        for entry in read.flatten() {
+            let Some(name) = entry.file_name().to_str().map(|s| s.to_lowercase()) else {
+                continue;
+            };
+            if !(name.ends_with(".jpg") || name.ends_with(".jpeg") || name.ends_with(".png") || name.ends_with(".webp")) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            entries.push(DirEntryInfo { lower_name: name, path: entry.path(), size: meta.len() });
+        }
+    }
+    entries
+}
+
+/// Whether a folder name is a disc folder of a multi-disc album ("Disc 1", "CD2", "disk_01",
+/// "ディスク1"): a disc word followed by a number.
+pub(crate) fn is_disc_folder(name: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    ["disc", "disk", "cd", "ディスク"].iter().any(|word| {
+        name.strip_prefix(word).is_some_and(|rest| {
+            rest.trim_start_matches([' ', '\u{3000}', '_', '-', '.', '#']).chars().next().is_some_and(char::is_numeric)
+        })
+    })
+}
+
+/// The album folder above a disc folder (`Album/Disc 1` → `Album`), where multi-disc albums
+/// usually keep their `cover.jpg`.
+pub(crate) fn album_dir_of_disc(dir: &Path) -> Option<&Path> {
+    dir.file_name().and_then(|n| n.to_str()).filter(|n| is_disc_folder(n))?;
+    dir.parent()
+}
+
+/// Cover file of `track` without the worker's folder cache (see [`Worker::cover_file`]):
+/// `cover` / `folder` / `front` or `<stem>.*` next to it, else `cover` / `folder` / `front`
+/// in the album folder when the track sits in a disc folder.
+pub(crate) fn find_cover_file(track: &Path) -> Option<PathBuf> {
+    let parent = track.parent()?;
+    let stem = track.file_stem()?.to_string_lossy().to_lowercase();
+    pick_cover_file(&list_image_files(parent), Some(&stem)).or_else(|| pick_cover_file(&list_image_files(album_dir_of_disc(parent)?), None))
+}
+
+/// The cover file among `listing`: `cover` / `folder` / `front` first, then (with `stem`, a
+/// lowercased file stem) a picture named like the track; the largest file among equals.
+fn pick_cover_file(listing: &[DirEntryInfo], stem: Option<&str>) -> Option<PathBuf> {
+    let mut best: Option<(u8, u64, &PathBuf)> = None;
+    for entry in listing {
+        let (base, _ext) = entry.lower_name.rsplit_once('.').unwrap_or((&entry.lower_name, ""));
+        let priority = if matches!(base, "cover" | "folder" | "front") {
+            1
+        } else if Some(base) == stem {
+            2
+        } else {
+            continue;
+        };
+        let better = match best {
+            None => true,
+            Some((bp, bs, _)) => priority < bp || (priority == bp && entry.size > bs),
+        };
+        if better {
+            best = Some((priority, entry.size, &entry.path));
+        }
+    }
+    best.map(|(_, _, p)| p.clone())
+}
+
+/// Short side (px) of the artwork the Now Playing page would show for `track` without a
+/// downloaded cover (cover file next to it, else the embedded picture), read from the image
+/// header only; 0 when it has none. Blocking: for worker threads (bulk album-art lookup).
+pub(crate) fn own_artwork_side(track: &Path) -> u32 {
+    let header_side = |dims: Option<(u32, u32)>| dims.map(|(w, h)| w.min(h)).filter(|&s| s > 0);
+    let from_file = find_cover_file(track).and_then(|cover| header_side(image::io::Reader::open(cover).ok()?.with_guessed_format().ok()?.into_dimensions().ok()));
+    from_file
+        .or_else(|| {
+            let bytes = extract_embedded_bytes(track)?;
+            header_side(image::io::Reader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok())
+        })
+        .unwrap_or(0)
 }
 
 fn decode_file(path: &Path) -> Option<DynamicImage> {
@@ -933,6 +982,39 @@ fn to_color_image(image: DynamicImage) -> egui::ColorImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disc_folders_are_recognised() {
+        for name in ["Disc 1", "DISC2", "disc_01", "Disk 3", "CD1", "cd 2", "CD-1", "Disc 1 - Live", "ディスク1", "Disc １"] {
+            assert!(is_disc_folder(name), "{name}");
+        }
+        for name in ["Discography", "CDs", "Disco Hits", "1", "Bonus", "cd", "Disc One"] {
+            assert!(!is_disc_folder(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn multi_disc_albums_use_the_cover_of_the_album_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let album = dir.path().join("繁殖");
+        for disc in ["Disc 1", "Disc 2", "Extras"] {
+            std::fs::create_dir_all(album.join(disc)).unwrap();
+            std::fs::write(album.join(disc).join("01.flac"), b"x").unwrap();
+        }
+        let cover = album.join("cover.jpg");
+        std::fs::write(&cover, b"jpg").unwrap();
+        assert_eq!(find_cover_file(&album.join("Disc 1/01.flac")), Some(cover.clone()));
+        assert_eq!(find_cover_file(&album.join("Disc 2/01.flac")), Some(cover.clone()));
+        assert_eq!(find_cover_file(&album.join("Extras/01.flac")), None, "only disc folders look one level up");
+        // A cover of the disc itself wins.
+        let disc_cover = album.join("Disc 2/folder.png");
+        std::fs::write(&disc_cover, b"png").unwrap();
+        assert_eq!(find_cover_file(&album.join("Disc 2/01.flac")), Some(disc_cover));
+        // The cached worker lookup follows the same rule.
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut worker = Worker::new(Arc::default(), Arc::default(), tx, egui::Context::default());
+        assert_eq!(worker.cover_file(&album.join("Disc 1/01.flac")), Some(cover));
+    }
 
     #[test]
     fn hires_side_policy() {

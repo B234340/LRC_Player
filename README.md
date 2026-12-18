@@ -32,6 +32,7 @@ and WASAPI exclusive output. The UI is Japanese by default (English is available
 - フォルダーを登録してスキャン（MP3 / FLAC / WAV / AAC / M4A / OGG）
 - ライブラリ・アルバム・アーティスト・プレイリスト・再生キュー、お気に入り
 - ジャケットが小さい曲は、高画質のアルバムアートを iTunes / MusicBrainz から取得して表示（オンにしたときだけ）
+- 設定からライブラリ全体のアルバムアートをまとめて取得することもできます（確認ダイアログ付き・途中で中止可）
 - 検索と並べ替え、キーボードショートカット、メディアキー、ドラッグ＆ドロップ
 
 <p>
