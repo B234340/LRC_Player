@@ -435,10 +435,14 @@ impl GuiApp {
                 // are refreshed by the ~4 fps tick; nothing extra is scheduled for them.
                 let time_based_visible = self.ui.page == Page::NowPlaying
                     || self.ui.right_panel == Some(RightPanel::Lyrics);
-                if time_based_visible {
-                    ctx.request_repaint_after(self.time_based_tick());
+                let tick = if time_based_visible { self.time_based_tick() } else { REPAINT_IDLE_PLAYING };
+                if tick == REPAINT_TIME_BASED {
+                    // Animating: frames on the refresh-aligned clock shared with the desktop
+                    // lyrics (see `frame_pacer`).
+                    ctx.request_repaint_after(frame_pacer::animation_delay(frame_pacer::Window::Main, tick));
                 } else {
-                    ctx.request_repaint_after(REPAINT_IDLE_PLAYING);
+                    frame_pacer::still(frame_pacer::Window::Main);
+                    ctx.request_repaint_after(tick);
                 }
             }
             // The position is frozen; the engine event that ends the state wakes the UI.
@@ -498,7 +502,7 @@ impl App for GuiApp {
     /// the gapless successor is queued and the OS media overlay stays current in the
     /// background.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        frame_pacer::pace();
+        frame_pacer::begin(frame_pacer::Window::Main);
         self.poll_fonts(ctx);
         self.poll_device_names();
         crate::presentation::ui::theme::sync(ctx, self.ui.theme, self.ui.accent);

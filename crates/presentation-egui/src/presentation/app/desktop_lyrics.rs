@@ -463,7 +463,7 @@ impl GuiApp {
 
         let settings = self.config.desktop_lyrics.sanitized();
         if !settings.enabled {
-            super::frame_pacer::set_shared(false);
+            super::frame_pacer::still(super::frame_pacer::Window::Overlay);
             if self.ui.desktop_lyrics.open.take().is_some() {
                 // Not shown this pass: egui closes the window at the end of the next one.
                 self.ui.desktop_lyrics.key = None;
@@ -476,9 +476,6 @@ impl GuiApp {
         }
 
         self.update_desktop_lyrics_feed(ctx, settings);
-        // The main window yields frames to the animating overlay (see `frame_pacer`).
-        let overlay_paused = lock(&self.ui.desktop_lyrics.shared).passthrough;
-        super::frame_pacer::set_shared(self.is_playing() && !overlay_paused);
 
         let dl = &mut self.ui.desktop_lyrics;
         if dl.open.is_none() {
@@ -662,6 +659,10 @@ fn monitor_hints(ctx: &egui::Context, saved: Option<WindowStateDto>) -> (Option<
 fn overlay_ui(ui: &mut egui::Ui, class: ViewportClass, shared: &Arc<Mutex<Shared>>) {
     let ctx = ui.ctx().clone();
     let native = class != ViewportClass::EmbeddedWindow;
+    if native {
+        // Shares refresh-aligned frame cycles with the main window (see `frame_pacer`).
+        super::frame_pacer::begin(super::frame_pacer::Window::Overlay);
+    }
     let mut sh = lock(shared);
     let mut wake_main = false;
     let mut paused = false;
@@ -815,10 +816,18 @@ fn overlay_ui(ui: &mut egui::Ui, class: ViewportClass, shared: &Arc<Mutex<Shared
     // the window, which redraws it. Not the main window's virtual-desktop cloak: the topmost
     // overlay normally stays visible across desktops.
     let paused = paused || crate::presentation::app::window_scale::session_hidden();
-    let next = (!paused)
-        .then(|| next_repaint(feed.playing && feed.sample.advancing, karaoke_line, to_next))
-        .flatten()
-        .map(|d| if d.is_zero() { karaoke_frame } else { d });
+    let next = (!paused).then(|| next_repaint(feed.playing && feed.sample.advancing, karaoke_line, to_next)).flatten();
+    // Karaoke frames: on the frame clock shared with the main window (Windows), else paced by
+    // lateness ([`karaoke_interval`]).
+    let animating = native && next.is_some_and(|d| d.is_zero());
+    let next = match next {
+        Some(d) if d.is_zero() && animating => Some(super::frame_pacer::animation_delay(super::frame_pacer::Window::Overlay, karaoke_frame)),
+        Some(d) if d.is_zero() => Some(karaoke_frame),
+        other => other,
+    };
+    if !animating {
+        super::frame_pacer::still(super::frame_pacer::Window::Overlay);
+    }
     lock(shared).pacing.requested = next;
     if let Some(d) = next {
         ctx.request_repaint_after(d);
