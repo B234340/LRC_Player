@@ -299,6 +299,8 @@ impl GuiApp {
             device_names,
             devices_rx,
             no_output_device: false,
+            sleep_timer: None,
+            sleep_fade_active: false,
             preferred_output_device: cfg.preferred_output_device.clone(),
             active_output_device: None,
 

@@ -414,3 +414,45 @@ fn minimized_window_still_processes_engine_and_workers() {
     }
     let _ = a;
 }
+
+#[test]
+fn sleep_timer_at_end_of_track_stops_before_the_next_one() {
+    use crate::presentation::ui::{SleepTimerChoice, SleepTimerStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.wav");
+    let b = dir.path().join("b.wav");
+    write_wav(&a, 0.6);
+    write_wav(&b, 0.6);
+    let a = a.to_string_lossy().into_owned();
+    let b = b.to_string_lossy().into_owned();
+
+    let ctx = egui::Context::default();
+    let mut app = test_app(&ctx, dir.path(), true);
+    let mut frame = eframe::Frame::_new_kittest();
+    app.set_shuffle(false);
+    app.set_repeat(RepeatMode::Off);
+    app.play_now(vec![a.clone(), b.clone()]);
+    app.dispatch(&ctx, UiAction::SetSleepTimer(SleepTimerChoice::EndOfTrack));
+    assert_eq!(app.sleep_status(), Some(SleepTimerStatus::EndOfTrack));
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline && app.sleep_timer.is_some() {
+        run_frame(&ctx, &mut app, &mut frame);
+        assert_eq!(app.pending_next, None, "no gapless successor while the timer waits for the end");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(app.sleep_timer, None, "the timer fired at the end of the track");
+    assert_eq!(app.current_queue_index, Some(1), "the queue moved on to the next track");
+    assert_eq!(app.play_path, b);
+    for _ in 0..10 {
+        run_frame(&ctx, &mut app, &mut frame);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!app.is_playing(), "the next track is not played");
+
+    // Minutes: shown as remaining time; cancelling clears it.
+    app.dispatch(&ctx, UiAction::SetSleepTimer(SleepTimerChoice::Minutes(15)));
+    assert!(matches!(app.sleep_status(), Some(SleepTimerStatus::Remaining(s)) if s > 14 * 60 && s <= 15 * 60));
+    app.dispatch(&ctx, UiAction::SetSleepTimer(SleepTimerChoice::Off));
+    assert_eq!(app.sleep_status(), None);
+}

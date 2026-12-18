@@ -17,7 +17,7 @@ pub mod theme;
 pub mod views;
 pub mod widgets;
 
-pub use actions::{Page, RepeatMode, RightPanel, SortColumn, SortSpec, UiAction};
+pub use actions::{Page, RepeatMode, RightPanel, SleepTimerChoice, SleepTimerStatus, SortColumn, SortSpec, UiAction};
 pub use i18n::{Lang, Tr};
 pub use icons::Icon;
 pub use theme::{Accent, Palette, ThemeMode};

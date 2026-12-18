@@ -271,6 +271,10 @@ impl GuiApp {
                 // the queue changed right at the boundary, otherwise stop at the end.
                 let len = self.queue.len();
                 let next = self.navigator.next_auto(self.current_queue_index, len);
+                if self.sleep_at_end_of_track() {
+                    self.finish_sleep_at_end_of_track(next.filter(|_| self.current_queue_index.is_some()));
+                    return;
+                }
                 match next {
                     Some(index) if self.current_queue_index.is_some() => {
                         self.start_queue_index(index, true);
@@ -350,7 +354,7 @@ impl GuiApp {
             .as_ref()
             .is_none_or(|s| s.state != EngineState::Stopped);
         let len = self.queue.len();
-        let next = if active && self.current_queue_index.is_some() {
+        let next = if active && self.current_queue_index.is_some() && !self.sleep_at_end_of_track() {
             self.navigator
                 .next_auto(self.current_queue_index, len)
                 .and_then(|i| self.queue.get(i).map(|p| (i, p.clone())))
@@ -483,6 +487,7 @@ impl GuiApp {
             self.start_queue_index(index, true);
             return;
         }
+        self.restore_sleep_fade();
         if self.engine_has_current_track() {
             self.flush_seek_now();
             if let Some(engine) = &self.engine {

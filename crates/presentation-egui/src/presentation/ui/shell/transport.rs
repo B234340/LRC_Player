@@ -7,7 +7,7 @@ use eframe::egui::{
 };
 
 use crate::presentation::ui::{
-    actions::{Page, RepeatMode, RightPanel, UiAction},
+    actions::{Page, RepeatMode, RightPanel, SleepTimerChoice, SleepTimerStatus, UiAction},
     format::format_time,
     i18n::Tr,
     text,
@@ -48,6 +48,8 @@ pub struct TransportProps<'a> {
     /// The desktop lyrics window is shown / locked (click-through).
     pub desktop_lyrics: bool,
     pub desktop_lyrics_locked: bool,
+    /// A running sleep timer (badge on the play button; right-click sets it).
+    pub sleep: Option<SleepTimerStatus>,
     pub tr: Tr,
 }
 
@@ -242,10 +244,22 @@ pub fn transport_bar(ui: &mut Ui, props: &TransportProps<'_>) -> Vec<UiAction> {
         if icon_button_ex(&mut rui, Icon::Previous, 18.0, IconButtonStyle { enabled, color: Some(pal.text), ..Default::default() }, tr.t("transport.previous")).clicked() {
             actions.push(UiAction::Previous);
         }
-        let tip = if props.playing { tr.t("transport.pause") } else { tr.t("transport.play") };
-        if play_button(&mut rui, props.playing, 36.0, tip).clicked() {
+        let base_tip = if props.playing { tr.t("transport.pause") } else { tr.t("transport.play") };
+        let tip = match props.sleep {
+            Some(status) => format!("{base_tip}\n{}", sleep_status_text(status, &tr)),
+            None => format!("{base_tip}\n{}", tr.t("transport.sleep_hint")),
+        };
+        let pb = play_button(&mut rui, props.playing, 36.0, &tip);
+        if props.sleep.is_some() {
+            // Small accent dot: a sleep timer is running.
+            let c = pos2(pb.rect.right() - 3.0, pb.rect.top() + 4.0);
+            rui.painter().circle_filled(c, 5.0, pal.bg);
+            rui.painter().circle_filled(c, 3.5, pal.accent);
+        }
+        if pb.clicked() {
             actions.push(UiAction::PlayPause);
         }
+        pb.context_menu(|ui| sleep_timer_menu(ui, props.sleep, &tr, &mut actions));
         if icon_button_ex(&mut rui, Icon::Next, 18.0, IconButtonStyle { enabled, color: Some(pal.text), ..Default::default() }, tr.t("transport.next")).clicked() {
             actions.push(UiAction::Next);
         }
@@ -362,6 +376,40 @@ pub fn transport_bar(ui: &mut Ui, props: &TransportProps<'_>) -> Vec<UiAction> {
         }
     }
     actions
+}
+
+/// "スリープ: 残り 12 分" / "スリープ: この曲の終わりで".
+pub fn sleep_status_text(status: SleepTimerStatus, tr: &Tr) -> String {
+    match status {
+        SleepTimerStatus::Remaining(secs) if secs < 60 => tr.f("transport.sleep_seconds", &[&secs.max(1)]),
+        SleepTimerStatus::Remaining(secs) => tr.f("transport.sleep_minutes", &[&secs.div_ceil(60)]),
+        SleepTimerStatus::EndOfTrack => tr.t("transport.sleep_end_of_track_on").to_owned(),
+    }
+}
+
+/// Sleep timer choices (play button context menu).
+pub fn sleep_timer_menu(ui: &mut Ui, current: Option<SleepTimerStatus>, tr: &Tr, actions: &mut Vec<UiAction>) {
+    ui.label(RichText::new(tr.t("transport.sleep_timer")).strong());
+    if let Some(status) = current {
+        ui.label(RichText::new(sleep_status_text(status, tr)).small());
+    }
+    ui.separator();
+    let mut pick = |ui: &mut Ui, selected: bool, label: String, choice: SleepTimerChoice| {
+        if ui.selectable_label(selected, label).clicked() {
+            actions.push(UiAction::SetSleepTimer(choice));
+            ui.close();
+        }
+    };
+    pick(ui, current.is_none(), tr.t("transport.sleep_off").to_owned(), SleepTimerChoice::Off);
+    for m in SleepTimerChoice::MINUTES {
+        pick(ui, false, tr.f("transport.sleep_after", &[&m]), SleepTimerChoice::Minutes(m));
+    }
+    pick(
+        ui,
+        current == Some(SleepTimerStatus::EndOfTrack),
+        tr.t("transport.sleep_end_of_track").to_owned(),
+        SleepTimerChoice::EndOfTrack,
+    );
 }
 
 /// Desktop lyrics toggle: click shows / hides the window, or unlocks it while it is locked

@@ -76,6 +76,29 @@ pub struct SortSpec {
     pub descending: bool,
 }
 
+/// Sleep timer setting chosen in the transport bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SleepTimerChoice {
+    Off,
+    /// Pause after this many minutes.
+    Minutes(u32),
+    /// Stop when the playing track ends.
+    EndOfTrack,
+}
+
+impl SleepTimerChoice {
+    /// The choices offered in the menu (after "Off").
+    pub const MINUTES: [u32; 6] = [15, 30, 45, 60, 90, 120];
+}
+
+/// What the transport bar shows about a running sleep timer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SleepTimerStatus {
+    /// Seconds left (rounded up).
+    Remaining(u64),
+    EndOfTrack,
+}
+
 /// Every user intent the `ui` components can emit.
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiAction {
@@ -92,6 +115,8 @@ pub enum UiAction {
     ToggleMute,
     ToggleShuffle,
     CycleRepeat,
+    /// Set / cancel the sleep timer.
+    SetSleepTimer(SleepTimerChoice),
 
     // ----- navigation / chrome -----
     Navigate(Page),

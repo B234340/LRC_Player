@@ -166,6 +166,7 @@ impl GuiApp {
                         signal_open: self.ui.signal_open,
                         desktop_lyrics: self.config.desktop_lyrics.enabled,
                         desktop_lyrics_locked: self.config.desktop_lyrics.locked,
+                        sleep: self.sleep_status(),
                         tr,
                     },
                 ));

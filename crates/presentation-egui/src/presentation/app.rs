@@ -50,6 +50,7 @@ mod scan;
 pub mod scan_status;
 mod seek;
 mod shell;
+mod sleep_timer;
 mod spectrum;
 mod state;
 mod track_info;
@@ -229,6 +230,10 @@ pub struct GuiApp {
     /// The engine could not open any audio output (no device). Shown as a quiet indicator;
     /// cleared when `DeviceChanged` reports a device.
     pub(crate) no_output_device: bool,
+    /// Sleep timer (not persisted).
+    pub(crate) sleep_timer: Option<sleep_timer::SleepTimer>,
+    /// The engine volume is lowered by the sleep timer's fade-out.
+    pub(crate) sleep_fade_active: bool,
     /// Configured output device; `None` follows the system default.
     pub(crate) preferred_output_device: Option<String>,
     /// Device the engine currently renders to (from `DeviceChanged`).
@@ -509,6 +514,9 @@ impl App for GuiApp {
         self.poll_scan_status();
         self.poll_library_sync(ctx);
         self.poll_engine();
+        if let Some(wake) = self.poll_sleep_timer() {
+            ctx.request_repaint_after(wake);
+        }
         self.poll_track_info();
         self.poll_library();
         self.poll_loudness();

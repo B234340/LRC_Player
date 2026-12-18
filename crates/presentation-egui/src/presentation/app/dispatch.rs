@@ -350,6 +350,7 @@ impl GuiApp {
                 self.save_config();
             }
             UiAction::ToggleDesktopLyrics => self.toggle_desktop_lyrics(ctx),
+            UiAction::SetSleepTimer(choice) => self.set_sleep_timer(choice),
             UiAction::SetDesktopLyricsLocked(locked) => self.set_desktop_lyrics_locked(ctx, locked),
 
             // ----- EQ -----
