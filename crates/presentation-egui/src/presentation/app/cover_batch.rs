@@ -1,5 +1,5 @@
 //! Bulk download of larger album art for every library album whose own artwork is small
-//! (Settings → 表示 → 「アルバムアートをまとめて取得」).
+//! (Settings → 外観 → 「アルバムアートをまとめて取得」).
 //!
 //! - **Same albums, same cache as playback:** albums are the library's distinct (artist, album)
 //!   pairs, keyed with [`cover_key`] exactly like the Now Playing lookup (`cover_fetch.rs`), so
@@ -489,7 +489,7 @@ fn estimate(n: usize, tr: Tr) -> String {
     if minutes <= 1 { tr.t("lyrics_batch.about_a_minute").to_string() } else { tr.f("lyrics_batch.minutes", &[&format_count(minutes as usize)]) }
 }
 
-/// Settings → 表示: the bulk album-art row, its status line and the confirmation dialog.
+/// Settings → 外観: the bulk album-art row, its status line and the confirmation dialog.
 pub(crate) fn cover_batch_row(app: &mut GuiApp, ui: &mut Ui, tr: Tr) {
     let pal = theme::palette(ui);
     let ctx = ui.ctx().clone();

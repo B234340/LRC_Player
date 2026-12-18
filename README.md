@@ -5,7 +5,8 @@
 Windows を主な対象とし、macOS と Linux でもソースからビルドして使えます。
 
 *A desktop music player focused on synced lyrics (LRC) — karaoke-style word timing, a desktop
-lyrics window, loudness normalization, a parametric EQ with automatic fitting to a target curve,
+lyrics window, embedded lyrics, crossfade, playback speed, a sleep timer, play counts, loudness
+normalization, a parametric EQ with automatic fitting to a target curve,
 and WASAPI exclusive output. The UI is Japanese by default (English is available).*
 
 ![再生画面](docs/images/now_playing.png)
@@ -14,6 +15,7 @@ and WASAPI exclusive output. The UI is Japanese by default (English is available
 
 **歌詞**
 - 行単位・文字単位（`<mm:ss.xx>` タグ）の LRC を表示。文字単位はカラオケのように塗りつぶします
+- 曲ファイルに埋め込まれた歌詞（タイミング付き）も表示。オフセットを保存すると `.lrc` として書き出します（曲のファイルは変更しません）
 - 行単位の LRC も、読みの長さから文字のタイミングを推定して塗りつぶし（表示のみ・ファイルは変更しません）
 - 歌詞全体を行単位・文字単位でずらす機能、曲ごとのオフセット
 - デスクトップ歌詞：ほかのアプリの上に浮かぶ小さな歌詞ウィンドウ（透明度・アルバムアート・クリック透過）
@@ -26,12 +28,16 @@ and WASAPI exclusive output. The UI is Japanese by default (English is available
 - パラメトリック EQ の自動作成：ターゲットと測定データ（.txt / .csv）を読み込み、近づけるフィルターを計算。L/R 別の適用にも対応
 - AutoEq / Equalizer APO 形式の読み込み、クロスフィード、自動ヘッドルーム、ディザー
 - WASAPI 排他モード（Windows）と、再生中の信号経路の表示（ビットパーフェクトかどうか）
-- ギャップレス再生
+- ギャップレス再生と、曲間のクロスフェード（2〜12 秒。同じアルバムの曲はギャップレスのまま）
+- 再生速度（0.5〜2 倍）とスリープタイマー（15〜120 分後、または曲の終わりで停止）
 
 **ライブラリ**
-- フォルダーを登録してスキャン（MP3 / FLAC / WAV / AAC / M4A / OGG）
+- フォルダーを登録してスキャン（MP3 / FLAC / WAV / AAC / M4A・ALAC / OGG / AIFF / CAF / MKA）。
+  変更は自動で反映し、ライブラリ画面と設定の「再スキャン」ですぐに読み直すこともできます
 - ライブラリ・アルバム・アーティスト・プレイリスト・再生キュー、お気に入り
-- ジャケットが小さい曲は、高画質のアルバムアートを iTunes / MusicBrainz から取得して表示（オンにしたときだけ）
+- 再生回数の記録と「最近再生した曲」「よく聴く曲」の自動リスト
+- ジャケットがない・小さい曲は、高画質のアルバムアートを iTunes / MusicBrainz から取得して表示（オンにしたときだけ）。
+  アルバム一覧や再生キューのサムネイルにも使います
 - 設定からライブラリ全体のアルバムアートをまとめて取得することもできます（確認ダイアログ付き・途中で中止可）
 - 検索と並べ替え、キーボードショートカット、メディアキー、ドラッグ＆ドロップ
 
@@ -73,7 +79,7 @@ Music/
 - アルバムアートの取得で送信するのはアルバム名とアーティスト名だけです。
 - 任意の補助ツール [`lrc-align`](tools/lrc_align/README.md) は、初回の実行時にモデル（約 0.5 GB）をダウンロードします。
   使わなければ通信は発生しません。
-- 再生履歴などを外部に送信することはありません。
+- 再生履歴（再生回数・最近再生した曲）はパソコンの `data` フォルダーに保存するだけで、外部に送信することはありません。
 
 ## 動作環境
 

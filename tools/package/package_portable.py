@@ -36,10 +36,19 @@ NETWORK_JA = """■ インターネット接続
   アプリがインターネットに接続するのは、次の機能を使うときだけです（どちらも初期状態はオフ）。
   ・歌詞の自動取得（lrclib.net）：曲名・アーティスト名・アルバム名・再生時間を送信します。
   ・高画質のアルバムアートの取得（iTunes・MusicBrainz / Cover Art Archive）：
-    再生中の曲のジャケットが小さい（600px 未満）ときに、アルバム名とアーティスト名を送信します。
+    再生中の曲のジャケットがない、または小さい（600px 未満）ときに、アルバム名とアーティスト名を送信します。
     取得した画像は data フォルダーに保存し、曲のファイルは変更しません。
   歌詞やアルバムアートの一括取得は、実行前に確認を表示します。
-  設定は「設定」画面でいつでも変えられます。"""
+  設定は「設定」画面でいつでも変えられます。
+  再生回数などの再生履歴は data フォルダーに保存するだけで、外部には送信しません。"""
+
+# Shared by both READMEs: features worth knowing about that are not obvious from the UI.
+FEATURES_JA = """■ 便利な機能
+  ・再生ボタンを右クリック：スリープタイマー（15〜120 分後 / 曲の終わりで停止）と再生速度（0.5〜2 倍）。
+  ・設定 → 再生：クロスフェード（初期状態はオフ。同じアルバムの曲はギャップレスのまま）。
+  ・プレイリスト画面の「最近再生した曲」「よく聴く曲」は、再生履歴から自動で作られます。
+  ・ライブラリ画面の右上の「再スキャン」で、フォルダーの変更をすぐに反映できます。
+  ・曲に埋め込まれたタイミング付き歌詞も表示します（.lrc があればそちらを優先）。"""
 
 README_WIN = """LRC Player {version}（Windows 64bit ポータブル版）
 ================================================
@@ -54,6 +63,8 @@ README_WIN = """LRC Player {version}（Windows 64bit ポータブル版）
   ※ 書き込みできない場所（Program Files など）には置かないでください。
 
 {network}
+
+{features}
 
 ■ アップデート
   新しい版の LRCPlayer.exe（と tools フォルダー）で上書きしてください。
@@ -84,6 +95,8 @@ README_MAC = """LRC Player {version}（macOS Apple Silicon ポータブル版）
   フォルダーごとコピーすれば、設定ごと持ち運べます。書き込みできる場所に置いてください。
 
 {network}
+
+{features}
 
 ■ 音質の設定（macOS）
   設定 →「音質」で、出力デバイスのサンプルレートを曲に合わせる（リサンプリングなし）、
@@ -143,7 +156,7 @@ def copy_tool(dst: Path) -> None:
 
 
 def write_readme(path: Path, platform: Platform, ver: str) -> None:
-    text = platform.readme.format(version=ver, network=NETWORK_JA)
+    text = platform.readme.format(version=ver, network=NETWORK_JA, features=FEATURES_JA)
     if platform.crlf:
         path.write_text(text.replace("\n", "\r\n"), encoding="utf-8-sig")
     else:
