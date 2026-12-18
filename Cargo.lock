@@ -2673,6 +2673,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lrc_player_adapters_artwork"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
 name = "lrc_player_adapters_audio"
 version = "0.1.0"
 dependencies = [
@@ -2744,6 +2753,7 @@ dependencies = [
  "blake3",
  "hex",
  "image 0.24.9",
+ "lrc_player_adapters_artwork",
  "lrc_player_adapters_audio",
  "lrc_player_adapters_lyrics",
  "lrc_player_adapters_persistence",

@@ -310,6 +310,11 @@ pub struct Config {
     /// album and duration). Off by default.
     #[serde(default)]
     pub fetch_lyrics_online: bool,
+    /// When the playing track's album art is small, look up a larger cover online (iTunes
+    /// Search API, MusicBrainz + Cover Art Archive; sends album title and artist). The cover
+    /// is cached in the data folder; audio files are never changed. Off by default.
+    #[serde(default)]
+    pub fetch_artwork_online: bool,
     /// Loudness normalization (`"off"` | `"track"` | `"album"`).
     #[serde(default)]
     pub normalization_mode: NormalizationModeSetting,
@@ -430,6 +435,7 @@ impl Default for Config {
             auto_sync_library: true,
             align_command: String::new(),
             fetch_lyrics_online: false,
+            fetch_artwork_online: false,
             normalization_mode: NormalizationModeSetting::default(),
             normalization_preamp_db: 0.0,
             prevent_clipping: true,
@@ -543,6 +549,7 @@ mod tests {
         assert!(cfg.karaoke);
         assert!(cfg.estimate_karaoke);
         assert!(!cfg.fetch_lyrics_online, "online lookups are opt-in");
+        assert!(!cfg.fetch_artwork_online, "online cover lookups are opt-in");
         assert!(!cfg.show_spectrum);
         assert_eq!(cfg.normalization_mode, NormalizationModeSetting::Track);
         assert_eq!(cfg.normalization_preamp_db, 0.0);

@@ -23,6 +23,7 @@
 //! [`UiAction`]: crate::presentation::ui::UiAction
 
 mod artwork;
+mod cover_fetch;
 mod audio_quality;
 mod auto_eq;
 mod artwork_loader;
@@ -190,6 +191,10 @@ pub(crate) struct UiShell {
     pub(crate) fetch_job: Option<lyric_fetch::FetchJob>,
     /// Tracks already looked up automatically this session.
     pub(crate) fetch_tried: std::collections::HashSet<String>,
+    /// Running online album-art lookup (see `app/cover_fetch.rs`).
+    pub(crate) cover_job: Option<cover_fetch::CoverJob>,
+    /// Albums (cover keys) already looked up this session.
+    pub(crate) cover_tried: std::collections::HashSet<String>,
     /// Bulk lyrics download for library tracks without lyrics (see `app/lyric_batch.rs`).
     pub(crate) lyric_batch: lyric_batch::LyricBatch,
     /// Running external lyric-timing job (see `app/lyric_align.rs`).
@@ -275,6 +280,12 @@ pub struct GuiApp {
     pub(crate) play_artwork_requested_for: Option<String>,
     /// Cover image file for the OS media overlay (cover file or extracted embedded art).
     pub(crate) play_cover_path: Option<PathBuf>,
+    /// Larger cover downloaded for the playing track's album, in use instead of its own
+    /// artwork (see `app/cover_fetch.rs`).
+    pub(crate) play_online_cover: Option<PathBuf>,
+    /// Short side (px) of the image the current Play artwork was made from (0 = none);
+    /// `None` until it is loaded.
+    pub(crate) play_art_source_side: Option<u32>,
 
     // ---- Lyrics ----
     pub(crate) lyrics_candidates: Vec<LyricsCandidate>,
@@ -365,7 +376,8 @@ impl GuiApp {
     fn after_frame(&mut self, ctx: &egui::Context) {
         if self.media.is_active() {
             let view = self.playback_view();
-            self.media.sync(&view, self.play_cover_path.as_deref());
+            let cover = self.play_online_cover.as_deref().or(self.play_cover_path.as_deref());
+            self.media.sync(&view, cover);
         }
         self.maybe_submit_state();
         self.flush_config_if_due(false);
@@ -503,6 +515,7 @@ impl App for GuiApp {
         self.poll_dropped();
         self.artwork.poll(ctx);
         self.ensure_play_artwork();
+        self.poll_cover_fetch(ctx);
         self.media.ensure_attached(frame, ctx);
         self.poll_media_controls();
         window_scale::install(frame);

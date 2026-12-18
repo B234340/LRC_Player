@@ -8,6 +8,7 @@ members = [
     "crates/adapters-audio",
     "crates/adapters-scan",
     "crates/adapters-lyrics",
+    "crates/adapters-artwork",
     "shared/contracts",
     "crates/presentation-egui",
     "apps/gui",

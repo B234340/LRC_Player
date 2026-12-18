@@ -71,6 +71,11 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
                     app.save_config();
                 }
             });
+            settings_row(ui, false, tr.t("settings.fetch_artwork"), Some(tr.t("settings.fetch_artwork_hint")), |ui| {
+                if toggle_switch(ui, &mut app.config.fetch_artwork_online).changed() {
+                    app.save_config();
+                }
+            });
             settings_row(ui, false, tr.t("settings.lyric_size"), Some(tr.t("settings.lyric_size_hint")), |ui| {
                 let mut size = app.config.lyric_font_size;
                 ui.spacing_mut().slider_width = slider_width(ui, 160.0);

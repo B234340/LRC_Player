@@ -333,6 +333,8 @@ impl GuiApp {
             play_backdrop_handle: None,
             play_artwork_requested_for: None,
             play_cover_path: None,
+            play_online_cover: None,
+            play_art_source_side: None,
 
             lyrics_candidates: Vec::new(),
             selected_lyrics_index: None,
@@ -409,6 +411,8 @@ impl GuiApp {
                 align_check: None,
                 fetch_job: None,
                 fetch_tried: Default::default(),
+                cover_job: None,
+                cover_tried: Default::default(),
                 lyric_batch: Default::default(),
                 exclude_input: String::new(),
                 last_toast: None,

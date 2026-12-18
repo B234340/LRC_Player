@@ -22,7 +22,10 @@
 //! * the Now Playing page may ask for a sharper copy of the current cover
 //!   ([`ArtworkLoader::play_artwork_hires`], 1536 / 2048 px) when the cover is shown larger
 //!   than 1024 physical px; only one such texture exists and it is dropped shortly after
-//!   the page stops asking (page left, window shrunk, track changed).
+//!   the page stops asking (page left, window shrunk, track changed);
+//! * the Play-tab artwork may come from a larger cover downloaded for the album
+//!   (`cover_fetch.rs`), passed with the request; the size of the source it was made from is
+//!   reported back ([`PlayArtwork::source_side`]) so a small cover can be replaced.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
@@ -83,8 +86,9 @@ enum Job {
     Track { key: TrackKey },
     /// Cover of the album `key` (title + owner), searched in these track files.
     Album { key: String, tracks: Vec<String> },
-    Play { track: String },
-    PlayHires { track: String, side: u32 },
+    /// `online`: a downloaded cover tried before the track's own artwork.
+    Play { track: String, online: Option<PathBuf> },
+    PlayHires { track: String, side: u32, online: Option<PathBuf> },
     ClearCaches,
 }
 
@@ -100,6 +104,8 @@ enum Done {
         track: String,
         regular: Option<egui::ColorImage>,
         blur: Option<egui::ColorImage>,
+        /// Short side of the source image (0 = no artwork).
+        source_side: u32,
     },
     /// `image` is `None` when the source is not larger than the regular Play artwork.
     PlayHires { track: String, side: u32, image: Option<egui::ColorImage> },
@@ -151,8 +157,15 @@ fn hires_side(needed_px: f32) -> Option<u32> {
     }
 }
 
-/// Play-tab artwork result: (track, regular, blurred background).
-pub(crate) type PlayArtwork = (String, Option<egui::TextureHandle>, Option<egui::TextureHandle>);
+/// Play-tab artwork result.
+pub(crate) struct PlayArtwork {
+    pub(crate) track: String,
+    pub(crate) regular: Option<egui::TextureHandle>,
+    /// Blurred, darkened backdrop.
+    pub(crate) blur: Option<egui::TextureHandle>,
+    /// Short side in pixels of the image it was made from (0 = the track has no artwork).
+    pub(crate) source_side: u32,
+}
 
 /// Per-track slots by artwork mode, so a lookup borrows the track path instead of building a
 /// `(String, mode)` key for every visible row every frame.
@@ -193,6 +206,8 @@ pub(crate) struct ArtworkLoader {
     play_result: Option<PlayArtwork>,
     /// The track whose Play-tab artwork was requested last; results for others are stale.
     play_wanted: String,
+    /// Downloaded cover passed with that request (also used for the sharper copy).
+    play_online: Option<PathBuf>,
     hires: Option<HiresArt>,
     frame: u64,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -221,6 +236,7 @@ impl ArtworkLoader {
             ready_albums: 0,
             play_result: None,
             play_wanted: String::new(),
+            play_online: None,
             hires: None,
             frame: 0,
             worker,
@@ -272,17 +288,19 @@ impl ArtworkLoader {
         }
     }
 
-    /// Requests the Play-tab artwork (full + blurred) for `track`.
-    pub(crate) fn request_play_artwork(&mut self, track: &str) {
+    /// Requests the Play-tab artwork (full + blurred) for `track`; `online` is a downloaded
+    /// cover to use instead of the track's own artwork (when it decodes).
+    pub(crate) fn request_play_artwork(&mut self, track: &str, online: Option<PathBuf>) {
         self.play_result = None;
         self.hires = None;
         self.play_wanted = track.to_string();
+        self.play_online = online.clone();
         let (lock, cvar) = &*self.queue;
         if let Ok(mut q) = lock.lock() {
             // Only the newest request matters: an older one finishing last would otherwise
             // replace the cover of the track now playing.
             q.jobs.retain(|j| !matches!(j, Job::Play { .. }));
-            q.jobs.push_back(Job::Play { track: track.to_string() });
+            q.jobs.push_back(Job::Play { track: track.to_string(), online });
             cvar.notify_one();
         }
     }
@@ -290,7 +308,7 @@ impl ArtworkLoader {
     /// Takes the finished Play-tab artwork if it belongs to `track`.
     pub(crate) fn take_play_artwork(&mut self, track: &str) -> Option<PlayArtwork> {
         match &self.play_result {
-            Some((t, _, _)) if t == track => self.play_result.take(),
+            Some(art) if art.track == track => self.play_result.take(),
             _ => None,
         }
     }
@@ -309,7 +327,7 @@ impl ArtworkLoader {
                 // Needs more than requested so far: ask again, keep showing the old copy.
                 h.side = side;
                 h.pending = true;
-                let job = Job::PlayHires { track: track.to_string(), side };
+                let job = Job::PlayHires { track: track.to_string(), side, online: self.play_online.clone() };
                 let texture = h.texture.clone();
                 self.push(job);
                 return texture;
@@ -317,7 +335,7 @@ impl ArtworkLoader {
             return h.texture.clone();
         }
         self.hires = Some(HiresArt { track: track.to_string(), side, pending: true, texture: None, last_used: frame });
-        self.push(Job::PlayHires { track: track.to_string(), side });
+        self.push(Job::PlayHires { track: track.to_string(), side, online: self.play_online.clone() });
         None
     }
 
@@ -369,7 +387,7 @@ impl ArtworkLoader {
                 Done::AlbumDropped { key } => {
                     self.remove_album(&key);
                 }
-                Done::Play { track, regular, blur } => {
+                Done::Play { track, regular, blur, source_side } => {
                     let regular = regular.map(|img| {
                         ctx.load_texture("play_artwork", img, MIPMAPPED)
                     });
@@ -377,7 +395,7 @@ impl ArtworkLoader {
                         ctx.load_texture("play_artwork_blur", img, egui::TextureOptions::LINEAR)
                     });
                     if track == self.play_wanted {
-                        self.play_result = Some((track, regular, blur));
+                        self.play_result = Some(PlayArtwork { track, regular, blur, source_side });
                     }
                 }
                 Done::PlayHires { track, side, image } => {
@@ -546,7 +564,7 @@ impl Worker {
                     let dropped = match job {
                         Job::Track { key } => Some(Done::TrackDropped { key }),
                         Job::Album { key, .. } => Some(Done::AlbumDropped { key }),
-                        Job::PlayHires { track, side } => Some(Done::PlayHiresDropped { track, side }),
+                        Job::PlayHires { track, side, .. } => Some(Done::PlayHiresDropped { track, side }),
                         Job::Play { .. } | Job::ClearCaches => None,
                     };
                     if let Some(d) = dropped {
@@ -573,9 +591,9 @@ impl Worker {
             let done = match job {
                 Job::Track { key } => self.load_track(key),
                 Job::Album { key, tracks } => Done::Album { image: self.load_album(&tracks), key },
-                Job::Play { track } => self.load_play(track),
-                Job::PlayHires { track, side } => {
-                    let image = self.load_play_hires(&track, side);
+                Job::Play { track, online } => self.load_play(track, online.as_deref()),
+                Job::PlayHires { track, side, online } => {
+                    let image = self.load_play_hires(&track, side, online.as_deref());
                     Done::PlayHires { track, side, image }
                 }
                 Job::ClearCaches => {
@@ -708,7 +726,12 @@ impl Worker {
         extract_embedded_thumb(Path::new(first), ALBUM_THUMB_SIDE).map(|img| to_color_image(square_thumbnail(img, ALBUM_THUMB_SIDE)))
     }
 
-    fn play_source(&mut self, track: &str) -> Option<DynamicImage> {
+    /// Full-size Play-tab source: the downloaded cover when given and readable, else the
+    /// cover file next to the track, else the embedded picture.
+    fn play_source(&mut self, track: &str, online: Option<&Path>) -> Option<DynamicImage> {
+        if let Some(image) = online.and_then(decode_file) {
+            return Some(image);
+        }
         let path = PathBuf::from(track);
         match self.cover_file(&path) {
             Some(cover) => decode_file(&cover).or_else(|| extract_embedded(&path)),
@@ -718,8 +741,8 @@ impl Worker {
 
     /// Sharper Now Playing cover (≤ `side`), or `None` when the source is not larger than
     /// the regular [`PLAY_ART_SIDE`] copy. Re-decodes the source (worker thread only).
-    fn load_play_hires(&mut self, track: &str, side: u32) -> Option<egui::ColorImage> {
-        let image = self.play_source(track)?;
+    fn load_play_hires(&mut self, track: &str, side: u32, online: Option<&Path>) -> Option<egui::ColorImage> {
+        let image = self.play_source(track, online)?;
         let (w, h) = image.dimensions();
         if w.min(h) <= PLAY_ART_SIDE {
             return None;
@@ -727,15 +750,17 @@ impl Worker {
         Some(to_color_image(square_thumbnail(image, side)))
     }
 
-    fn load_play(&mut self, track: String) -> Done {
-        let image = self.play_source(&track);
+    fn load_play(&mut self, track: String, online: Option<&Path>) -> Done {
+        let image = self.play_source(&track, online);
         let Some(image) = image else {
             return Done::Play {
                 track,
                 regular: None,
                 blur: None,
+                source_side: 0,
             };
         };
+        let source_side = image.width().min(image.height());
         let regular = to_color_image(square_thumbnail(image, PLAY_ART_SIDE));
         // Small, blurred, darkened backdrop for the Now Playing page (GPU upscales it).
         let backdrop = make_backdrop(&regular);
@@ -743,6 +768,7 @@ impl Worker {
             track,
             regular: Some(regular),
             blur: Some(backdrop),
+            source_side,
         }
     }
 }
@@ -951,16 +977,16 @@ mod tests {
         let ctx = egui::Context::default();
         let mut loader = ArtworkLoader::new(ctx.clone());
         // A fast skip through three tracks, then a library reload in the middle of it.
-        loader.request_play_artwork(&tracks[0]);
-        loader.request_play_artwork(&tracks[1]);
+        loader.request_play_artwork(&tracks[0], None);
+        loader.request_play_artwork(&tracks[1], None);
         loader.clear();
-        loader.request_play_artwork(&tracks[2]);
+        loader.request_play_artwork(&tracks[2], None);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut got = None;
         while got.is_none() && std::time::Instant::now() < deadline {
             loader.poll(&ctx);
             assert!(
-                loader.play_result.as_ref().is_none_or(|(t, _, _)| *t == tracks[2]),
+                loader.play_result.as_ref().is_none_or(|art| art.track == tracks[2]),
                 "a stale result replaced the cover of the track now playing"
             );
             got = loader.take_play_artwork(&tracks[2]);
@@ -975,13 +1001,47 @@ mod tests {
     }
 
     #[test]
+    fn a_downloaded_cover_replaces_the_tracks_own_and_sizes_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        image::RgbaImage::from_pixel(300, 300, image::Rgba([255, 0, 0, 255])).save(dir.path().join("cover.png")).unwrap();
+        let online = dir.path().join("online.png");
+        image::RgbaImage::from_pixel(1200, 1000, image::Rgba([0, 0, 255, 255])).save(&online).unwrap();
+        let track = dir.path().join("t.flac").to_string_lossy().into_owned();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut worker = Worker::new(Arc::default(), Arc::default(), tx, egui::Context::default());
+
+        let Done::Play { source_side, regular, .. } = worker.load_play(track.clone(), None) else { panic!() };
+        assert_eq!(source_side, 300, "the small cover file");
+        assert_eq!(regular.unwrap().pixels[0], egui::Color32::from_rgb(255, 0, 0));
+
+        let Done::Play { source_side, regular, .. } = worker.load_play(track.clone(), Some(&online)) else { panic!() };
+        assert_eq!(source_side, 1000);
+        let regular = regular.unwrap();
+        assert_eq!(regular.size, [1000, 1000]);
+        assert_eq!(regular.pixels[0], egui::Color32::from_rgb(0, 0, 255));
+        // Sharper copy from the downloaded cover too (the small file alone has none).
+        assert!(worker.load_play_hires(&track, 1536, None).is_none());
+        assert!(worker.load_play_hires(&track, 1536, Some(&online)).is_none(), "1000 px is not above 1024");
+
+        // An unreadable download falls back to the track's own artwork.
+        let broken = dir.path().join("broken.jpg");
+        std::fs::write(&broken, b"not an image").unwrap();
+        let Done::Play { source_side, .. } = worker.load_play(track, Some(&broken)) else { panic!() };
+        assert_eq!(source_side, 300);
+
+        let Done::Play { source_side, regular, .. } = worker.load_play(dir.path().join("x/none.flac").to_string_lossy().into_owned(), None) else { panic!() };
+        assert_eq!((source_side, regular.is_none()), (0, true), "no artwork");
+        drop(rx);
+    }
+
+    #[test]
     fn clear_keeps_a_pending_play_request() {
         let ctx = egui::Context::default();
         let mut loader = ArtworkLoader::new(ctx);
         {
             let (lock, cvar) = &*loader.queue;
             let mut q = lock.lock().unwrap();
-            q.jobs.push_back(Job::Play { track: "x".into() });
+            q.jobs.push_back(Job::Play { track: "x".into(), online: None });
             q.jobs.push_back(Job::Album { key: "k".into(), tracks: vec![] });
             cvar.notify_one();
         }

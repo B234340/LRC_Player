@@ -710,6 +710,8 @@ impl GuiApp {
         self.play_backdrop_handle = None;
         self.play_artwork_requested_for = None;
         self.play_cover_path = None;
+        self.play_online_cover = None;
+        self.play_art_source_side = None;
         self.lyrics_candidates.clear();
         self.loaded_timeline = None;
         self.lyrics_revision += 1;
