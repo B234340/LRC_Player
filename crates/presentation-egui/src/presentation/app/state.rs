@@ -305,6 +305,7 @@ impl GuiApp {
                 opts.persist.then(super::play_history::PlayHistory::default_path).flatten(),
             ),
             play_counted: false,
+            crossfade_sent: 0,
             preferred_output_device: cfg.preferred_output_device.clone(),
             active_output_device: None,
 

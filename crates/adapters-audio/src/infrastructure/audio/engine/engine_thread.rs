@@ -11,6 +11,7 @@ use cpal::traits::StreamTrait;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 
 use super::convert::Converter;
+use super::crossfade::{hold_samples, Hold, MixIn};
 use super::crossfeed::CrossfeedCoeffs;
 use super::device_watch::{DeviceWatch, PresentPolicy};
 use super::dither::{DitherControl, DitherMode};
@@ -52,6 +53,8 @@ pub(crate) enum Command {
     SetRaiseDeviceBitDepth(bool),
     SetBypassSystemEffects(bool),
     SetDither(DitherMode),
+    /// Crossfade length (ms) into the queued successor; 0 = gapless.
+    SetCrossfade(u32),
     Shutdown,
     /// Test hook: answered once every earlier command was handled and published.
     #[cfg(test)]
@@ -117,6 +120,10 @@ struct Decoding {
     seq: u64,
     /// Ring sample index where `conv`'s first output sample landed.
     origin: u64,
+    /// Output held back for a crossfade into the successor (see `crossfade`).
+    hold: Hold,
+    /// The previous track's tail, being mixed into this track's start.
+    mix_in: Option<MixIn>,
 }
 
 enum Backend {
@@ -187,6 +194,8 @@ pub(crate) struct EngineThread {
     entries: VecDeque<Entry>,
     dec: Option<Decoding>,
     next_path: Option<PathBuf>,
+    /// Crossfade length into the queued successor (0 = gapless).
+    crossfade_ms: u32,
     next_src: Option<TrackSource>,
     /// `next_path` being opened in the background (its result goes to `next_src`).
     opening: Option<PendingOpen>,
@@ -333,6 +342,7 @@ impl EngineThread {
             entries: VecDeque::new(),
             dec: None,
             next_path: None,
+            crossfade_ms: 0,
             next_src: None,
             opening: None,
             end_index: None,
@@ -544,7 +554,10 @@ impl EngineThread {
                 self.expedite_device_retry();
                 self.load(path, start_ms.min(MAX_POSITION_MS), autoplay)
             }
-            Command::SetNext(p) => self.set_next(p),
+            Command::SetNext(p) => {
+                self.set_next(p);
+                self.release_hold_if_unused();
+            }
             Command::Play => {
                 self.expedite_device_retry();
                 self.play()
@@ -585,6 +598,10 @@ impl EngineThread {
                 if let Some(out) = self.output.as_mut() {
                     out.info.dither = self.dither.armed(output::dither_bits(&out.info));
                 }
+            }
+            Command::SetCrossfade(ms) => {
+                self.crossfade_ms = ms;
+                self.release_hold_if_unused();
             }
             Command::Shutdown => return false,
             #[cfg(test)]
@@ -736,6 +753,8 @@ impl EngineThread {
             conv: None,
             seq: front.seq,
             origin: at,
+            hold: Hold::default(),
+            mix_in: None,
         });
         self.end_index = None;
     }
@@ -954,6 +973,8 @@ impl EngineThread {
             conv,
             seq,
             origin,
+            hold: Hold::default(),
+            mix_in: None,
         });
     }
 
@@ -1085,11 +1106,16 @@ impl EngineThread {
                 return;
             }
         };
+        let keep = if self.crossfade_ms > 0 && (self.next_path.is_some() || self.next_src.is_some()) {
+            hold_samples(self.crossfade_ms, out.feeder.rate(), out.feeder.channels())
+        } else {
+            0
+        };
         self.scratch.clear();
         if !dec.conv.as_ref().is_some_and(|c| c.accepts(&fmt)) {
             if let Some(c) = dec.conv.as_mut() {
                 let _ = c.flush(&mut self.scratch);
-                out.feeder.push(&self.scratch);
+                feed(dec, &mut out.feeder, &mut self.scratch, keep);
                 self.scratch.clear();
             }
             match Converter::new(
@@ -1117,15 +1143,33 @@ impl EngineThread {
         if let Err(e) = conv.process(dec.src.block(), &mut self.scratch) {
             tracing::warn!("conversion failed: {e:#}");
         }
-        out.feeder.push(&self.scratch);
+        feed(dec, &mut out.feeder, &mut self.scratch, keep);
+    }
+
+    /// Writes held-back output to the ring once no crossfade will use it (successor cleared,
+    /// crossfade turned off).
+    fn release_hold_if_unused(&mut self) {
+        let queued = self.next_path.is_some() || self.next_src.is_some();
+        if self.crossfade_ms > 0 && queued {
+            return;
+        }
+        if let (Some(dec), Some(out)) = (self.dec.as_mut(), self.output.as_mut()) {
+            dec.hold.release(&mut out.feeder, 0);
+        }
     }
 
     fn on_eof(&mut self) {
         let Some(mut dec) = self.dec.take() else {
             return;
         };
-        if self.output.is_none() {
+        let Some(out) = self.output.as_mut() else {
             return;
+        };
+        // This track ended inside its own fade-in: the previous tail plays out over silence.
+        if let Some(mut m) = dec.mix_in.take() {
+            let mut rest = m.finish();
+            dec.hold.feed(&mut out.feeder, &rest, usize::MAX);
+            rest.clear();
         }
         let next = match self.take_next_source() {
             // Exclusive output at another rate: end this track; the switch happens once it
@@ -1137,6 +1181,34 @@ impl EngineThread {
             other => other,
         };
         self.scratch.clear();
+        let out = self.output.as_mut().expect("output");
+        let next = match next {
+            Some(src) if self.crossfade_ms > 0 && !dec.hold.is_empty() => {
+                // Crossfade: the held tail (plus the converter's last output) fades out under
+                // the successor's start, which is spliced where the ring stops.
+                if let Some(c) = dec.conv.as_mut() {
+                    let _ = c.flush(&mut self.scratch);
+                    dec.hold.feed(&mut out.feeder, &self.scratch, usize::MAX);
+                    self.scratch.clear();
+                }
+                let keep = hold_samples(self.crossfade_ms, out.feeder.rate(), out.feeder.channels());
+                dec.hold.release(&mut out.feeder, keep);
+                let channels = out.feeder.channels();
+                let tail = dec.hold.take();
+                let at = out.feeder.logical_written();
+                let gain_out = self.entries.back().map_or(1.0, |e| e.gain.linear);
+                self.splice(src, at, None, at);
+                let gain_in = self.entries.back().map_or(1.0, |e| e.gain.linear);
+                if let Some(d) = self.dec.as_mut() {
+                    d.mix_in = MixIn::new(tail, channels, gain_out / gain_in);
+                }
+                return;
+            }
+            other => {
+                dec.hold.release(&mut out.feeder, 0);
+                other
+            }
+        };
         match next {
             Some(src) => {
                 let compatible = dec.conv.as_ref().is_some_and(|c| {
@@ -1358,6 +1430,8 @@ impl EngineThread {
                 conv: None,
                 seq: front.seq,
                 origin: 0,
+                hold: Hold::default(),
+                mix_in: None,
             });
         }
         self.closed_idle = true;
@@ -2492,6 +2566,18 @@ impl Drop for EngineThread {
 }
 
 /// Coalescing key of DSP setting commands (only the last of each kind in a batch matters).
+/// Writes converted output to the ring: mixes in a previous track's tail (crossfade) and
+/// keeps the newest `keep` samples back for the next one.
+fn feed(dec: &mut Decoding, feeder: &mut Feeder, data: &mut [f32], keep: usize) {
+    if let Some(m) = dec.mix_in.as_mut() {
+        m.mix(data);
+        if m.done() {
+            dec.mix_in = None;
+        }
+    }
+    dec.hold.feed(feeder, data, keep);
+}
+
 fn dsp_setting_kind(c: &Command) -> Option<u8> {
     match c {
         Command::SetEq(_) => Some(0),

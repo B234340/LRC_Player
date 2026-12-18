@@ -241,6 +241,8 @@ pub struct GuiApp {
     pub(crate) play_history: play_history::PlayHistory,
     /// This start of the playing track has been counted.
     pub(crate) play_counted: bool,
+    /// Crossfade length last sent to the engine (it starts at 0).
+    pub(crate) crossfade_sent: u32,
     /// Configured output device; `None` follows the system default.
     pub(crate) preferred_output_device: Option<String>,
     /// Device the engine currently renders to (from `DeviceChanged`).

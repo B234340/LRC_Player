@@ -494,3 +494,17 @@ fn a_track_played_past_half_is_counted_once_and_listed() {
     }
     assert_eq!(app.ui.detail_rows.rows.len(), 1);
 }
+
+#[test]
+fn crossfade_follows_the_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let mut app = test_app(&ctx, dir.path(), false);
+    app.play_path = dir.path().join("x/a.flac").to_string_lossy().into_owned();
+    let next = dir.path().join("y/b.flac").to_string_lossy().into_owned();
+    assert_eq!(app.crossfade_into(&next), 0, "off by default");
+    app.config.crossfade_ms = 6_000;
+    assert_eq!(app.crossfade_into(&next), 6_000, "tracks without a known album crossfade");
+    app.config.crossfade_skip_same_album = false;
+    assert_eq!(app.crossfade_into(&next), 6_000);
+}

@@ -1833,3 +1833,59 @@ fn open_wait_budget_keeps_the_prebuffer() {
     assert_eq!(open_wait_budget(150, 100), Duration::ZERO);
     assert_eq!(open_wait_budget(0, 100), Duration::ZERO);
 }
+
+#[test]
+fn crossfade_overlaps_the_tracks_with_equal_power_curves() {
+    let dir = TempDir::new("crossfade");
+    let a = dir.file("a.wav");
+    let b = dir.file("b.wav");
+    let rate = 48_000u32;
+    let (na, nb) = (rate as usize, rate as usize);
+    write_wav(&a, rate, 2, &vec![8192i16; na * 2]);
+    write_wav(&b, rate, 2, &vec![4096i16; nb * 2]);
+    let (va, vb) = (8192.0f32 / 32768.0, 4096.0f32 / 32768.0);
+
+    let engine = manual_engine(rate, 2);
+    let xf_ms = 200u32;
+    let xf = (rate * xf_ms / 1000) as usize;
+    engine.set_crossfade(xf_ms);
+    engine.load(a.clone(), 0, true);
+    engine.set_next(Some(b.clone()));
+    let (out, events) = render_until_finished(&engine, 2, 333, (na + nb) * 3);
+    let first = first_nonzero_frame(&out, 2);
+    let fade = rate as usize * 5 / 1000;
+    let end = audio_end_frame(&out, 2, fade);
+    assert_eq!(end, first + na + nb - xf - 1, "the overlap shortens the total by the crossfade");
+    let at = |f: usize| out[(first + f) * 2];
+    assert!((at(na / 2) - va).abs() < 1e-4, "A before the overlap");
+    let mid = na - xf / 2;
+    let expect = (va + vb) * std::f32::consts::FRAC_1_SQRT_2;
+    assert!((at(mid) - expect).abs() < 1e-3, "equal-power middle: {} vs {expect}", at(mid));
+    assert!((at(na - xf + 1) - va).abs() < 2e-3, "the overlap starts at A's level");
+    assert!((at(na + 100) - vb).abs() < 1e-4, "B after the overlap");
+    assert!(max_step(&out, 2, first + fade..end - fade) < 2e-3, "no click at the boundaries");
+    assert!(events.iter().any(|e| matches!(e, EngineEvent::AdvancedToNext { path, .. } if *path == b)));
+    assert!(events.iter().any(|e| matches!(e, EngineEvent::TrackFinished { path } if *path == b)));
+    assert_eq!(engine.snapshot().underruns, 0);
+}
+
+#[test]
+fn crossfade_is_dropped_when_the_successor_is_cleared() {
+    let dir = TempDir::new("crossfade_clear");
+    let a = dir.file("a.wav");
+    let b = dir.file("b.wav");
+    let rate = 48_000u32;
+    let n = rate as usize / 2;
+    write_wav(&a, rate, 2, &vec![8192i16; n * 2]);
+    write_wav(&b, rate, 2, &vec![4096i16; n * 2]);
+    let engine = manual_engine(rate, 2);
+    engine.set_crossfade(200);
+    engine.load(a.clone(), 0, true);
+    engine.set_next(Some(b.clone()));
+    engine.set_next(None);
+    let (out, events) = render_until_finished(&engine, 2, 333, n * 4);
+    let first = first_nonzero_frame(&out, 2);
+    let fade = rate as usize * 5 / 1000;
+    assert_eq!(audio_end_frame(&out, 2, fade), first + n - 1, "A plays in full");
+    assert!(events.iter().any(|e| matches!(e, EngineEvent::TrackFinished { path } if *path == a)));
+}

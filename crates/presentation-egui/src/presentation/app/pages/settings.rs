@@ -147,6 +147,31 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
                 });
                 ui.add_space(12.0);
             }
+            settings_row(ui, false, tr.t("settings.crossfade"), Some(tr.t("settings.crossfade_hint")), |ui| {
+                let mut ms = app.config.crossfade_ms;
+                let label = |ms: u32| if ms == 0 { tr.t("settings.crossfade_off").to_owned() } else { tr.f("settings.crossfade_secs", &[&(ms / 1000)]) };
+                let w = combo_width(ui, 140.0);
+                with_max_width(ui, w, |ui| {
+                    egui::ComboBox::from_id_salt("settings_crossfade").selected_text(label(ms)).width(w).truncate().show_ui(ui, |ui| {
+                        for v in CROSSFADE_CHOICES_MS {
+                            ui.selectable_value(&mut ms, v, label(v));
+                        }
+                    });
+                });
+                if ms != app.config.crossfade_ms {
+                    app.config.crossfade_ms = ms;
+                    app.save_config();
+                    app.update_gapless_next();
+                }
+            });
+            if app.config.crossfade_ms > 0 {
+                settings_row(ui, false, tr.t("settings.crossfade_album"), Some(tr.t("settings.crossfade_album_hint")), |ui| {
+                    if toggle_switch(ui, &mut app.config.crossfade_skip_same_album).changed() {
+                        app.save_config();
+                        app.update_gapless_next();
+                    }
+                });
+            }
             settings_row(ui, false, tr.t("settings.resampler"), Some(restart), |ui| {
                 let current = usize::from(app.config.resampler == ResamplerSetting::Sinc);
                 let labels = [tr.t("settings.resampler_fft"), tr.t("settings.resampler_sinc")];
@@ -303,6 +328,8 @@ fn accent_key(a: Accent) -> &'static str {
 /// Sinc resampler lengths offered in Settings: Standard and High. Stored smaller values (old
 /// configs) show as Standard; the converter raises them to its own floor.
 const SINC_TAPS: [usize; 2] = [256, 512];
+/// Crossfade lengths offered in Settings (0 = off, gapless).
+const CROSSFADE_CHOICES_MS: [u32; 7] = [0, 2_000, 4_000, 6_000, 8_000, 10_000, 12_000];
 
 const NORM_MODES: [NormalizationMode; 3] = [NormalizationMode::Off, NormalizationMode::Track, NormalizationMode::Album];
 const XFEED_LEVELS: [CrossfeedLevel; 3] = [CrossfeedLevel::Weak, CrossfeedLevel::Medium, CrossfeedLevel::Strong];

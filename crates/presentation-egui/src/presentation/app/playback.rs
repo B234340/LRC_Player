@@ -361,6 +361,15 @@ impl GuiApp {
         } else {
             None
         };
+        // Crossfade length for this boundary (before `set_next`, which the engine applies it to).
+        let crossfade = match &next {
+            Some((_, p)) => self.crossfade_into(p),
+            None => 0,
+        };
+        if crossfade != self.crossfade_sent {
+            engine.set_crossfade(crossfade);
+            self.crossfade_sent = crossfade;
+        }
         if next != self.pending_next {
             if let Some((_, p)) = &next {
                 self.prepare_loudness(p, super::loudness::Priority::Next);
@@ -368,6 +377,20 @@ impl GuiApp {
             engine.set_next(next.as_ref().map(|(_, p)| PathBuf::from(p)));
             self.pending_next = next;
         }
+    }
+
+    /// Crossfade length (ms) from the playing track into `next`: the setting, or 0 between
+    /// tracks of the same album when the setting says so.
+    pub(crate) fn crossfade_into(&self, next: &str) -> u32 {
+        let ms = self.config.crossfade_ms;
+        if ms == 0 || !self.config.crossfade_skip_same_album {
+            return ms;
+        }
+        let (a, b) = (self.library.display_row(&self.play_path), self.library.display_row(next));
+        let same_album = !a.album.trim().is_empty()
+            && a.album.trim().eq_ignore_ascii_case(b.album.trim())
+            && (a.artist == b.artist || Path::new(&self.play_path).parent() == Path::new(next).parent());
+        if same_album { 0 } else { ms }
     }
 
     // ------------------------------------------------------------------------------------

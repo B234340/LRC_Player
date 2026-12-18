@@ -315,6 +315,12 @@ pub struct Config {
     /// is cached in the data folder; audio files are never changed. Off by default.
     #[serde(default)]
     pub fetch_artwork_online: bool,
+    /// Crossfade between consecutive tracks (ms); 0 = gapless (default).
+    #[serde(default)]
+    pub crossfade_ms: u32,
+    /// No crossfade between consecutive tracks of the same album (live albums, DJ mixes).
+    #[serde(default = "default_true")]
+    pub crossfade_skip_same_album: bool,
     /// Loudness normalization (`"off"` | `"track"` | `"album"`).
     #[serde(default)]
     pub normalization_mode: NormalizationModeSetting,
@@ -436,6 +442,8 @@ impl Default for Config {
             align_command: String::new(),
             fetch_lyrics_online: false,
             fetch_artwork_online: false,
+            crossfade_ms: 0,
+            crossfade_skip_same_album: true,
             normalization_mode: NormalizationModeSetting::default(),
             normalization_preamp_db: 0.0,
             prevent_clipping: true,
@@ -550,6 +558,8 @@ mod tests {
         assert!(cfg.estimate_karaoke);
         assert!(!cfg.fetch_lyrics_online, "online lookups are opt-in");
         assert!(!cfg.fetch_artwork_online, "online cover lookups are opt-in");
+        assert_eq!(cfg.crossfade_ms, 0, "gapless by default");
+        assert!(cfg.crossfade_skip_same_album);
         assert!(!cfg.show_spectrum);
         assert_eq!(cfg.normalization_mode, NormalizationModeSetting::Track);
         assert_eq!(cfg.normalization_preamp_db, 0.0);

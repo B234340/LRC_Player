@@ -26,6 +26,7 @@ mod autoeq_fit;
 pub mod bench_support;
 pub(crate) mod channel_map;
 mod convert;
+mod crossfade;
 mod crossfeed;
 mod device_watch;
 mod dither;
@@ -62,6 +63,7 @@ pub use autoeq_fit::{
     FrequencyResponse, PreparedCurves, CURVE_MAX_BYTES, FIT_MAX_HZ, FIT_MIN_HZ, TREBLE_WEIGHT,
 };
 pub use convert::ResamplerKind;
+pub use crossfade::MAX_CROSSFADE_MS;
 pub use crossfeed::{Crossfeed, CrossfeedLevel};
 pub use dither::DitherMode;
 pub use dsp::{
@@ -467,6 +469,13 @@ impl AudioEngine {
     /// Dither policy for integer output formats (see [`DitherMode`]); applies immediately.
     pub fn set_dither(&self, mode: DitherMode) {
         self.send(Command::SetDither(mode));
+    }
+
+    /// Crossfade length into the queued successor (0 = gapless, the default). Takes effect
+    /// for the next track boundary; set it before [`AudioEngine::set_next`] to decide per
+    /// transition (e.g. no crossfade within an album).
+    pub fn set_crossfade(&self, ms: u32) {
+        self.send(Command::SetCrossfade(ms.min(MAX_CROSSFADE_MS)));
     }
 
     /// `position_ms` never decreases while the same track segment plays (it may hold still for
