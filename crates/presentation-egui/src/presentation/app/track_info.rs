@@ -186,8 +186,12 @@ fn worker_loop(slot: Arc<(Mutex<Slot>, Condvar)>, tx: Sender<TrackInfoResult>, c
             }
         };
         let info = probe_track_info(&request.path).ok();
-        let candidates = Lyrics::discover_ranked(&request.path, &request.lrc_targets);
+        let mut candidates = Lyrics::discover_ranked(&request.path, &request.lrc_targets);
         let track = Path::new(&request.path);
+        // Lyrics in the tags come after any `.lrc` file (an edited file next to the track wins).
+        if let Some(embedded) = info.as_ref().and_then(|i| i.lyrics.as_deref()).and_then(|text| Lyrics::embedded_candidate(track, text)) {
+            candidates.push(embedded);
+        }
         let cover = media_cover(track, info.as_ref().is_some_and(|i| i.has_embedded_artwork));
         if tx
             .send(TrackInfoResult {

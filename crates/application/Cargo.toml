@@ -24,3 +24,6 @@ lrc_player_adapters_audio = { path = "../adapters-audio" }
 lrc_player_adapters_scan = { path = "../adapters-scan" }
 lrc_player_adapters_lyrics = { path = "../adapters-lyrics" }
 lrc_player_adapters_artwork = { path = "../adapters-artwork" }
+
+[dev-dependencies]
+tempfile = "3"

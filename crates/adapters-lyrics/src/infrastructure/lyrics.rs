@@ -56,6 +56,9 @@ pub struct LyricsCandidate {
     /// Frame-cheap representation for the new UI (offset tag applied at query time).
     pub timeline: Option<LyricsTimeline>,
     pub error: Option<String>,
+    /// Lyrics read from the audio file's tags ([`Lyrics::embedded_candidate`]); `path` is then
+    /// the audio file itself, which must never be written to.
+    pub embedded: bool,
 }
 
 impl Lyrics {
@@ -204,6 +207,7 @@ impl Lyrics {
                         timeline: Some(timeline),
                         error: None,
                         path,
+                        embedded: false,
                     }
                 }
                 Err(err) => LyricsCandidate {
@@ -213,6 +217,7 @@ impl Lyrics {
                     line_only_enhanced: false,
                     lyrics: None,
                     timeline: None,
+                    embedded: false,
                 },
             })
             .collect();
@@ -223,6 +228,26 @@ impl Lyrics {
                 .then_with(|| a.path.file_name().cmp(&b.path.file_name()))
         });
         candidates
+    }
+
+    /// A candidate for lyrics stored in the tags of `track` (`text` as read by the probe).
+    /// `None` unless the text has timed lines: untimed lyrics cannot be followed.
+    pub fn embedded_candidate(track: &Path, text: &str) -> Option<LyricsCandidate> {
+        let entries = tokenize_lrc(text);
+        let lyrics = Lyrics::from_entries(&entries);
+        let timeline = LyricsTimeline::from_entries(entries);
+        if timeline.is_empty() {
+            return None;
+        }
+        Some(LyricsCandidate {
+            path: track.to_path_buf(),
+            rank: lyrics.display_priority_rank(),
+            line_only_enhanced: lyrics.is_line_only_enhanced(),
+            lyrics: Some(lyrics),
+            timeline: Some(timeline),
+            error: None,
+            embedded: true,
+        })
     }
 
     /// `discover_for_track` + `rank_candidates`: every candidate file is read

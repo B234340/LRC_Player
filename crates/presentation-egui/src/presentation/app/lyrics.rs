@@ -211,6 +211,36 @@ impl GuiApp {
         self.toast_success(tr.f("toast.lyrics_saved", &[&name]));
     }
 
+    /// Whether the selected lyrics come from the audio file's tags (never written to).
+    pub(crate) fn selected_lyrics_embedded(&self) -> bool {
+        self.selected_lyrics_index.and_then(|i| self.lyrics_candidates.get(i)).is_some_and(|c| c.embedded)
+    }
+
+    /// Writes the displayed embedded lyrics (text shift and offset applied) to a new `.lrc`
+    /// next to the track (an existing file is never replaced; else the data folder, attached)
+    /// and switches to it, with shift and offset reset to 0. The audio file is not touched.
+    pub(crate) fn export_embedded_lyrics(&mut self) -> Option<std::path::PathBuf> {
+        let tr = self.tr();
+        let contents = self.loaded_timeline.as_ref()?.to_lrc_string();
+        let audio = std::path::PathBuf::from(&self.play_path);
+        match super::lyric_fetch::save_lrc(&audio, &contents, self.lyrics_fallback_dir().as_deref()) {
+            Ok((path, attached)) => {
+                self.lyrics_shift = LyricsShiftDto::default();
+                self.lyrics_shifts.remove(&self.play_path);
+                self.set_lyrics_offset(0);
+                let track = self.play_path.clone();
+                self.install_fetched_lyrics(&track, &path, attached);
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.toast_success(tr.f("toast.lyrics_exported", &[&name]));
+                Some(path)
+            }
+            Err(err) => {
+                self.toast_error(tr.f("toast.offset_save_failed", &[&err]));
+                None
+            }
+        }
+    }
+
     /// Bakes the current offset (plus any `[offset:]` tag) into the selected `.lrc`
     /// (atomic replace, previous file kept as `.bak`) and resets the user offset to 0.
     /// With a text shift, the whole file is rewritten from the shifted lyrics instead.
@@ -225,6 +255,11 @@ impl GuiApp {
             return;
         };
         let index = self.selected_lyrics_index.unwrap_or(0);
+        if self.selected_lyrics_embedded() {
+            // Lyrics from the tags: saved as a new `.lrc`, the audio file stays as it is.
+            self.export_embedded_lyrics();
+            return;
+        }
         if !self.lyrics_shift.is_zero() {
             self.save_lyrics_shift_to_selected_file(path, index);
             return;

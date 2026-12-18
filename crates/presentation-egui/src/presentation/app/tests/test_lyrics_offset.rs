@@ -78,3 +78,39 @@ fn changing_track_drops_the_previous_tracks_lyrics_until_the_new_ones_arrive() {
     app.on_track_changed(None, b.to_string_lossy().into_owned());
     assert!(app.selected_lyrics_index.is_some(), "same track: nothing is reset");
 }
+
+/// Lyrics from the tags: saving the offset writes a new `.lrc` next to the track and loads
+/// it; the audio file is never written to.
+#[test]
+fn embedded_lyrics_are_saved_as_a_new_lrc_without_touching_the_audio() {
+    use crate::presentation::app::tests::test_app;
+    use eframe::egui;
+    use lrc_player_application::infrastructure::lyrics::Lyrics;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let mut app = test_app(&ctx, dir.path(), false);
+    let audio = dir.path().join("song.flac");
+    std::fs::write(&audio, b"audio bytes").unwrap();
+    app.play_path = audio.to_string_lossy().into_owned();
+    let embedded = Lyrics::embedded_candidate(&audio, "[00:01.00]A\n[00:03.00]B\n").expect("timed lyrics");
+    assert!(Lyrics::embedded_candidate(&audio, "plain\nwords\n").is_none(), "untimed lyrics are not a candidate");
+    app.set_lyrics_candidates(vec![embedded]);
+    assert!(app.selected_lyrics_embedded());
+
+    app.set_lyrics_offset(500);
+    app.save_lyrics_offset_to_selected_file();
+
+    assert_eq!(std::fs::read(&audio).unwrap(), b"audio bytes", "the audio file is unchanged");
+    let lrc = dir.path().join("song.lrc");
+    assert_eq!(std::fs::read_to_string(&lrc).unwrap(), "[00:00.50]A\n[00:02.50]B\n", "offset baked in");
+    assert!(!app.selected_lyrics_embedded(), "the new file is loaded");
+    assert_eq!(app.lyrics_offset_ms, 0);
+    assert_eq!(app.lyrics_candidates[0].path, lrc);
+
+    // An existing .lrc is never replaced.
+    let embedded = Lyrics::embedded_candidate(&audio, "[00:05.00]C\n").unwrap();
+    app.set_lyrics_candidates(vec![embedded]);
+    let _ = app.export_embedded_lyrics();
+    assert_eq!(std::fs::read_to_string(&lrc).unwrap(), "[00:00.50]A\n[00:02.50]B\n");
+}

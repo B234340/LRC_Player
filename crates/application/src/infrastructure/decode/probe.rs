@@ -67,6 +67,39 @@ pub struct TrackInfo {
     pub date: Option<String>,
     pub genre: Option<String>,
     pub has_embedded_artwork: bool,
+    /// Lyrics stored in the tags (Vorbis `LYRICS` / `UNSYNCEDLYRICS`, ID3 `USLT`, MP4 `©lyr`,
+    /// or a custom `LYRICS` / `SYNCEDLYRICS` field); a time-tagged (LRC) text is preferred
+    /// when there are several. Texts over [`MAX_EMBEDDED_LYRICS_BYTES`] are ignored.
+    pub lyrics: Option<String>,
+}
+
+/// Largest embedded lyrics text kept (a real one is a few KiB).
+pub const MAX_EMBEDDED_LYRICS_BYTES: usize = 512 * 1024;
+
+/// Whether `text` looks like LRC (has a `[m:ss` time tag, 1-3 digits of minutes).
+fn has_time_tag(text: &str) -> bool {
+    let b = text.as_bytes();
+    b.iter().enumerate().any(|(i, &c)| {
+        if c != b'[' {
+            return false;
+        }
+        let digits = b[i + 1..].iter().take_while(|d| d.is_ascii_digit()).count();
+        (1..=3).contains(&digits) && b.get(i + 1 + digits) == Some(&b':') && b.get(i + 2 + digits).is_some_and(u8::is_ascii_digit)
+    })
+}
+
+/// Keeps `text` as the track's lyrics unless lyrics with time tags are already kept.
+fn set_lyrics(slot: &mut Option<String>, text: &str) {
+    if text.len() > MAX_EMBEDDED_LYRICS_BYTES {
+        return;
+    }
+    let better = match slot {
+        None => true,
+        Some(old) => !has_time_tag(old) && has_time_tag(text),
+    };
+    if better {
+        *slot = Some(text.to_string());
+    }
 }
 
 /// Probe `path` for duration, format and tags without decoding audio.
@@ -210,7 +243,12 @@ fn apply_revision(info: &mut TrackInfo, revision: &MetadataRevision) {
                 set(&mut info.date, text);
                 info.year = info.year.or_else(|| parse_year(text));
             }
+            Some(StandardTagKey::Lyrics) => set_lyrics(&mut info.lyrics, text),
             _ => match key.as_str() {
+                // Custom fields (ID3 `TXXX:<name>`, e.g. ffmpeg writes `TXXX:USLT`).
+                k if matches!(k.strip_prefix("txxx:").unwrap_or(k), "lyrics" | "unsyncedlyrics" | "syncedlyrics" | "uslt" | "©lyr") => {
+                    set_lyrics(&mut info.lyrics, text)
+                }
                 "title" => set(&mut info.title, text),
                 "artist" => set(&mut info.artist, text),
                 "album" => set(&mut info.album, text),
@@ -406,6 +444,89 @@ mod tests {
         assert_eq!(parse_year("2021-04-01"), Some(2021));
         assert_eq!(parse_year("1999"), Some(1999));
         assert_eq!(parse_year("99"), None);
+    }
+
+    /// A FLAC file: STREAMINFO, a VORBIS_COMMENT block with `comments`, and one frame of 16
+    /// silent stereo samples (the reader needs a frame to open the stream).
+    fn flac_with_comments(comments: &[&str]) -> (tempfile::TempDir, PathBuf) {
+        let mut out = b"fLaC".to_vec();
+        // STREAMINFO: 16-sample blocks, 44.1 kHz, stereo, 16 bit, 16 samples.
+        let mut info = vec![0x00, 0x10, 0x00, 0x10, 0, 0, 0, 0, 0, 0];
+        let packed: u64 = (44_100u64 << 44) | (1 << 41) | (15 << 36) | 16;
+        info.extend_from_slice(&packed.to_be_bytes());
+        info.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(&[0x00, 0, 0, info.len() as u8]);
+        out.extend(info);
+        let mut vc = Vec::new();
+        let vendor = b"test";
+        vc.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+        vc.extend_from_slice(vendor);
+        vc.extend_from_slice(&(comments.len() as u32).to_le_bytes());
+        for c in comments {
+            vc.extend_from_slice(&(c.len() as u32).to_le_bytes());
+            vc.extend_from_slice(c.as_bytes());
+        }
+        let len = vc.len() as u32;
+        out.extend_from_slice(&[0x84, (len >> 16) as u8, (len >> 8) as u8, len as u8]); // last block
+        out.extend(vc);
+        out.extend(silent_flac_frame());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("song.flac");
+        std::fs::write(&path, out).unwrap();
+        (dir, path)
+    }
+
+    /// Frame 0: 16 samples (8-bit block size at the end of the header), 44.1 kHz, two
+    /// independent 16-bit channels, each a CONSTANT subframe of 0; CRC-8 and CRC-16.
+    fn silent_flac_frame() -> Vec<u8> {
+        fn crc8(data: &[u8]) -> u8 {
+            data.iter().fold(0u8, |mut crc, &b| {
+                crc ^= b;
+                for _ in 0..8 {
+                    crc = if crc & 0x80 != 0 { (crc << 1) ^ 0x07 } else { crc << 1 };
+                }
+                crc
+            })
+        }
+        fn crc16(data: &[u8]) -> u16 {
+            data.iter().fold(0u16, |mut crc, &b| {
+                crc ^= u16::from(b) << 8;
+                for _ in 0..8 {
+                    crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x8005 } else { crc << 1 };
+                }
+                crc
+            })
+        }
+        let mut frame = vec![0xFF, 0xF8, 0x69, 0x18, 0x00, 0x0F];
+        frame.push(crc8(&frame));
+        frame.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        let crc = crc16(&frame);
+        frame.extend_from_slice(&crc.to_be_bytes());
+        frame
+    }
+
+    #[test]
+    fn embedded_lyrics_are_read_and_timed_ones_preferred() {
+        let (_d, path) = flac_with_comments(&["TITLE=Song", "LYRICS=[00:01.00]夜の駅\n[00:03.50]波の音"]);
+        let info = probe_track_info(&path).unwrap();
+        assert_eq!(info.title.as_deref(), Some("Song"));
+        assert_eq!(info.lyrics.as_deref(), Some("[00:01.00]夜の駅\n[00:03.50]波の音"));
+
+        let (_d, path) = flac_with_comments(&["UNSYNCEDLYRICS=plain words", "LYRICS=[00:01.00]timed"]);
+        assert_eq!(probe_track_info(&path).unwrap().lyrics.as_deref(), Some("[00:01.00]timed"), "timed wins");
+        let (_d, path) = flac_with_comments(&["LYRICS=[00:01.00]timed", "UNSYNCEDLYRICS=plain words"]);
+        assert_eq!(probe_track_info(&path).unwrap().lyrics.as_deref(), Some("[00:01.00]timed"), "in any order");
+        let (_d, path) = flac_with_comments(&["TITLE=No lyrics"]);
+        assert_eq!(probe_track_info(&path).unwrap().lyrics, None);
+    }
+
+    #[test]
+    fn time_tags_and_size_limit() {
+        assert!(has_time_tag("[00:01.00]x") && has_time_tag("x\n[1:02.3]y") && has_time_tag("[123:00]"));
+        assert!(!has_time_tag("[ti:Title]\nplain") && !has_time_tag("no tags"));
+        let mut slot = None;
+        set_lyrics(&mut slot, &"x".repeat(MAX_EMBEDDED_LYRICS_BYTES + 1));
+        assert!(slot.is_none(), "oversized");
     }
 
     #[test]

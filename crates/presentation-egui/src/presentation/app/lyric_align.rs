@@ -295,7 +295,14 @@ impl GuiApp {
             self.toast_warning(tr.t("toast.align_no_command").to_string());
             return;
         }
-        let Some(lrc) = self.selected_lyrics_index.and_then(|i| self.lyrics_candidates.get(i)).map(|c| c.path.clone())
+        if self.play_path.is_empty() {
+            return;
+        }
+        // Lyrics from the tags are written out as a `.lrc` first; the tool edits that file.
+        if self.selected_lyrics_embedded() && self.export_embedded_lyrics().is_none() {
+            return;
+        }
+        let Some(lrc) = self.selected_lyrics_index.and_then(|i| self.lyrics_candidates.get(i)).filter(|c| !c.embedded).map(|c| c.path.clone())
         else {
             self.toast_warning(tr.t("toast.no_lyrics_file").to_string());
             return;
