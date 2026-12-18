@@ -36,6 +36,7 @@ use crossbeam_channel::{Receiver, Sender};
 use eframe::egui;
 use image::{imageops::FilterType, DynamicImage, GenericImageView};
 
+use super::cover_fetch::LOW_RES_SIDE;
 use crate::presentation::ui::views::make_backdrop;
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
@@ -106,6 +107,8 @@ enum Done {
         blur: Option<egui::ColorImage>,
         /// Short side of the source image (0 = no artwork).
         source_side: u32,
+        /// The downloaded cover was used (the track's own artwork is small).
+        used_online: bool,
     },
     /// `image` is `None` when the source is not larger than the regular Play artwork.
     PlayHires { track: String, side: u32, image: Option<egui::ColorImage> },
@@ -165,6 +168,9 @@ pub(crate) struct PlayArtwork {
     pub(crate) blur: Option<egui::TextureHandle>,
     /// Short side in pixels of the image it was made from (0 = the track has no artwork).
     pub(crate) source_side: u32,
+    /// Made from the downloaded cover passed with the request (the track's own artwork is
+    /// small); `false` when the track's own artwork was large enough or the file unreadable.
+    pub(crate) used_online: bool,
 }
 
 /// Per-track slots by artwork mode, so a lookup borrows the track path instead of building a
@@ -387,7 +393,7 @@ impl ArtworkLoader {
                 Done::AlbumDropped { key } => {
                     self.remove_album(&key);
                 }
-                Done::Play { track, regular, blur, source_side } => {
+                Done::Play { track, regular, blur, source_side, used_online } => {
                     let regular = regular.map(|img| {
                         ctx.load_texture("play_artwork", img, MIPMAPPED)
                     });
@@ -395,7 +401,7 @@ impl ArtworkLoader {
                         ctx.load_texture("play_artwork_blur", img, egui::TextureOptions::LINEAR)
                     });
                     if track == self.play_wanted {
-                        self.play_result = Some(PlayArtwork { track, regular, blur, source_side });
+                        self.play_result = Some(PlayArtwork { track, regular, blur, source_side, used_online });
                     }
                 }
                 Done::PlayHires { track, side, image } => {
@@ -630,12 +636,10 @@ impl Worker {
         let parent = track.parent()?;
         let stem = track.file_stem()?.to_string_lossy().to_lowercase();
         let listing = self.dir_listing(parent);
-        if let Some(cover) = pick_cover_file(&listing, Some(&stem)) {
-            return Some(cover);
-        }
-        let album_dir = album_dir_of_disc(parent)?;
+        let own = pick_cover_file(&listing, Some(&stem));
+        let Some(album_dir) = album_dir_of_disc(parent) else { return own };
         let listing = self.dir_listing(album_dir);
-        pick_cover_file(&listing, None)
+        larger_cover(own, pick_cover_file(&listing, None))
     }
 
     fn load_track(&mut self, key: TrackKey) -> Done {
@@ -687,23 +691,32 @@ impl Worker {
         extract_embedded_thumb(Path::new(first), ALBUM_THUMB_SIDE).map(|img| to_color_image(square_thumbnail(img, ALBUM_THUMB_SIDE)))
     }
 
-    /// Full-size Play-tab source: the downloaded cover when given and readable, else the
-    /// cover file next to the track, else the embedded picture.
-    fn play_source(&mut self, track: &str, online: Option<&Path>) -> Option<DynamicImage> {
-        if let Some(image) = online.and_then(decode_file) {
-            return Some(image);
-        }
+    /// Full-size Play-tab source and whether it is the downloaded cover: the larger of the
+    /// track's cover file and embedded picture (the embedded one is only read when the file is
+    /// smaller than the regular Play artwork), or the downloaded cover when given, readable
+    /// and the track's own artwork is under [`LOW_RES_SIDE`].
+    fn play_source(&mut self, track: &str, online: Option<&Path>) -> Option<(DynamicImage, bool)> {
         let path = PathBuf::from(track);
-        match self.cover_file(&path) {
-            Some(cover) => decode_file(&cover).or_else(|| extract_embedded(&path)),
-            None => extract_embedded(&path),
+        let file = self.cover_file(&path).and_then(|cover| decode_file(&cover));
+        let own = match file {
+            Some(img) if short_side(&img) >= PLAY_ART_SIDE => Some(img),
+            file => match (file, extract_embedded(&path)) {
+                (Some(f), Some(e)) => Some(if short_side(&e) > short_side(&f) { e } else { f }),
+                (f, e) => f.or(e),
+            },
+        };
+        if own.as_ref().is_none_or(|img| short_side(img) < LOW_RES_SIDE) {
+            if let Some(image) = online.and_then(decode_file) {
+                return Some((image, true));
+            }
         }
+        own.map(|img| (img, false))
     }
 
     /// Sharper Now Playing cover (≤ `side`), or `None` when the source is not larger than
     /// the regular [`PLAY_ART_SIDE`] copy. Re-decodes the source (worker thread only).
     fn load_play_hires(&mut self, track: &str, side: u32, online: Option<&Path>) -> Option<egui::ColorImage> {
-        let image = self.play_source(track, online)?;
+        let (image, _) = self.play_source(track, online)?;
         let (w, h) = image.dimensions();
         if w.min(h) <= PLAY_ART_SIDE {
             return None;
@@ -712,16 +725,16 @@ impl Worker {
     }
 
     fn load_play(&mut self, track: String, online: Option<&Path>) -> Done {
-        let image = self.play_source(&track, online);
-        let Some(image) = image else {
+        let Some((image, used_online)) = self.play_source(&track, online) else {
             return Done::Play {
                 track,
                 regular: None,
                 blur: None,
                 source_side: 0,
+                used_online: false,
             };
         };
-        let source_side = image.width().min(image.height());
+        let source_side = short_side(&image);
         let regular = to_color_image(square_thumbnail(image, PLAY_ART_SIDE));
         // Small, blurred, darkened backdrop for the Now Playing page (GPU upscales it).
         let backdrop = make_backdrop(&regular);
@@ -730,6 +743,7 @@ impl Worker {
             regular: Some(regular),
             blur: Some(backdrop),
             source_side,
+            used_online,
         }
     }
 }
@@ -781,7 +795,41 @@ pub(crate) fn album_dir_of_disc(dir: &Path) -> Option<&Path> {
 pub(crate) fn find_cover_file(track: &Path) -> Option<PathBuf> {
     let parent = track.parent()?;
     let stem = track.file_stem()?.to_string_lossy().to_lowercase();
-    pick_cover_file(&list_image_files(parent), Some(&stem)).or_else(|| pick_cover_file(&list_image_files(album_dir_of_disc(parent)?), None))
+    let own = pick_cover_file(&list_image_files(parent), Some(&stem));
+    let Some(album_dir) = album_dir_of_disc(parent) else { return own };
+    larger_cover(own, pick_cover_file(&list_image_files(album_dir), None))
+}
+
+/// A disc folder's own cover or the album folder's, whichever has more pixels (header only):
+/// disc folders often hold only the 200 px `Folder.jpg` Windows Media Player made, next to a
+/// full-size `cover.jpg` one level up. The disc's own wins a tie (a disc-specific cover).
+fn larger_cover(disc: Option<PathBuf>, album: Option<PathBuf>) -> Option<PathBuf> {
+    match (disc, album) {
+        (Some(d), Some(a)) => Some(if file_image_side(&a) > file_image_side(&d) { a } else { d }),
+        (d, a) => d.or(a),
+    }
+}
+
+/// Short side (px) of an image file from its header; 0 when unreadable.
+pub(crate) fn file_image_side(path: &Path) -> u32 {
+    image::io::Reader::open(path)
+        .ok()
+        .and_then(|r| r.with_guessed_format().ok())
+        .and_then(|r| r.into_dimensions().ok())
+        .map_or(0, |(w, h)| w.min(h))
+}
+
+/// Short side (px) of encoded image bytes from their header; 0 when unreadable.
+pub(crate) fn bytes_image_side(bytes: &[u8]) -> u32 {
+    image::io::Reader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.into_dimensions().ok())
+        .map_or(0, |(w, h)| w.min(h))
+}
+
+fn short_side(image: &DynamicImage) -> u32 {
+    image.width().min(image.height())
 }
 
 /// The cover file among `listing`: `cover` / `folder` / `front` first, then (with `stem`, a
@@ -809,17 +857,15 @@ fn pick_cover_file(listing: &[DirEntryInfo], stem: Option<&str>) -> Option<PathB
 }
 
 /// Short side (px) of the artwork the Now Playing page would show for `track` without a
-/// downloaded cover (cover file next to it, else the embedded picture), read from the image
-/// header only; 0 when it has none. Blocking: for worker threads (bulk album-art lookup).
+/// downloaded cover (the larger of its cover file and embedded picture, as in
+/// `Worker::play_source`), read from the image headers only; 0 when it has none. Blocking: for
+/// worker threads (bulk album-art lookup).
 pub(crate) fn own_artwork_side(track: &Path) -> u32 {
-    let header_side = |dims: Option<(u32, u32)>| dims.map(|(w, h)| w.min(h)).filter(|&s| s > 0);
-    let from_file = find_cover_file(track).and_then(|cover| header_side(image::io::Reader::open(cover).ok()?.with_guessed_format().ok()?.into_dimensions().ok()));
-    from_file
-        .or_else(|| {
-            let bytes = extract_embedded_bytes(track)?;
-            header_side(image::io::Reader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok())
-        })
-        .unwrap_or(0)
+    let from_file = find_cover_file(track).map_or(0, |cover| file_image_side(&cover));
+    if from_file >= PLAY_ART_SIDE {
+        return from_file;
+    }
+    from_file.max(extract_embedded_bytes(track).map_or(0, |b| bytes_image_side(&b)))
 }
 
 fn decode_file(path: &Path) -> Option<DynamicImage> {
@@ -921,7 +967,7 @@ fn extract_embedded_thumb(path: &Path, target: u32) -> Option<DynamicImage> {
 }
 
 /// Encoded bytes of the front cover (or the largest picture) embedded in an audio file.
-fn extract_embedded_bytes(path: &Path) -> Option<Vec<u8>> {
+pub(crate) fn extract_embedded_bytes(path: &Path) -> Option<Vec<u8>> {
     let src = File::open(path).ok()?;
     let mss = MediaSourceStream::new(Box::new(src), Default::default());
     let mut hint = Hint::new();
@@ -1016,6 +1062,43 @@ mod tests {
         assert_eq!(worker.cover_file(&album.join("Disc 1/01.flac")), Some(cover));
     }
 
+    /// `Album/cover.jpg` 1500 px, `Album/Disc 1/Folder.jpg` 200 px (made by Windows Media
+    /// Player) and `AlbumArtSmall.jpg` 75 px: the album folder's large cover is used, and a
+    /// downloaded cover does not replace it.
+    #[test]
+    fn a_small_disc_folder_jpg_does_not_hide_the_large_album_cover() {
+        let dir = tempfile::tempdir().unwrap();
+        let album = dir.path().join("繁殖");
+        let disc = album.join("Disc 1");
+        std::fs::create_dir_all(&disc).unwrap();
+        let save = |path: &Path, side: u32, rgb: [u8; 3]| image::RgbImage::from_pixel(side, side, image::Rgb(rgb)).save(path).unwrap();
+        let cover = album.join("cover.jpg");
+        save(&cover, 1500, [200, 0, 0]);
+        save(&disc.join("Folder.jpg"), 200, [0, 200, 0]);
+        save(&disc.join("AlbumArtSmall.jpg"), 75, [0, 0, 200]);
+        let track = disc.join("01. 歯車.flac");
+        std::fs::write(&track, b"x").unwrap();
+
+        assert_eq!(find_cover_file(&track), Some(cover.clone()));
+        assert_eq!(own_artwork_side(&track), 1500);
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut worker = Worker::new(Arc::default(), Arc::default(), tx, egui::Context::default());
+        assert_eq!(worker.cover_file(&track), Some(cover));
+
+        let online = dir.path().join("online.png");
+        save(&online, 2048, [9, 9, 9]);
+        let Done::Play { source_side, used_online, regular, .. } = worker.load_play(track.to_string_lossy().into_owned(), Some(&online)) else { panic!() };
+        assert_eq!((source_side, used_online), (1500, false), "the track's own large cover wins");
+        let px = regular.unwrap().pixels[0];
+        assert!(px.r() > 150 && px.g() < 50, "{px:?}");
+        // Sharper copy from the same 1500 px cover.
+        assert_eq!(worker.load_play_hires(&track.to_string_lossy(), 1536, Some(&online)).unwrap().size, [1500, 1500]);
+
+        // A disc-specific cover at least as large as the album's still wins.
+        save(&disc.join("cover.png"), 1500, [0, 0, 255]);
+        assert_eq!(find_cover_file(&track), Some(disc.join("cover.png")));
+    }
+
     #[test]
     fn hires_side_policy() {
         assert_eq!(hires_side(0.0), None);
@@ -1096,8 +1179,8 @@ mod tests {
         assert_eq!(source_side, 300, "the small cover file");
         assert_eq!(regular.unwrap().pixels[0], egui::Color32::from_rgb(255, 0, 0));
 
-        let Done::Play { source_side, regular, .. } = worker.load_play(track.clone(), Some(&online)) else { panic!() };
-        assert_eq!(source_side, 1000);
+        let Done::Play { source_side, regular, used_online, .. } = worker.load_play(track.clone(), Some(&online)) else { panic!() };
+        assert_eq!((source_side, used_online), (1000, true), "the track's own cover is small");
         let regular = regular.unwrap();
         assert_eq!(regular.size, [1000, 1000]);
         assert_eq!(regular.pixels[0], egui::Color32::from_rgb(0, 0, 255));

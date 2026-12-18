@@ -89,6 +89,25 @@ fn embedded_cover_file(track: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
+/// Image for the OS media overlay: the cover file, unless it is small and the embedded
+/// picture is larger (e.g. a 200 px `Folder.jpg` next to files with 1500 px art), as on the
+/// Now Playing page.
+fn media_cover(track: &Path, has_embedded: bool) -> Option<PathBuf> {
+    use super::artwork_loader::{bytes_image_side, file_image_side};
+    use super::cover_fetch::LOW_RES_SIDE;
+    let file = find_cover_file(track);
+    let file_side = file.as_deref().map_or(0, file_image_side);
+    if !has_embedded || (file.is_some() && file_side >= LOW_RES_SIDE) {
+        return file;
+    }
+    let embedded_side = super::artwork_loader::extract_embedded_bytes(track).map_or(0, |b| bytes_image_side(&b));
+    if file.is_none() || embedded_side > file_side {
+        embedded_cover_file(track).or(file)
+    } else {
+        file
+    }
+}
+
 struct Request {
     path: String,
     lrc_targets: Vec<String>,
@@ -169,12 +188,7 @@ fn worker_loop(slot: Arc<(Mutex<Slot>, Condvar)>, tx: Sender<TrackInfoResult>, c
         let info = probe_track_info(&request.path).ok();
         let candidates = Lyrics::discover_ranked(&request.path, &request.lrc_targets);
         let track = Path::new(&request.path);
-        let cover = find_cover_file(track).or_else(|| {
-            info.as_ref()
-                .is_some_and(|i| i.has_embedded_artwork)
-                .then(|| embedded_cover_file(track))
-                .flatten()
-        });
+        let cover = media_cover(track, info.as_ref().is_some_and(|i| i.has_embedded_artwork));
         if tx
             .send(TrackInfoResult {
                 path: request.path,

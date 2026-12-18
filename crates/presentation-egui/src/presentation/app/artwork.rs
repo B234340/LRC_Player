@@ -36,6 +36,11 @@ impl GuiApp {
             self.play_artwork_handle = art.regular;
             self.play_backdrop_handle = art.blur;
             self.play_art_source_side = Some(art.source_side);
+            if !art.used_online {
+                // The track's own artwork is large enough (or the download is unreadable): the
+                // media overlay keeps the track's own too.
+                self.play_online_cover = None;
+            }
         }
     }
 }
