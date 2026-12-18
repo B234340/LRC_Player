@@ -1424,3 +1424,25 @@ fn desktop_lyrics_screens() {
     }
 }
 
+
+/// Play-history smart lists and a running sleep timer (`APP_SCREENS_DIR` as above).
+#[test]
+#[ignore = "renders PNGs with wgpu; run manually"]
+fn real_app_play_history_and_sleep_timer() {
+    let fx = fixture();
+    let mut h = start(&fx, true, Language::Ja);
+    let paths = fx.paths.clone();
+    with_app(&mut h, |a| {
+        for (i, p) in paths.iter().take(6).enumerate() {
+            for _ in 0..(6 - i) {
+                a.play_history.record_at(p, 100 + i as u64);
+            }
+        }
+        a.ui.right_panel = None;
+        a.navigate(Page::Playlists);
+        a.sleep_timer = Some(super::sleep_timer::SleepTimer::At(std::time::Instant::now() + std::time::Duration::from_secs(30 * 60)));
+    });
+    shoot(&mut h, "playlists_smart_dark");
+    with_app(&mut h, |a| a.open_playlist(super::play_history::MOST_PLAYED_ID.to_owned()));
+    shoot(&mut h, "most_played_dark");
+}

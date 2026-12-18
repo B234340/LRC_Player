@@ -558,6 +558,27 @@ impl GuiApp {
                         _ => {}
                     }
                 }
+                Modal::ClearPlayHistory => {
+                    let spec = DialogSpec {
+                        id,
+                        title: tr.t("history.clear"),
+                        width: 420.0,
+                        confirm: DialogButton::danger(tr.t("history.clear_ok")),
+                        cancel: Some(tr.t("dialog.cancel")),
+                        extra: None,
+                    };
+                    match dialog(ctx, &spec, |ui, _| {
+                        dialog_text(ui, tr.t("history.clear_confirm"));
+                        true
+                    }) {
+                        DialogResult::Confirm => {
+                            self.clear_play_history();
+                            next = Some(None);
+                        }
+                        DialogResult::Cancel => next = Some(None),
+                        _ => {}
+                    }
+                }
                 Modal::DeletePlaylist { id: pid, name } => {
                     let spec = DialogSpec {
                         id,
@@ -598,7 +619,8 @@ impl GuiApp {
             let result = dialog(ctx, &spec, |ui, _| {
                 let pal = theme::palette(ui);
                 let none = "—".to_string();
-                let fields: [(&str, String); 8] = [
+                let plays = self.play_history.stat(&details.path).map_or(0, |s| s.count);
+                let fields: [(&str, String); 9] = [
                     (tr.t("table.title"), row.title.clone()),
                     (tr.t("table.artist"), if row.artist.is_empty() { none.clone() } else { row.artist.clone() }),
                     (tr.t("table.album"), if row.album.is_empty() { none.clone() } else { row.album.clone() }),
@@ -606,6 +628,7 @@ impl GuiApp {
                     (tr.t("details.track_no"), row.track_no.map(|n| n.to_string()).unwrap_or_else(|| none.clone())),
                     (tr.t("table.year"), row.year.map(|y| y.to_string()).unwrap_or_else(|| none.clone())),
                     (tr.t("table.genre"), if row.genre.is_empty() { none.clone() } else { row.genre.clone() }),
+                    (tr.t("details.plays"), tr.f("details.plays_n", &[&plays])),
                     (tr.t("details.path"), details.path.clone()),
                 ];
                 egui::Grid::new("details_grid").num_columns(2).spacing(vec2(16.0, 8.0)).show(ui, |ui| {

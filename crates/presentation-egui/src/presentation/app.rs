@@ -43,6 +43,7 @@ mod lyric_fetch;
 mod lyrics;
 mod media_controls;
 mod pages;
+mod play_history;
 mod playback;
 mod playlists;
 mod queue_ops;
@@ -125,6 +126,8 @@ pub(crate) enum Modal {
     DeletePlaylist { id: String, name: String },
     /// Remove every track from the library database.
     ClearLibrary,
+    /// Forget the play counts / recently played list.
+    ClearPlayHistory,
 }
 
 /// A place in the app (page + detail view), for "Back".
@@ -234,6 +237,10 @@ pub struct GuiApp {
     pub(crate) sleep_timer: Option<sleep_timer::SleepTimer>,
     /// The engine volume is lowered by the sleep timer's fade-out.
     pub(crate) sleep_fade_active: bool,
+    /// Play counts / recently played (`data/play_history.json`).
+    pub(crate) play_history: play_history::PlayHistory,
+    /// This start of the playing track has been counted.
+    pub(crate) play_counted: bool,
     /// Configured output device; `None` follows the system default.
     pub(crate) preferred_output_device: Option<String>,
     /// Device the engine currently renders to (from `DeviceChanged`).
@@ -517,6 +524,7 @@ impl App for GuiApp {
         if let Some(wake) = self.poll_sleep_timer() {
             ctx.request_repaint_after(wake);
         }
+        self.poll_play_count();
         self.poll_track_info();
         self.poll_library();
         self.poll_loudness();

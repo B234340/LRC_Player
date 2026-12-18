@@ -378,6 +378,8 @@ impl GuiApp {
     /// touching the engine.
     pub(crate) fn on_track_changed(&mut self, index: Option<usize>, path: String) {
         let changed = self.play_path != path;
+        // A new start of a track (also the same one again, e.g. repeat-one) counts anew.
+        self.reset_play_count();
         self.current_queue_index = index;
         self.play_path = path;
         if changed {

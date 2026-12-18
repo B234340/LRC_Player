@@ -6,7 +6,7 @@ use std::path::Path;
 use eframe::egui::{self, pos2, vec2, CursorIcon, FontId, Rect, ScrollArea, Sense, Ui, Vec2};
 
 use super::{albums::{detail_art_size, detail_header}, back_nav, hash_key};
-use crate::presentation::app::{playlists as pl, shell::playlist_entries, GuiApp, Modal};
+use crate::presentation::app::{play_history as ph, playlists as pl, shell::playlist_entries, GuiApp, Modal};
 use crate::presentation::ui::{
     format::format_count,
     i18n::Tr,
@@ -20,18 +20,71 @@ use crate::presentation::ui::{
 const ROW_H: f32 = 60.0;
 
 fn playlist_tile(ui: &mut Ui, size: f32, favorite: bool, seed: &str) {
+    playlist_tile_icon(ui, size, if favorite { Icon::HeartFilled } else { Icon::Playlist }, seed);
+}
+
+fn playlist_tile_icon(ui: &mut Ui, size: f32, icon: Icon, seed: &str) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let pal = theme::palette(ui);
     let hue = crate::presentation::ui::widgets::artwork::seed_hue(seed);
     let c0: egui::Color32 = egui::ecolor::Hsva::new(hue, 0.45, if pal.dark { 0.45 } else { 0.75 }, 1.0).into();
     let c1: egui::Color32 = egui::ecolor::Hsva::new((hue + 0.1) % 1.0, 0.5, if pal.dark { 0.25 } else { 0.55 }, 1.0).into();
     crate::presentation::ui::widgets::artwork::gradient_rounded_rect(ui.painter(), rect, size * 0.08, c0, c1);
-    let icon = if favorite { Icon::HeartFilled } else { Icon::Playlist };
     paint_icon(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(size * 0.4)), icon, egui::Color32::WHITE);
+}
+
+/// The smart lists built from the play history.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Smart {
+    Recent,
+    MostPlayed,
+}
+
+impl Smart {
+    const ALL: [Smart; 2] = [Smart::Recent, Smart::MostPlayed];
+
+    fn from_id(id: &str) -> Option<Smart> {
+        match id {
+            ph::RECENT_ID => Some(Smart::Recent),
+            ph::MOST_PLAYED_ID => Some(Smart::MostPlayed),
+            _ => None,
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Smart::Recent => ph::RECENT_ID,
+            Smart::MostPlayed => ph::MOST_PLAYED_ID,
+        }
+    }
+
+    fn name_key(self) -> &'static str {
+        match self {
+            Smart::Recent => "history.recent",
+            Smart::MostPlayed => "history.most_played",
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            Smart::Recent => Icon::NowPlaying,
+            Smart::MostPlayed => Icon::Repeat,
+        }
+    }
+
+    fn tracks(self, app: &GuiApp) -> Vec<String> {
+        match self {
+            Smart::Recent => app.play_history.recent(ph::RECENT_LIMIT),
+            Smart::MostPlayed => app.play_history.most_played(ph::MOST_PLAYED_LIMIT),
+        }
+    }
 }
 
 pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
     if let Some(id) = app.ui.playlist_detail.clone() {
+        if let Some(smart) = Smart::from_id(&id) {
+            return smart_detail(app, ui, tr, smart);
+        }
         if app.playlist_index(&id).is_some() {
             return detail(app, ui, tr, &id);
         }
@@ -52,6 +105,15 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
     let width = ui.available_width();
     ScrollArea::vertical().id_salt("playlists_list").auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+        for smart in Smart::ALL {
+            let tracks = smart.tracks(app);
+            if let Some(a) = smart_row(ui, width, smart, &tracks, &tr, &pal) {
+                actions.push(a);
+            }
+        }
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(6.0);
         for p in &app.playlists {
             let favorite = pl::is_favorite(p);
             let name = pl::display_name(p, &tr).to_string();
@@ -214,5 +276,103 @@ fn detail(app: &mut GuiApp, ui: &mut Ui, tr: Tr, id: &str) -> Vec<UiAction> {
             other => actions.push(other),
         }
     }
+    actions
+}
+
+/// A smart-list row on the Playlists page (click opens it, ▶ plays it).
+fn smart_row(ui: &mut Ui, width: f32, smart: Smart, tracks: &[String], tr: &Tr, pal: &theme::Palette) -> Option<UiAction> {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if ui.rect_contains_pointer(rect) {
+        ui.painter().rect_filled(rect, 8.0, pal.hover);
+    }
+    let tile = Rect::from_min_size(pos2(rect.left() + 10.0, rect.center().y - 22.0), Vec2::splat(44.0));
+    let mut tui = ui.new_child(egui::UiBuilder::new().max_rect(tile));
+    playlist_tile_icon(&mut tui, 44.0, smart.icon(), smart.id());
+    let text_x = tile.right() + 14.0;
+    let g = ui.painter().layout_no_wrap(tr.t(smart.name_key()).to_owned(), FontId::proportional(theme::size::BODY), pal.text);
+    ui.painter().galley(pos2(text_x, rect.center().y - g.size().y - 1.0), g, pal.text);
+    let sub = format!("{} {} · {}", format_count(tracks.len()), tr.t("table.tracks_count"), tr.t("history.smart"));
+    let g = ui.painter().layout_no_wrap(sub, FontId::proportional(12.0), pal.text_muted);
+    ui.painter().galley(pos2(text_x, rect.center().y + 2.0), g, pal.text_muted);
+    let mut bar = Rect::from_min_max(pos2(rect.right() - 130.0, rect.top()), rect.max);
+    bar.max.x -= 8.0;
+    let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    if !tracks.is_empty() && icon_button(&mut bui, Icon::Play, 16.0, false, tr.t("menu.play")).clicked() {
+        return Some(UiAction::PlayTracks { paths: tracks.iter().map(Into::into).collect(), start: 0 });
+    }
+    resp.clicked().then(|| UiAction::OpenPlaylist(smart.id().to_owned()))
+}
+
+/// A smart list: read-only track table of the play history.
+fn smart_detail(app: &mut GuiApp, ui: &mut Ui, tr: Tr, smart: Smart) -> Vec<UiAction> {
+    let mut actions = Vec::new();
+    if let Some(a) = back_nav(app, ui, &tr, Page::Playlists) {
+        actions.push(a);
+        return actions;
+    }
+    ui.add_space(8.0);
+    let tracks = smart.tracks(app);
+    let key = hash_key(("smart", smart.id(), app.play_history.revision, app.library.revision, app.library.extra_revision));
+    if app.ui.detail_rows.is_stale(key) {
+        app.library.ensure_probed(tracks.iter());
+    }
+    let library = &app.library;
+    app.ui.detail_rows.ensure(key, || tracks.iter().map(|p| library.display_row(p)).collect());
+    let meta = app.ui.detail_rows.summary(&tr);
+    let has_tracks = !tracks.is_empty();
+    detail_header(
+        ui,
+        |ui| playlist_tile_icon(ui, detail_art_size(ui, 140.0), smart.icon(), smart.id()),
+        tr.t("history.smart"),
+        tr.t(smart.name_key()),
+        None,
+        &meta,
+        |ui| {
+            ui.add_enabled_ui(has_tracks, |ui| {
+                if button(ui, ButtonKind::Primary, Some(Icon::Play), tr.t("menu.play")).clicked() {
+                    actions.push(UiAction::PlayTracks { paths: tracks.iter().map(Into::into).collect(), start: 0 });
+                }
+                if button(ui, ButtonKind::Secondary, Some(Icon::Queue), tr.t("menu.add_to_queue")).clicked() {
+                    actions.push(UiAction::Enqueue(tracks.iter().map(Into::into).collect()));
+                }
+                if button(ui, ButtonKind::Ghost, Some(Icon::Trash), tr.t("history.clear")).clicked() {
+                    app.ui.modal = Some(Modal::ClearPlayHistory);
+                }
+            });
+        },
+    );
+    ui.add_space(16.0);
+    if !has_tracks {
+        empty_state(ui, smart.icon(), tr.t("history.empty"), tr.t("history.empty_hint"), Some((Icon::Library, tr.t("nav.library"))))
+            .then(|| actions.push(UiAction::Navigate(Page::Library)));
+        return actions;
+    }
+    let entries = playlist_entries(&app.playlists, &tr);
+    let now = (!app.play_path.is_empty()).then(|| Path::new(app.play_path.as_str()));
+    let favorites = crate::presentation::app::playlists::favorite_lookup(&app.favorites);
+    let table_actions = track_table(
+        ui,
+        &TrackTableProps {
+            id_salt: "smart_detail",
+            rows: &app.ui.detail_rows.rows,
+            rows_revision: app.ui.detail_rows.revision,
+            keys: None,
+            query: "",
+            columns: &Column::DEFAULT,
+            now_playing: now,
+            playing: app.is_playing(),
+            index_mode: IndexMode::Position,
+            reorderable: false,
+            playlists: &entries,
+            removable: false,
+            optional_columns: &[],
+            links: TableLinks::ALL,
+            favorites: Some(&favorites),
+            tr,
+        },
+        &mut app.ui.detail_table,
+    );
+    actions.extend(table_actions);
     actions
 }

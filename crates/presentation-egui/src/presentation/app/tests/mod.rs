@@ -456,3 +456,41 @@ fn sleep_timer_at_end_of_track_stops_before_the_next_one() {
     app.dispatch(&ctx, UiAction::SetSleepTimer(SleepTimerChoice::Off));
     assert_eq!(app.sleep_status(), None);
 }
+
+#[test]
+fn a_track_played_past_half_is_counted_once_and_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.wav");
+    write_wav(&a, 1.0);
+    let a = a.to_string_lossy().into_owned();
+
+    let ctx = egui::Context::default();
+    let mut app = test_app(&ctx, dir.path(), true);
+    let mut frame = eframe::Frame::_new_kittest();
+    app.set_repeat(RepeatMode::Off);
+    app.play_now(vec![a.clone()]);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline && !app.play_counted {
+        run_frame(&ctx, &mut app, &mut frame);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(app.play_counted, "counted after half of the track");
+    for _ in 0..20 {
+        run_frame(&ctx, &mut app, &mut frame);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(app.play_history.stat(&a).map(|s| s.count), Some(1), "once per start");
+    assert_eq!(app.play_history.recent(10), vec![a.clone()]);
+
+    // Both smart lists and the Playlists page render.
+    for id in [None, Some("@recent"), Some("@most_played")] {
+        app.dispatch(&ctx, UiAction::Navigate(Page::Playlists));
+        if let Some(id) = id {
+            app.dispatch(&ctx, UiAction::OpenPlaylist(id.to_owned()));
+        }
+        run_frame(&ctx, &mut app, &mut frame);
+        run_frame(&ctx, &mut app, &mut frame);
+        assert_eq!(app.ui.playlist_detail.as_deref(), id, "the smart list stays open");
+    }
+    assert_eq!(app.ui.detail_rows.rows.len(), 1);
+}
