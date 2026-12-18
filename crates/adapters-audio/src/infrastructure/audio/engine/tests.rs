@@ -1889,3 +1889,55 @@ fn crossfade_is_dropped_when_the_successor_is_cleared() {
     assert_eq!(audio_end_frame(&out, 2, fade), first + n - 1, "A plays in full");
     assert!(events.iter().any(|e| matches!(e, EngineEvent::TrackFinished { path } if *path == a)));
 }
+
+#[test]
+fn speed_shortens_the_output_and_reports_track_time() {
+    let dir = TempDir::new("speed");
+    let a = dir.file("a.wav");
+    let rate = 48_000u32;
+    let na = rate as usize * 2;
+    write_wav(&a, rate, 2, &offset_sine(rate, 440.0, 0, na));
+
+    let engine = manual_engine(rate, 2);
+    engine.set_speed(2.0);
+    engine.load(a.clone(), 0, true);
+    // Half a second of output is a second of the track.
+    let mut out = render(&engine, 2, rate as usize / 4);
+    out.extend(render(&engine, 2, rate as usize / 4));
+    let first = first_nonzero_frame(&out, 2);
+    let rendered_ms = ((out.len() / 2 - first) * 1000 / rate as usize) as u64;
+    let pos = engine.snapshot().position_ms;
+    assert!(pos.abs_diff(rendered_ms * 2) <= 30, "position {pos} ms after {rendered_ms} ms at 2x");
+
+    // Back to normal speed: the track continues from where it was.
+    engine.set_speed(1.0);
+    let before = engine.snapshot().position_ms;
+    let _ = render(&engine, 2, rate as usize / 10);
+    let after = engine.snapshot().position_ms;
+    assert!(after >= before.saturating_sub(30) && after <= before + 200, "{before} -> {after}");
+
+    let (rest, events) = render_until_finished(&engine, 2, 333, na * 3);
+    out.extend(rest);
+    assert!(events.iter().any(|e| matches!(e, EngineEvent::TrackFinished { path } if *path == a)));
+    let snap = engine.snapshot();
+    let path = snap.signal.as_ref().map(|s| s.resampled);
+    assert_ne!(path, Some(true), "back at 1x the path is not resampled: {path:?}");
+}
+
+#[test]
+fn speed_is_clamped_and_whole_track_length_scales() {
+    let dir = TempDir::new("speed_len");
+    let a = dir.file("a.wav");
+    let rate = 48_000u32;
+    let na = rate as usize;
+    write_wav(&a, rate, 2, &vec![8192i16; na * 2]);
+    let engine = manual_engine(rate, 2);
+    engine.set_speed(8.0); // clamped to 2x
+    engine.load(a.clone(), 0, true);
+    let (out, events) = render_until_finished(&engine, 2, 333, na * 3);
+    assert!(events.iter().any(|e| matches!(e, EngineEvent::TrackFinished { .. })));
+    let first = first_nonzero_frame(&out, 2);
+    let last = last_nonzero_frame(&out, 2);
+    let len = last - first + 1;
+    assert!(len.abs_diff(na / 2) < rate as usize / 50, "{len} frames at 2x (expected ~{})", na / 2);
+}

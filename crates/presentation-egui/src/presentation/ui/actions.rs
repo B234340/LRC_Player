@@ -91,6 +91,16 @@ impl SleepTimerChoice {
     pub const MINUTES: [u32; 6] = [15, 30, 45, 60, 90, 120];
 }
 
+/// Playback speeds offered in the play button menu and Settings.
+pub const SPEED_CHOICES: [f32; 8] = [0.5, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 2.0];
+
+/// "1.25×".
+pub fn speed_label(speed: f32) -> String {
+    let s = format!("{speed:.2}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    format!("{s}×")
+}
+
 /// What the transport bar shows about a running sleep timer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SleepTimerStatus {
@@ -117,6 +127,8 @@ pub enum UiAction {
     CycleRepeat,
     /// Set / cancel the sleep timer.
     SetSleepTimer(SleepTimerChoice),
+    /// Playback speed (1 = normal).
+    SetSpeed(f32),
 
     // ----- navigation / chrome -----
     Navigate(Page),

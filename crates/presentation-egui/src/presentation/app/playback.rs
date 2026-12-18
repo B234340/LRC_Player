@@ -135,6 +135,9 @@ pub(crate) fn create_engine(
     engine.set_muted(muted);
     engine.set_eq(eq);
     engine.set_normalization(super::loudness::normalization_from_config(cfg));
+    if cfg.playback_speed != 1.0 {
+        engine.set_speed(cfg.playback_speed);
+    }
     super::audio_quality::apply_to_engine(&engine, cfg);
     let waker_ctx = ctx.clone();
     engine.set_waker(Arc::new(move || waker_ctx.request_repaint()));
@@ -377,6 +380,20 @@ impl GuiApp {
             engine.set_next(next.as_ref().map(|(_, p)| PathBuf::from(p)));
             self.pending_next = next;
         }
+    }
+
+    /// Playback speed (1 = normal; saved in the config).
+    pub(crate) fn set_playback_speed(&mut self, speed: f32) {
+        use lrc_player_application::infrastructure::audio::engine::{MAX_SPEED, MIN_SPEED};
+        let speed = if speed.is_finite() { speed.clamp(MIN_SPEED, MAX_SPEED) } else { 1.0 };
+        if speed == self.config.playback_speed {
+            return;
+        }
+        self.config.playback_speed = speed;
+        if let Some(engine) = &self.engine {
+            engine.set_speed(speed);
+        }
+        self.save_config();
     }
 
     /// Crossfade length (ms) from the playing track into `next`: the setting, or 0 between

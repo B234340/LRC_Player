@@ -7,7 +7,7 @@ use eframe::egui::{
 };
 
 use crate::presentation::ui::{
-    actions::{Page, RepeatMode, RightPanel, SleepTimerChoice, SleepTimerStatus, UiAction},
+    actions::{speed_label, Page, RepeatMode, RightPanel, SleepTimerChoice, SleepTimerStatus, UiAction, SPEED_CHOICES},
     format::format_time,
     i18n::Tr,
     text,
@@ -50,6 +50,8 @@ pub struct TransportProps<'a> {
     pub desktop_lyrics_locked: bool,
     /// A running sleep timer (badge on the play button; right-click sets it).
     pub sleep: Option<SleepTimerStatus>,
+    /// Playback speed (badge when not 1; right-click sets it).
+    pub speed: f32,
     pub tr: Tr,
 }
 
@@ -245,11 +247,23 @@ pub fn transport_bar(ui: &mut Ui, props: &TransportProps<'_>) -> Vec<UiAction> {
             actions.push(UiAction::Previous);
         }
         let base_tip = if props.playing { tr.t("transport.pause") } else { tr.t("transport.play") };
-        let tip = match props.sleep {
-            Some(status) => format!("{base_tip}\n{}", sleep_status_text(status, &tr)),
-            None => format!("{base_tip}\n{}", tr.t("transport.sleep_hint")),
-        };
+        let mut tip = base_tip.to_owned();
+        if props.speed != 1.0 {
+            tip += &format!("\n{}", tr.f("transport.speed_now", &[&speed_label(props.speed)]));
+        }
+        tip += &format!("\n{}", match props.sleep {
+            Some(status) => sleep_status_text(status, &tr),
+            None => tr.t("transport.sleep_hint").to_owned(),
+        });
         let pb = play_button(&mut rui, props.playing, 36.0, &tip);
+        if props.speed != 1.0 {
+            // Speed badge under the button ("1.25×").
+            let g = rui.painter().layout_no_wrap(speed_label(props.speed), FontId::proportional(9.5), pal.accent_text);
+            let r = Rect::from_center_size(pos2(pb.rect.center().x, pb.rect.bottom() - 1.0), vec2(g.size().x + 8.0, 13.0));
+            rui.painter().rect_filled(r.expand(1.5), 7.0, pal.bg);
+            rui.painter().rect_filled(r, 6.5, pal.accent);
+            rui.painter().galley(r.center() - g.size() / 2.0, g, pal.accent_text);
+        }
         if props.sleep.is_some() {
             // Small accent dot: a sleep timer is running.
             let c = pos2(pb.rect.right() - 3.0, pb.rect.top() + 4.0);
@@ -259,7 +273,11 @@ pub fn transport_bar(ui: &mut Ui, props: &TransportProps<'_>) -> Vec<UiAction> {
         if pb.clicked() {
             actions.push(UiAction::PlayPause);
         }
-        pb.context_menu(|ui| sleep_timer_menu(ui, props.sleep, &tr, &mut actions));
+        pb.context_menu(|ui| {
+            sleep_timer_menu(ui, props.sleep, &tr, &mut actions);
+            ui.separator();
+            speed_menu(ui, props.speed, &tr, &mut actions);
+        });
         if icon_button_ex(&mut rui, Icon::Next, 18.0, IconButtonStyle { enabled, color: Some(pal.text), ..Default::default() }, tr.t("transport.next")).clicked() {
             actions.push(UiAction::Next);
         }
@@ -410,6 +428,20 @@ pub fn sleep_timer_menu(ui: &mut Ui, current: Option<SleepTimerStatus>, tr: &Tr,
         tr.t("transport.sleep_end_of_track").to_owned(),
         SleepTimerChoice::EndOfTrack,
     );
+}
+
+/// Playback speed choices (play button context menu).
+pub fn speed_menu(ui: &mut Ui, current: f32, tr: &Tr, actions: &mut Vec<UiAction>) {
+    ui.label(RichText::new(tr.t("transport.speed")).strong());
+    ui.label(RichText::new(tr.t("transport.speed_hint")).small());
+    ui.separator();
+    for v in SPEED_CHOICES {
+        let label = if v == 1.0 { format!("{} ({})", speed_label(v), tr.t("transport.speed_normal")) } else { speed_label(v) };
+        if ui.selectable_label((current - v).abs() < 1e-3, label).clicked() {
+            actions.push(UiAction::SetSpeed(v));
+            ui.close();
+        }
+    }
 }
 
 /// Desktop lyrics toggle: click shows / hides the window, or unlocks it while it is locked

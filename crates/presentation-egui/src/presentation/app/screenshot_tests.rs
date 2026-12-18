@@ -1440,6 +1440,7 @@ fn real_app_play_history_and_sleep_timer() {
         }
         a.ui.right_panel = None;
         a.navigate(Page::Playlists);
+        a.config.playback_speed = 1.25;
         a.sleep_timer = Some(super::sleep_timer::SleepTimer::At(std::time::Instant::now() + std::time::Duration::from_secs(30 * 60)));
     });
     shoot(&mut h, "playlists_smart_dark");

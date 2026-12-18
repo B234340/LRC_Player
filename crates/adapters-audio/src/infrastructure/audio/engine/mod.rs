@@ -64,6 +64,10 @@ pub use autoeq_fit::{
 };
 pub use convert::ResamplerKind;
 pub use crossfade::MAX_CROSSFADE_MS;
+
+/// Playback speed range of [`AudioEngine::set_speed`].
+pub const MIN_SPEED: f32 = 0.5;
+pub const MAX_SPEED: f32 = 2.0;
 pub use crossfeed::{Crossfeed, CrossfeedLevel};
 pub use dither::DitherMode;
 pub use dsp::{
@@ -471,6 +475,14 @@ impl AudioEngine {
         self.send(Command::SetDither(mode));
     }
 
+    /// Playback speed, clamped to [`MIN_SPEED`]..=[`MAX_SPEED`] (1 = normal). Done by
+    /// resampling, so the pitch follows the speed (like a turntable). The playing track
+    /// continues from its position; the output is not bit-perfect while it is not 1.
+    pub fn set_speed(&self, speed: f32) {
+        let speed = if speed.is_finite() { speed.clamp(MIN_SPEED, MAX_SPEED) } else { 1.0 };
+        self.send(Command::SetSpeed(speed));
+    }
+
     /// Crossfade length into the queued successor (0 = gapless, the default). Takes effect
     /// for the next track boundary; set it before [`AudioEngine::set_next`] to decide per
     /// transition (e.g. no crossfade within an album).
@@ -507,7 +519,8 @@ impl AudioEngine {
             match (live, info.entries.first()) {
                 (Some(e), _) => {
                     segment = Some((clock.gen, clock.track_seq));
-                    (Some(e.path.clone()), clock.audible_ms(now), e.duration_ms)
+                    let ms = engine_thread::media_ms(e.base_ms, clock.audible_ms(now), e.speed);
+                    (Some(e.path.clone()), ms, e.duration_ms)
                 }
                 (None, Some(e)) => (Some(e.path.clone()), e.base_ms, e.duration_ms),
                 (None, None) => (None, 0, None),
@@ -642,7 +655,7 @@ fn signal_path(
 ) -> Option<SignalPath> {
     let device = info.device.as_ref()?;
     let dsp = &info.dsp;
-    let resampled = e.meta.sample_rate != 0 && e.meta.sample_rate != device.sample_rate;
+    let resampled = (e.meta.sample_rate != 0 && e.meta.sample_rate != device.sample_rate) || e.speed != 1.0;
     let volume = if muted { 0.0 } else { volume };
     let mut s = SignalPath {
         codec: e.meta.codec.to_string(),
@@ -685,6 +698,7 @@ impl From<&engine_thread::Entry> for EntryInfo {
             base_ms: e.base_ms,
             meta: e.meta,
             gain: e.gain,
+            speed: e.speed,
         }
     }
 }

@@ -315,6 +315,9 @@ pub struct Config {
     /// is cached in the data folder; audio files are never changed. Off by default.
     #[serde(default)]
     pub fetch_artwork_online: bool,
+    /// Playback speed (1 = normal). Done by resampling: the pitch follows the speed.
+    #[serde(default = "default_speed")]
+    pub playback_speed: f32,
     /// Crossfade between consecutive tracks (ms); 0 = gapless (default).
     #[serde(default)]
     pub crossfade_ms: u32,
@@ -419,6 +422,10 @@ fn default_lyric_font_size() -> f32 {
     DEFAULT_LYRIC_FONT_SIZE
 }
 
+fn default_speed() -> f32 {
+    1.0
+}
+
 fn default_true() -> bool {
     true
 }
@@ -442,6 +449,7 @@ impl Default for Config {
             align_command: String::new(),
             fetch_lyrics_online: false,
             fetch_artwork_online: false,
+            playback_speed: 1.0,
             crossfade_ms: 0,
             crossfade_skip_same_album: true,
             normalization_mode: NormalizationModeSetting::default(),
@@ -559,6 +567,7 @@ mod tests {
         assert!(!cfg.fetch_lyrics_online, "online lookups are opt-in");
         assert!(!cfg.fetch_artwork_online, "online cover lookups are opt-in");
         assert_eq!(cfg.crossfade_ms, 0, "gapless by default");
+        assert_eq!(cfg.playback_speed, 1.0);
         assert!(cfg.crossfade_skip_same_album);
         assert!(!cfg.show_spectrum);
         assert_eq!(cfg.normalization_mode, NormalizationModeSetting::Track);

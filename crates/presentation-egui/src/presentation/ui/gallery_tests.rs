@@ -310,6 +310,7 @@ fn mock_shell(ui: &mut Ui, s: &mut ShellState, page: MockPage, right: Option<Rig
                     desktop_lyrics: false,
                     desktop_lyrics_locked: false,
                     sleep: None,
+                    speed: 1.0,
                     tr,
                 },
             );
@@ -628,6 +629,7 @@ fn transport_widths() {
                         desktop_lyrics: false,
                         desktop_lyrics_locked: false,
                         sleep: None,
+                        speed: 1.0,
                         tr: Tr::JA,
                     },
                 );

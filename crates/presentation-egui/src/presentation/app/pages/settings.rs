@@ -5,6 +5,7 @@ use lrc_player_application::config::{Language, LogLevel, ResamplerSetting};
 use lrc_player_application::infrastructure::audio::engine::{Crossfeed, CrossfeedLevel, DitherMode, Normalization, NormalizationMode};
 
 use crate::presentation::app::GuiApp;
+use crate::presentation::ui::{speed_label, SPEED_CHOICES};
 use crate::presentation::ui::{
     format::format_count,
     i18n::Tr,
@@ -147,6 +148,20 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
                 });
                 ui.add_space(12.0);
             }
+            settings_row(ui, false, tr.t("settings.speed"), Some(tr.t("settings.speed_hint")), |ui| {
+                let mut speed = app.config.playback_speed;
+                let w = combo_width(ui, 140.0);
+                with_max_width(ui, w, |ui| {
+                    egui::ComboBox::from_id_salt("settings_speed").selected_text(speed_label(speed)).width(w).truncate().show_ui(ui, |ui| {
+                        for v in SPEED_CHOICES {
+                            ui.selectable_value(&mut speed, v, speed_label(v));
+                        }
+                    });
+                });
+                if speed != app.config.playback_speed {
+                    app.set_playback_speed(speed);
+                }
+            });
             settings_row(ui, false, tr.t("settings.crossfade"), Some(tr.t("settings.crossfade_hint")), |ui| {
                 let mut ms = app.config.crossfade_ms;
                 let label = |ms: u32| if ms == 0 { tr.t("settings.crossfade_off").to_owned() } else { tr.f("settings.crossfade_secs", &[&(ms / 1000)]) };

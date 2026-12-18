@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use cpal::traits::StreamTrait;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 
-use super::convert::Converter;
+use super::convert::{Converter, SourceFormat};
 use super::crossfade::{hold_samples, Hold, MixIn};
 use super::crossfeed::CrossfeedCoeffs;
 use super::device_watch::{DeviceWatch, PresentPolicy};
@@ -55,6 +55,8 @@ pub(crate) enum Command {
     SetDither(DitherMode),
     /// Crossfade length (ms) into the queued successor; 0 = gapless.
     SetCrossfade(u32),
+    /// Playback speed (clamped by `AudioEngine::set_speed`).
+    SetSpeed(f32),
     Shutdown,
     /// Test hook: answered once every earlier command was handled and published.
     #[cfg(test)]
@@ -90,6 +92,8 @@ pub(crate) struct EntryInfo {
     pub(crate) base_ms: u64,
     pub(crate) meta: TrackMeta,
     pub(crate) gain: TrackGain,
+    /// Playback speed of the segment (see [`Entry::speed`]).
+    pub(crate) speed: f32,
 }
 
 /// A track that has been (or is being) written into the ring, in ring order.
@@ -105,6 +109,27 @@ pub(crate) struct Entry {
     pub(crate) meta: TrackMeta,
     /// Normalization gain (attached to the entry so it switches at its gapless boundary).
     pub(crate) gain: TrackGain,
+    /// Playback speed of the segment: track time advances `speed` × the rendered time from
+    /// `base_ms` (see [`media_ms`]).
+    pub(crate) speed: f32,
+}
+
+/// Track position (ms) of a segment that started at `base_ms` and has rendered up to
+/// `clock_ms` on the output clock (which counts output frames from `base_ms`).
+pub(crate) fn media_ms(base_ms: u64, clock_ms: u64, speed: f32) -> u64 {
+    if speed == 1.0 {
+        return clock_ms;
+    }
+    base_ms + (clock_ms.saturating_sub(base_ms) as f64 * f64::from(speed)).round() as u64
+}
+
+/// The source format as the converter sees it at `speed` (played faster = a higher rate
+/// resampled down to the device rate; pitch follows the speed).
+fn at_speed(fmt: SourceFormat, speed: f32) -> SourceFormat {
+    if speed == 1.0 {
+        return fmt;
+    }
+    SourceFormat { rate: (f64::from(fmt.rate) * f64::from(speed)).round().max(1.0) as u32, ..fmt }
 }
 
 /// The gapless successor being opened on an `lrc-open` thread (a slow disk/NAS/cloud file
@@ -196,6 +221,8 @@ pub(crate) struct EngineThread {
     next_path: Option<PathBuf>,
     /// Crossfade length into the queued successor (0 = gapless).
     crossfade_ms: u32,
+    /// Playback speed (1 = normal).
+    speed: f32,
     next_src: Option<TrackSource>,
     /// `next_path` being opened in the background (its result goes to `next_src`).
     opening: Option<PendingOpen>,
@@ -343,6 +370,7 @@ impl EngineThread {
             dec: None,
             next_path: None,
             crossfade_ms: 0,
+            speed: 1.0,
             next_src: None,
             opening: None,
             end_index: None,
@@ -599,6 +627,7 @@ impl EngineThread {
                     out.info.dither = self.dither.armed(output::dither_bits(&out.info));
                 }
             }
+            Command::SetSpeed(speed) => self.set_speed(speed),
             Command::SetCrossfade(ms) => {
                 self.crossfade_ms = ms;
                 self.release_hold_if_unused();
@@ -630,6 +659,7 @@ impl EngineThread {
                     base_ms: 0,
                     meta: TrackMeta::default(),
                     gain: TrackGain::UNITY,
+                    speed: 1.0,
                 });
                 return;
             }
@@ -644,6 +674,7 @@ impl EngineThread {
             duration_ms: src.info().duration_ms,
             base_ms: start_ms,
             meta,
+            speed: self.speed,
         };
         self.entries.clear();
         self.entries.push_back(entry.clone());
@@ -956,6 +987,7 @@ impl EngineThread {
             base_ms: 0,
             gain: self.track_gain(src.path(), &meta),
             meta,
+            speed: self.speed,
         };
         // The gain must reach the renderer before the marker that starts the track.
         if let Some(params) = self.output.as_ref().map(|o| track_params(&entry, &o.info)) {
@@ -1057,7 +1089,39 @@ impl EngineThread {
         }
         self.entries.truncate(1);
         self.entries[0].base_ms = ms;
+        self.entries[0].speed = self.speed;
         self.restart_front(src);
+    }
+
+    /// Track position of the audible front entry right now (its segment start when it is
+    /// not audible yet).
+    fn front_position_ms(&self) -> Option<u64> {
+        let front = self.entries.front()?;
+        let clock = self.rt.clock.read();
+        Some(if self.output.is_some() && clock.track_seq == front.seq && clock.gen >= front.gen {
+            media_ms(front.base_ms, clock.audible_ms(self.rt.now_ns()), front.speed)
+        } else {
+            front.base_ms
+        })
+    }
+
+    /// New playback speed: the playing track continues from where it is (a new segment, like
+    /// a seek); a queued successor follows at the new speed.
+    fn set_speed(&mut self, speed: f32) {
+        if speed == self.speed || !speed.is_finite() {
+            return;
+        }
+        self.speed = speed;
+        if self.state == EngineState::Stopped {
+            if let Some(last) = self.last.as_mut() {
+                last.speed = speed;
+            }
+            return;
+        }
+        if let Some(ms) = self.front_position_ms() {
+            let ms = self.entries.front().and_then(|e| e.duration_ms).map_or(ms, |d| ms.min(d));
+            self.seek(ms);
+        }
     }
 
     // ----- decoding ----------------------------------------------------------------------
@@ -1091,7 +1155,7 @@ impl EngineThread {
         };
         let result = dec.src.decode_next();
         let fmt = match result {
-            Ok(Some(fmt)) => fmt,
+            Ok(Some(fmt)) => at_speed(fmt, self.speed),
             Ok(None) => {
                 self.on_eof();
                 return;
@@ -1214,7 +1278,7 @@ impl EngineThread {
                 let compatible = dec.conv.as_ref().is_some_and(|c| {
                     let f = c.source_format();
                     let i = src.info();
-                    i.sample_rate == Some(f.rate)
+                    i.sample_rate.map(|r| at_speed(SourceFormat { rate: r, ..f }, self.speed).rate) == Some(f.rate)
                         && i.channels.map(|n| n as usize) == Some(f.channels)
                 });
                 let out = self.output.as_mut().expect("output");
@@ -1870,14 +1934,7 @@ impl EngineThread {
     /// Drops the output and rewinds the queue to the audible track at its audible position
     /// (a spliced successor is queued again). Returns the front track's decoder, if any.
     fn release_output(&mut self) -> Option<TrackSource> {
-        let resume_ms = self.entries.front().map(|front| {
-            let clock = self.rt.clock.read();
-            if self.output.is_some() && clock.track_seq == front.seq && clock.gen >= front.gen {
-                clock.audible_ms(self.rt.now_ns())
-            } else {
-                front.base_ms
-            }
-        });
+        let resume_ms = self.front_position_ms();
         // Drop the stream first (joins/stops the callback thread), then the manual renderer.
         self.output = None;
         if let Ok(mut slot) = self.manual_slot.lock() {
@@ -1892,8 +1949,10 @@ impl EngineThread {
             self.requeue_next(self.entries[1].path.clone());
         }
         self.entries.truncate(1);
+        let speed = self.speed;
         if let (Some(front), Some(ms)) = (self.entries.front_mut(), resume_ms) {
             front.base_ms = ms;
+            front.speed = speed;
         }
         self.end_index = None;
         src
@@ -2469,6 +2528,7 @@ impl EngineThread {
             base_ms: 0,
             gain: self.track_gain(src.path(), &meta),
             meta,
+            speed: self.speed,
         };
         let reason = if self.output.as_ref().is_some_and(|o| o.info.exclusive) {
             "exclusive mode"
