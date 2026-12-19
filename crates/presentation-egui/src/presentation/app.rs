@@ -453,7 +453,7 @@ impl GuiApp {
                 if tick == REPAINT_TIME_BASED {
                     // Animating: frames on the refresh-aligned clock shared with the desktop
                     // lyrics (see `frame_pacer`).
-                    ctx.request_repaint_after(frame_pacer::animation_delay(frame_pacer::Window::Main, tick));
+                    ctx.request_repaint_after(frame_pacer::animation_delay(frame_pacer::Window::Main, tick, ctx.input(|i| i.predicted_dt)));
                 } else {
                     frame_pacer::still(frame_pacer::Window::Main);
                     ctx.request_repaint_after(tick);

@@ -821,7 +821,7 @@ fn overlay_ui(ui: &mut egui::Ui, class: ViewportClass, shared: &Arc<Mutex<Shared
     // lateness ([`karaoke_interval`]).
     let animating = native && next.is_some_and(|d| d.is_zero());
     let next = match next {
-        Some(d) if d.is_zero() && animating => Some(super::frame_pacer::animation_delay(super::frame_pacer::Window::Overlay, karaoke_frame)),
+        Some(d) if d.is_zero() && animating => Some(super::frame_pacer::animation_delay(super::frame_pacer::Window::Overlay, karaoke_frame, ctx.input(|i| i.predicted_dt))),
         Some(d) if d.is_zero() => Some(karaoke_frame),
         other => other,
     };

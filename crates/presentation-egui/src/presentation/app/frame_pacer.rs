@@ -12,15 +12,17 @@
 //! 15 fps. Now both windows share **cycles aligned to the display refresh**:
 //!
 //! - every pass starts with [`begin`]. A window that has not drawn in the current cycle joins
-//!   it at once; one that has waits for the next cycle's slot: it sleeps until just before it
-//!   and then `DwmFlush` returns right at the composition, so each cycle starts on a refresh;
+//!   it at once. A pass that comes just before the next cycle's slot (within [`LEAD`]) waits
+//!   for it with `DwmFlush`, which returns right at the composition, so each cycle starts on a
+//!   refresh. Earlier passes (input, repaints egui asks for) draw at once: the UI thread is
+//!   never put to sleep for long, so input stays responsive;
 //! - while a window animates (the karaoke fill, the Now Playing lyrics) it asks for its next
 //!   pass [`LEAD`] before the next slot ([`animation_delay`]), so both windows draw back to back
 //!   right after the same refresh and are composed together on the next one, frame after frame;
-//! - a cycle is [`TARGET_FPS`] (60 fps) long at most. When cycles keep overrunning their slot
-//!   (the two windows together take longer than a frame), every cycle becomes one refresh
-//!   longer (30, then 20 fps at 60 Hz) — still an even cadence — and gets shorter again once
-//!   the thread keeps up for a while;
+//! - a cycle is a whole number of refreshes close to [`TARGET_FPS`] (30 fps, as before). When
+//!   cycles keep overrunning their slot (the two windows together take longer than a frame),
+//!   every cycle becomes one refresh longer (20, then 15 fps at 60 Hz) — still an even
+//!   cadence — and gets shorter again once the thread keeps up for a while;
 //! - when nothing animates, only the main window is capped, at [`FRAME`] (as before).
 //!
 //! Everything runs on the UI thread (thread-local state). The decisions live in [`Clock`],
@@ -31,8 +33,10 @@ use std::time::{Duration, Instant};
 
 /// Minimum time between two main-window passes while nothing animates (~60 fps).
 pub(crate) const FRAME: Duration = Duration::from_micros(16_667);
-/// Highest animation frame rate (cycles are a whole number of refreshes, at least this long).
-pub(crate) const TARGET_FPS: f64 = 60.0;
+/// Highest animation frame rate (cycles are a whole number of refreshes, about this long).
+/// 30 fps, as before the clock: on some Windows systems presenting the transparent overlay
+/// waits for the compositor, so 60 fps of both windows can take the whole UI thread.
+pub(crate) const TARGET_FPS: f64 = 30.0;
 /// Animating windows ask for their pass this long before the slot (timer slack; `DwmFlush`
 /// then waits for the refresh itself).
 pub(crate) const LEAD: Duration = Duration::from_millis(3);
@@ -40,7 +44,7 @@ pub(crate) const LEAD: Duration = Duration::from_millis(3);
 const SLOT_TOLERANCE: Duration = Duration::from_millis(1);
 /// Refresh interval assumed when the compositor does not tell.
 const DEFAULT_PERIOD: Duration = Duration::from_micros(16_667);
-/// Extra refreshes per cycle under load, at most (60 Hz: down to 20 fps).
+/// Extra refreshes per cycle under load, at most (60 Hz: down to 15 fps).
 const MAX_EXTRA: u32 = 2;
 /// Share of overrun cycles (EMA) that makes cycles longer.
 const OVERRUN_SLOW_DOWN: f32 = 0.25;
@@ -141,7 +145,8 @@ impl Clock {
         }
     }
 
-    /// Call at the start of every pass of `window` (may wait; see the module docs).
+    /// Call at the start of every pass of `window`. Waits only briefly: for the refresh when the
+    /// pass comes just before its slot, or (no animation) for the main window's frame cap.
     pub(crate) fn begin(&mut self, window: Window, display: &mut dyn Display) {
         let now = display.now();
         self.read_period(display, now);
@@ -169,6 +174,11 @@ impl Clock {
                 return;
             }
             let slot = start + frame;
+            if now + LEAD + SLOT_TOLERANCE < slot {
+                // Early (input, or a repaint egui asked for): draw now instead of blocking the
+                // UI thread until the slot; the cycle is not changed.
+                return;
+            }
             let start = if now >= slot + self.period / 2 {
                 // Overran into a later refresh: start on the next one.
                 self.overran(true, now);
@@ -179,9 +189,7 @@ impl Clock {
                 self.overran(now > slot + SLOT_TOLERANCE, now);
                 slot
             } else {
-                if now + LEAD < slot {
-                    self.sleep(display, slot - LEAD - now);
-                }
+                // At most `LEAD` (+ tolerance) before the slot: wait for the refresh.
                 self.overran(false, now);
                 if display.wait_refresh() {
                     display.now()
@@ -337,10 +345,15 @@ pub(crate) fn begin(window: Window) {
     }
 }
 
-/// `window` animates: the delay to request for its next pass (`fallback` when the clock is off).
-pub(crate) fn animation_delay(window: Window, fallback: Duration) -> Duration {
+/// `window` animates: the delay to pass to `request_repaint_after` for its next pass
+/// (`fallback` when the clock is off). `predicted_dt` is the viewport's `InputState::predicted_dt`:
+/// egui subtracts it from every requested delay, and the clock's delays are shorter than a frame,
+/// so without adding it back every request would become "repaint now" (egui then even paints
+/// twice) and the passes would arrive long before their slot.
+pub(crate) fn animation_delay(window: Window, fallback: Duration, predicted_dt: f32) -> Duration {
     if ENABLED.get() {
-        CLOCK.with_borrow_mut(|c| c.animation_delay(window, Instant::now()))
+        let dt = Duration::try_from_secs_f32(predicted_dt).unwrap_or_default();
+        CLOCK.with_borrow_mut(|c| c.animation_delay(window, Instant::now())) + dt
     } else {
         fallback
     }
@@ -434,8 +447,9 @@ mod tests {
             starts.push(both_frames(&mut c, &mut d, Duration::from_millis(3)));
         }
         for pair in starts.windows(2) {
-            assert_eq!(pair[1] - pair[0], P, "one frame per refresh, evenly");
+            assert_eq!(pair[1] - pair[0], c.frame(), "one frame per cycle, evenly");
         }
+        assert_eq!(c.frame(), P * 2, "30 fps at 60 Hz");
         assert!(starts.iter().skip(1).all(|s| { d.now = *s; d.phase() == Duration::ZERO }), "cycles start on a refresh");
         assert_eq!(c.extra, 0);
     }
@@ -450,9 +464,14 @@ mod tests {
         d.advance(Duration::from_millis(2));
         c.begin(Window::Main, &mut d);
         assert_eq!(d.now, start + Duration::from_millis(2));
-        // Another main pass in the same cycle waits for the next refresh.
+        // Another main pass early in the same cycle draws at once: the UI thread never blocks
+        // for long (input stays responsive).
         c.begin(Window::Main, &mut d);
-        assert_eq!(d.now, start + P);
+        assert_eq!(d.now, start + Duration::from_millis(2));
+        // Just before the slot it waits for the refresh.
+        d.advance(c.frame() - Duration::from_millis(6));
+        c.begin(Window::Main, &mut d);
+        assert_eq!(d.now, start + c.frame());
     }
 
     #[test]
@@ -460,17 +479,17 @@ mod tests {
         let (mut c, mut d) = (Clock::default(), Fake::new());
         c.animation_delay(Window::Overlay, d.now);
         for _ in 0..40 {
-            both_frames(&mut c, &mut d, Duration::from_millis(12));
+            both_frames(&mut c, &mut d, Duration::from_millis(20));
         }
-        assert!(c.extra >= 1, "24 ms of work per cycle cannot keep 60 fps");
-        assert_eq!(c.frame(), P * (1 + c.extra));
+        assert!(c.extra >= 1, "40 ms of work per cycle cannot keep 30 fps");
+        assert_eq!(c.frame(), P * (2 + c.extra));
         let mut starts = Vec::new();
         for _ in 0..10 {
-            starts.push(both_frames(&mut c, &mut d, Duration::from_millis(12)));
+            starts.push(both_frames(&mut c, &mut d, Duration::from_millis(20)));
         }
         let gaps: Vec<_> = starts.windows(2).map(|p| p[1] - p[0]).collect();
         assert!(gaps.iter().all(|g| *g == gaps[0]), "an even cadence: {gaps:?}");
-        // Light work again: back to one refresh per cycle after a calm spell.
+        // Light work again: back to 30 fps after a calm spell.
         for _ in 0..1000 {
             both_frames(&mut c, &mut d, Duration::from_millis(2));
         }
@@ -480,9 +499,9 @@ mod tests {
     #[test]
     fn high_refresh_displays_animate_at_the_target_rate() {
         let mut c = Clock { period: Duration::from_micros(6_944), ..Clock::default() };
-        assert_eq!(c.base_div(), 2, "144 Hz: every other refresh (72 fps)");
+        assert_eq!(c.base_div(), 5, "144 Hz: every fifth refresh (28.8 fps)");
         c.period = Duration::from_micros(8_333);
-        assert_eq!(c.frame(), Duration::from_micros(16_666), "120 Hz: 60 fps");
+        assert_eq!(c.frame(), Duration::from_micros(33_332), "120 Hz: 30 fps");
     }
 
     #[test]
@@ -512,7 +531,7 @@ mod tests {
             starts.push(both_frames(&mut c, &mut d, Duration::from_millis(3)));
         }
         for pair in starts.windows(2).skip(1) {
-            assert_eq!(pair[1] - pair[0], P);
+            assert_eq!(pair[1] - pair[0], c.frame());
         }
     }
 }
