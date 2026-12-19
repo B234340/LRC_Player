@@ -244,7 +244,7 @@ impl GuiApp {
         self.flush_pending_seek();
     }
 
-    fn handle_engine_event(&mut self, ev: EngineEvent) {
+    pub(super) fn handle_engine_event(&mut self, ev: EngineEvent) {
         match ev {
             EngineEvent::TrackStarted { path, duration_ms } => {
                 if Self::same_path(&path, &self.play_path) {
