@@ -63,6 +63,8 @@ pub struct AmbientLyrics<'a> {
     /// Changes with the lyrics.
     pub revision: u64,
     pub position: Option<LyricPosition>,
+    /// 1 = size made for the screen.
+    pub scale: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,7 +272,7 @@ pub fn ambient_view(ui: &mut Ui, props: &AmbientProps<'_>, state: &mut AmbientVi
         if let Some((l, r)) = lyrics.zip(p.lyrics) {
             let mut column = content.new_child(UiBuilder::new().max_rect(place(r)));
             let align = if p.wide { Align::Min } else { Align::Center };
-            lyrics_view(&mut column, &LyricsProps::display_only(l.lines, l.revision, l.position, 34.0 * u, align, props.tr), &mut state.lyrics);
+            lyrics_view(&mut column, &LyricsProps::display_only(l.lines, l.revision, l.position, 34.0 * u * l.scale, align, props.tr), &mut state.lyrics);
         }
     } else if let Some(t) = props.clock {
         big_clock(&content, t, props.tr.lang, area.center(), 136.0 * u);

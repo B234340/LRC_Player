@@ -196,7 +196,7 @@ pub fn lyrics_view(ui: &mut Ui, props: &LyricsProps<'_>, state: &mut LyricsViewS
     let area = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - controls_h));
     let pad_x = 20.0;
     let wrap = (area.width() - pad_x * 2.0).max(60.0);
-    let big_size = props.font_size.clamp(12.0, if props.interactive { 64.0 } else { 140.0 });
+    let big_size = props.font_size.clamp(12.0, if props.interactive { 64.0 } else { 200.0 });
     let small_size = (big_size * SMALL_RATIO).round();
 
     let (bright, dim, hover_c) = if props.on_backdrop {

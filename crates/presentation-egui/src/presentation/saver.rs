@@ -230,6 +230,7 @@ impl SaverApp {
                 lines,
                 revision: now.lyrics.unwrap_or(0),
                 position: shown.and_then(|t| t.position_at(position)),
+                scale: settings.lyrics_scale,
             }),
             playing: now.playing,
             position_ms: position,

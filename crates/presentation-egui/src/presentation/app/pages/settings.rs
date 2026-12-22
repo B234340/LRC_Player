@@ -545,7 +545,7 @@ fn sound_quality_rows(app: &mut GuiApp, ui: &mut Ui, tr: Tr) {
 
 /// Settings → 外観 → 「常時表示」 (the display itself: `app/ambient.rs`).
 fn ambient_rows(app: &mut GuiApp, ui: &mut Ui, tr: Tr, actions: &mut Vec<UiAction>) {
-    use lrc_player_application::config::AMBIENT_BRIGHTNESS_RANGE;
+    use lrc_player_application::config::{AMBIENT_BRIGHTNESS_RANGE, AMBIENT_LYRICS_RANGE};
     let pal = theme::palette(ui);
     let r = ui.available_rect_before_wrap();
     ui.painter().hline(r.x_range(), r.top(), egui::Stroke::new(1.0, pal.border));
@@ -563,6 +563,17 @@ fn ambient_rows(app: &mut GuiApp, ui: &mut Ui, tr: Tr, actions: &mut Vec<UiActio
     let a = &mut app.config.ambient;
     settings_row(ui, false, tr.t("settings.ambient_clock"), None, |ui| save |= toggle_switch(ui, &mut a.show_clock).changed());
     settings_row(ui, false, tr.t("settings.ambient_lyrics"), None, |ui| save |= toggle_switch(ui, &mut a.show_lyrics).changed());
+    if a.show_lyrics {
+        settings_row(ui, false, tr.t("settings.ambient_lyrics_size"), Some(tr.t("settings.ambient_lyrics_size_hint")), |ui| {
+            let mut pct = (a.lyrics_scale * 100.0).round();
+            ui.spacing_mut().slider_width = slider_width(ui, 160.0);
+            let range = *AMBIENT_LYRICS_RANGE.start() * 100.0..=*AMBIENT_LYRICS_RANGE.end() * 100.0;
+            if ui.add(egui::Slider::new(&mut pct, range).step_by(5.0).fixed_decimals(0).suffix(" %")).changed() {
+                a.lyrics_scale = pct / 100.0;
+                save_soon = true;
+            }
+        });
+    }
     settings_row(ui, false, tr.t("settings.ambient_backdrop"), Some(tr.t("settings.ambient_backdrop_hint")), |ui| {
         save |= toggle_switch(ui, &mut a.show_backdrop).changed();
     });

@@ -457,6 +457,8 @@ pub struct AmbientSetting {
     pub show_lyrics: bool,
     /// The blurred cover behind everything (off: black).
     pub show_backdrop: bool,
+    /// Size of the lyrics, 1 = made for the screen. Apart from the size in the window.
+    pub lyrics_scale: f32,
     /// How bright everything is drawn, `0..=1` (darker: less burn-in).
     pub brightness: f32,
     /// The display does not turn off meanwhile.
@@ -467,12 +469,14 @@ pub struct AmbientSetting {
     pub saver_black_after_min: u32,
 }
 
+/// Range of [`AmbientSetting::lyrics_scale`].
+pub const AMBIENT_LYRICS_RANGE: std::ops::RangeInclusive<f32> = 0.6..=2.0;
 /// Range of [`AmbientSetting::brightness`].
 pub const AMBIENT_BRIGHTNESS_RANGE: std::ops::RangeInclusive<f32> = 0.2..=1.0;
 
 impl Default for AmbientSetting {
     fn default() -> Self {
-        Self { show_clock: true, show_lyrics: true, show_backdrop: true, brightness: 0.7, keep_display_on: true, saver_keeps_display_on: false, saver_black_after_min: 10 }
+        Self { show_clock: true, show_lyrics: true, show_backdrop: true, lyrics_scale: 1.0, brightness: 0.7, keep_display_on: true, saver_keeps_display_on: false, saver_black_after_min: 10 }
     }
 }
 
@@ -480,7 +484,12 @@ impl AmbientSetting {
     /// Values from a hand-edited file brought into range.
     pub fn sanitized(self) -> Self {
         let brightness = if self.brightness.is_finite() { self.brightness } else { Self::default().brightness };
-        Self { brightness: brightness.clamp(*AMBIENT_BRIGHTNESS_RANGE.start(), *AMBIENT_BRIGHTNESS_RANGE.end()), ..self }
+        let scale = if self.lyrics_scale.is_finite() { self.lyrics_scale } else { Self::default().lyrics_scale };
+        Self {
+            brightness: brightness.clamp(*AMBIENT_BRIGHTNESS_RANGE.start(), *AMBIENT_BRIGHTNESS_RANGE.end()),
+            lyrics_scale: scale.clamp(*AMBIENT_LYRICS_RANGE.start(), *AMBIENT_LYRICS_RANGE.end()),
+            ..self
+        }
     }
 }
 

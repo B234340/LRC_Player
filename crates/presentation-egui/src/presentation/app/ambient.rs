@@ -182,7 +182,7 @@ impl GuiApp {
             backdrop: self.play_backdrop_handle.as_ref().map(Tex::from),
             black: !settings.show_backdrop,
             seed: &seed,
-            lyrics: lines.as_ref().map(|lines| AmbientLyrics { lines, revision: self.lyrics_revision, position }),
+            lyrics: lines.as_ref().map(|lines| AmbientLyrics { lines, revision: self.lyrics_revision, position, scale: settings.lyrics_scale }),
             playing: self.is_playing(),
             position_ms: self.play_position_ms,
             duration_ms: self.play_duration_ms.unwrap_or(0),

@@ -23,6 +23,11 @@ fn ambient_display() {
                 a.play_position_ms = 24_100;
             });
             shoot(&mut h, &format!("ambient_lyrics_{w}x{ht}_{tag}"));
+            for scale in [0.6, 2.0] {
+                with_app(&mut h, |a| a.config.ambient.lyrics_scale = scale);
+                shoot(&mut h, &format!("ambient_size{scale}_{w}x{ht}_{tag}"));
+            }
+            with_app(&mut h, |a| a.config.ambient.lyrics_scale = 1.0);
             with_app(&mut h, |a| a.config.ambient.show_backdrop = false);
             shoot(&mut h, &format!("ambient_black_{w}x{ht}_{tag}"));
             with_app(&mut h, |a| a.config.ambient.show_backdrop = true);
