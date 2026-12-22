@@ -15,11 +15,11 @@ use crate::presentation::ui::{
     format::format_duration_opt,
     i18n::Tr,
     actions::LyricEditorAction,
-    shell::{self, sidebar, transport_bar, PlaylistEntry, SidebarProps, TransportProps},
+    shell::{self, sidebar, transport_bar, Arrangement, PanelPlace, PlaylistEntry, SidebarProps, SidebarState, TransportProps},
     shortcuts,
     theme::{self, metrics},
     views::{
-        eq_auto::AutoEqView, eq_compare::{compare_setup, compare_view}, eq_graph::OverlayInput, eq_panel, eq_presets::device_eq_control, lyric_editor, lyrics_view, quality_badge, queue_panel, signal_path_view, EqCurve,
+        eq_auto::AutoEqView, eq_compare::{compare_setup, compare_view}, eq_graph::OverlayInput, eq_panel, eq_presets::device_eq_control, lyrics_view, quality_badge, queue_panel, signal_path_view, EqCurve,
         EqPanelProps, LyricsProps, QueueItem,
         QueueProps, TrackRow,
     },
@@ -139,6 +139,10 @@ impl GuiApp {
             }
         }
 
+        // ---- widths ----
+        self.arrange_window(ui.available_width());
+        let shown_panel = self.shown_right_panel();
+
         // ---- transport bar ----
         let blind = self.eq_compare_blind();
         let title = self.current_title();
@@ -165,7 +169,7 @@ impl GuiApp {
                         volume: volume_to_linear(self.volume),
                         muted: self.muted,
                         show_volume: self.ui.show_volume_until.is_some_and(|t| std::time::Instant::now() < t),
-                        right_panel: self.ui.right_panel,
+                        right_panel: shown_panel,
                         eq_open: self.ui.eq_open,
                         eq_enabled: self.eq.enabled,
                         eq_presets: self.eq_preset_view(),
@@ -198,7 +202,8 @@ impl GuiApp {
                 ui.ctx().request_repaint_after(d);
             }
             let scanning = (self.scanning && hide_for.is_none()).then_some(f32::NAN);
-            let mut sidebar_state = self.ui.sidebar.clone();
+            let collapsed = self.ui.arrangement.sidebar_collapsed;
+            let mut sidebar_state = SidebarState { collapsed };
             let page = self.ui.page;
             Panel::left("sidebar")
                 .exact_size(sidebar_state.width())
@@ -215,25 +220,27 @@ impl GuiApp {
                     }
                 });
             drop(entries);
-            self.ui.sidebar = sidebar_state;
+            // Only a click on its button changes the setting, folding for lack of room does not.
+            if sidebar_state.collapsed != collapsed {
+                self.ui.sidebar = sidebar_state;
+                self.ui.keep_sidebar = !self.ui.sidebar.collapsed;
+            }
         }
 
         // ---- right panel ----
-        // (not beside the lyric timing editor when that would get too narrow)
-        let editor_fits = ui.available_width() - metrics::RIGHT_PANEL_WIDTH >= lyric_editor::MIN_WIDTH + 56.0;
-        if let Some(panel) = self.ui.right_panel.filter(|_| self.ui.lyric_editor.is_none() || editor_fits) {
-            if panel == RightPanel::Queue {
-                self.refresh_queue_rows();
-            }
+        if shown_panel == Some(RightPanel::Queue) {
+            self.refresh_queue_rows();
+        }
+        let over = self.ui.arrangement.panel == PanelPlace::Over;
+        // (before the page takes the space)
+        let page_area = ui.available_rect_before_wrap();
+        if let Some(panel) = shown_panel.filter(|_| !over) {
             Panel::right("right_panel")
                 .exact_size(metrics::RIGHT_PANEL_WIDTH)
                 .frame(shell::right_panel_frame(&pal))
                 .show_separator_line(false)
                 .resizable(false)
-                .show(ui, |ui| match panel {
-                    RightPanel::Queue => actions.extend(self.queue_panel_ui(ui, tr)),
-                    RightPanel::Lyrics => actions.extend(self.side_lyrics_ui(ui, tr)),
-                });
+                .show(ui, |ui| actions.extend(self.right_panel_ui(ui, panel, tr)));
         }
 
         // ---- page ----
@@ -245,6 +252,11 @@ impl GuiApp {
         CentralPanel::default().frame(central).show(ui, |ui| {
             actions.extend(self.page_ui(ui, tr));
         });
+        if let Some(panel) = shown_panel.filter(|_| over) {
+            let mut rect = page_area;
+            rect.min.x = (rect.right() - metrics::RIGHT_PANEL_WIDTH).max(rect.left());
+            shell::over_page(&ctx, rect, |ui| actions.extend(self.right_panel_ui(ui, panel, tr)));
+        }
 
         // ---- overlays ----
         if self.ui.eq_open {
@@ -261,6 +273,33 @@ impl GuiApp {
 
         self.ui.focus_search = false;
         self.dispatch_all(&ctx, actions);
+    }
+
+    /// Decides how sidebar, page and right panel share `width` this frame.
+    fn arrange_window(&mut self, width: f32) {
+        let page_min = if self.ui.lyric_editor.is_some() { shell::EDITOR_PAGE_MIN_WIDTH } else { shell::PAGE_MIN_WIDTH };
+        let arrange = |panel_open, keep| shell::arrange(width, self.ui.sidebar.collapsed, keep, panel_open, page_min);
+        // A panel that would cover the editor waits, so it takes no room either.
+        let open = self.ui.right_panel.is_some();
+        let waits = self.ui.panel_waits && arrange(open, false).panel == PanelPlace::Over;
+        self.ui.panel_waits &= open;
+        self.ui.arrangement = if waits { Arrangement { panel: PanelPlace::Over, ..arrange(false, false) } } else { arrange(open, self.ui.keep_sidebar) };
+        // Unfolding by hand holds until there is room for everything or the panel is closed.
+        self.ui.keep_sidebar &= self.ui.arrangement.panel == PanelPlace::Over;
+    }
+
+    /// The right panel, unless it waits (see [`UiShell::panel_waits`](super::UiShell)).
+    pub(crate) fn shown_right_panel(&self) -> Option<RightPanel> {
+        let waits = self.ui.panel_waits && self.ui.arrangement.panel == PanelPlace::Over;
+        self.ui.right_panel.filter(|_| !waits)
+    }
+
+    /// Contents of the right panel (call [`Self::refresh_queue_rows`] first for the queue).
+    fn right_panel_ui(&mut self, ui: &mut egui::Ui, panel: RightPanel, tr: Tr) -> Vec<UiAction> {
+        match panel {
+            RightPanel::Queue => self.queue_panel_ui(ui, tr),
+            RightPanel::Lyrics => self.side_lyrics_ui(ui, tr),
+        }
     }
 
     fn queue_panel_ui(&mut self, ui: &mut egui::Ui, tr: Tr) -> Vec<UiAction> {

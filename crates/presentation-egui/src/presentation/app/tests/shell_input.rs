@@ -5,6 +5,8 @@ use eframe::egui::{self, Event, Key, Modifiers, PointerButton};
 use lrc_player_application::dto::StateDto;
 
 use super::super::{AppOptions, GuiApp};
+use crate::presentation::ui::shell::{PanelPlace, MIN_WINDOW_SIZE};
+use crate::presentation::ui::views::lyric_editor::LyricEditorAction;
 use crate::presentation::ui::{Page, RightPanel, UiAction};
 
 struct T {
@@ -163,4 +165,118 @@ fn volume_steps_keep_the_volume_from_before_mute() {
         assert!(t.app.ui.show_volume_until.is_some_and(|t| t > std::time::Instant::now()));
         t.app.ui.show_volume_until = None;
     }
+}
+
+impl T {
+    /// (sidebar folded, panel over the page) as drawn at this window width.
+    fn layout_at(&mut self, width: f32) -> (bool, bool) {
+        self.size = egui::vec2(width, 700.0);
+        self.frame(vec![]);
+        self.frame(vec![]);
+        let a = self.app.ui.arrangement;
+        (a.sidebar_collapsed, a.panel == PanelPlace::Over)
+    }
+
+    fn act(&mut self, action: UiAction) {
+        self.app.dispatch(&self.ctx, action);
+    }
+}
+
+/// Small window with the right panel open: the sidebar folds, then the panel lies over the
+/// page. The saved settings stay, and closing the panel or a larger window brings all back.
+#[test]
+fn a_small_window_folds_the_sidebar_and_lays_the_panel_over_the_page() {
+    let min_w = MIN_WINDOW_SIZE[0];
+    for collapsed in [false, true] {
+        let mut t = T::with_state(StateDto { sidebar_collapsed: collapsed, ..Default::default() });
+        assert_eq!(t.layout_at(min_w), (collapsed, false), "no panel");
+        for panel in [RightPanel::Queue, RightPanel::Lyrics] {
+            t.act(UiAction::ToggleRightPanel(panel));
+            assert_eq!(t.layout_at(min_w), (true, true));
+            assert_eq!(t.layout_at(900.0), (true, false));
+            assert_eq!(t.layout_at(1280.0), (collapsed, false));
+            t.layout_at(min_w);
+            let state = t.app.build_state_dto();
+            assert_eq!((state.sidebar_collapsed, state.side_panel_expanded), (collapsed, !collapsed));
+            assert!(state.right_panel.is_some());
+        }
+        t.act(UiAction::ToggleRightPanel(RightPanel::Lyrics));
+        assert_eq!(t.layout_at(min_w), (collapsed, false), "closed: as before");
+    }
+}
+
+/// The sidebar's own button works where it was folded for lack of room, and only it changes
+/// the setting.
+#[test]
+fn the_sidebar_can_be_unfolded_in_a_small_window() {
+    let mut t = T::new();
+    t.act(UiAction::ToggleRightPanel(RightPanel::Queue));
+    assert_eq!(t.layout_at(900.0), (true, false));
+    // (the button is at the bottom of the sidebar, above the transport bar)
+    let toggle = egui::pos2(36.0, 700.0 - 76.0 - 27.0);
+    t.mouse(toggle, PointerButton::Primary);
+    assert_eq!(t.layout_at(900.0), (false, true), "unfolded: the panel makes way");
+    assert!(!t.app.ui.sidebar.collapsed);
+    t.mouse(toggle, PointerButton::Primary);
+    assert_eq!(t.layout_at(900.0), (true, false));
+    assert!(t.app.ui.sidebar.collapsed, "folded by hand: the setting");
+    assert_eq!(t.layout_at(1280.0), (true, false));
+}
+
+/// Clicks on the panel over the page do not reach the page.
+#[test]
+fn the_page_under_the_panel_gets_no_clicks() {
+    let mut t = T::new();
+    let tracks: Vec<String> = (0..30).map(|i| t._dir.path().join(format!("{i}.flac")).to_string_lossy().into_owned()).collect();
+    let id = t.app.create_playlist("List", tracks).unwrap();
+    t.act(UiAction::OpenPlaylist(id));
+    t.layout_at(MIN_WINDOW_SIZE[0]);
+    let pos = egui::pos2(560.0, 420.0);
+    t.act(UiAction::ToggleRightPanel(RightPanel::Lyrics));
+    t.layout_at(MIN_WINDOW_SIZE[0]);
+    t.mouse(pos, PointerButton::Primary);
+    assert!(t.app.ui.detail_table.selected.is_empty());
+    // Ctrl+F: the field it goes to would be covered.
+    let page = t.app.ui.playlist_detail.clone().unwrap();
+    t.key(Key::F, Modifiers::COMMAND);
+    assert_eq!((t.app.ui.page, t.app.ui.right_panel), (Page::Library, None));
+    t.act(UiAction::OpenPlaylist(page));
+    t.layout_at(MIN_WINDOW_SIZE[0]);
+    t.mouse(pos, PointerButton::Primary);
+    assert_eq!(t.app.ui.detail_table.selected.len(), 1, "the row is there");
+}
+
+/// The lyric timing editor is a page too; a panel that was open does not cover it unasked.
+#[test]
+fn the_timing_editor_gets_its_room() {
+    let mut t = T::new();
+    let min_w = MIN_WINDOW_SIZE[0];
+    let track = t._dir.path().join("song.flac");
+    std::fs::write(track.with_extension("lrc"), "[00:01.00]one\n").unwrap();
+    t.act(UiAction::PlayTracks { paths: vec![track.clone()], start: 0 });
+    t.app.lyrics_discovered_for = t.app.play_path.clone();
+    t.app.set_lyrics_candidates(lrc_player_application::infrastructure::lyrics::Lyrics::rank_candidates([track.with_extension("lrc")]));
+    t.act(UiAction::ToggleRightPanel(RightPanel::Lyrics));
+    assert_eq!(t.layout_at(min_w), (true, true));
+
+    t.act(UiAction::LyricEditor(LyricEditorAction::Open));
+    assert!(t.app.ui.lyric_editor.is_some());
+    assert_eq!(t.layout_at(min_w).0, false, "the waiting panel takes no room");
+    assert_eq!(t.app.shown_right_panel(), None);
+    assert_eq!(t.layout_at(1000.0), (true, false));
+    assert_eq!(t.app.shown_right_panel(), Some(RightPanel::Lyrics), "room beside the editor");
+    t.layout_at(min_w);
+    t.act(UiAction::ToggleRightPanel(RightPanel::Lyrics));
+    assert_eq!(t.layout_at(min_w), (true, true));
+    assert_eq!(t.app.shown_right_panel(), Some(RightPanel::Lyrics), "asked for: one press shows it");
+    t.act(UiAction::ToggleRightPanel(RightPanel::Lyrics));
+    assert_eq!((t.layout_at(min_w), t.app.ui.right_panel), ((false, false), None));
+
+    // Leaving: the panel is back as it was.
+    t.act(UiAction::LyricEditor(LyricEditorAction::Close));
+    t.act(UiAction::ToggleRightPanel(RightPanel::Queue));
+    t.act(UiAction::LyricEditor(LyricEditorAction::Open));
+    assert_eq!((t.layout_at(min_w).0, t.app.shown_right_panel()), (false, None));
+    t.act(UiAction::LyricEditor(LyricEditorAction::Close));
+    assert_eq!((t.layout_at(min_w), t.app.shown_right_panel()), ((true, true), Some(RightPanel::Queue)));
 }

@@ -174,7 +174,15 @@ pub(crate) struct UiShell {
     pub(crate) artist_detail: Option<String>,
     pub(crate) playlist_detail: Option<String>,
     pub(crate) right_panel: Option<RightPanel>,
+    /// The user's setting; what is drawn is [`Self::arrangement`].
     pub(crate) sidebar: SidebarState,
+    /// How the last frame was laid out.
+    pub(crate) arrangement: crate::presentation::ui::shell::Arrangement,
+    /// The sidebar was unfolded by hand where it had been folded for lack of room.
+    pub(crate) keep_sidebar: bool,
+    /// The right panel was open when the lyric timing editor was opened: it does not cover the
+    /// editor until it is asked for.
+    pub(crate) panel_waits: bool,
     pub(crate) eq_open: bool,
     /// The volume is shown in numbers until then (after a key or wheel step).
     pub(crate) show_volume_until: Option<std::time::Instant>,

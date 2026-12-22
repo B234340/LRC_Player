@@ -10,6 +10,7 @@ use lrc_player_domain::model::PlaybackState;
 use crate::presentation::app::eq_dialogs::EqModal;
 use crate::presentation::app::{ArtistViewMode, DetailsDialog, GuiApp, Modal, NavLocation};
 use crate::presentation::ui::{
+    shell::PanelPlace,
     widgets::{gain_to_ui, ToastKind, VOLUME_STEP},
     Page, RightPanel, UiAction,
 };
@@ -220,7 +221,8 @@ impl GuiApp {
             UiAction::Back => self.go_back(),
             UiAction::ToggleSidebar => self.save_state(),
             UiAction::ToggleRightPanel(panel) => {
-                self.ui.right_panel = if self.ui.right_panel == Some(panel) { None } else { Some(panel) };
+                self.ui.right_panel = if self.shown_right_panel() == Some(panel) { None } else { Some(panel) };
+                self.ui.panel_waits = false;
                 if self.ui.right_panel == Some(RightPanel::Lyrics) {
                     self.ui.side_lyrics.follow_current();
                 }
@@ -237,6 +239,10 @@ impl GuiApp {
                     || (self.ui.page == Page::Artists && self.ui.artist_detail.is_none());
                 if !has_search {
                     self.navigate(Page::Library);
+                }
+                // The panel over the page would cover the search field.
+                if self.ui.arrangement.panel == PanelPlace::Over && self.ui.right_panel.take().is_some() {
+                    self.save_state();
                 }
                 self.ui.focus_search = true;
                 ctx.request_repaint();

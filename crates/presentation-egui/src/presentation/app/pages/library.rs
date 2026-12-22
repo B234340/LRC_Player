@@ -45,7 +45,9 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
     // Header actions are laid out right to left: [search] [rescan].
     section_header(ui, tr.t("nav.library"), Some(&count), |ui| {
         rescan = super::rescan_button(ui, &tr, ButtonKind::Ghost, scanning);
-        let w = (ui.available_width() * 0.5).clamp(180.0, 320.0);
+        // (beside a right panel there may be less room than its usual minimum)
+        let room = ui.available_width();
+        let w = (room * 0.5).clamp(180.0, 320.0).min(room - 12.0).max(100.0);
         search_box(ui, egui::Id::new("library_search"), query, w, focus, &tr);
     });
     let mut actions = Vec::new();

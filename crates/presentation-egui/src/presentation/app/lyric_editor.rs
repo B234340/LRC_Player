@@ -197,6 +197,7 @@ impl GuiApp {
 
     pub(super) fn start_lyric_editor(&mut self, track: String, title: String, doc: LyricDocument) {
         self.ui.lyric_editor = Some(LyricEditor::new(track, title, doc));
+        self.ui.panel_waits = true;
         // The engine may already have the next track, near the end even in its buffer.
         self.update_gapless_next();
         if let Some(engine) = &self.engine {
@@ -250,6 +251,7 @@ impl GuiApp {
     /// Closes the editor (unsaved changes are gone) and goes on.
     pub(super) fn finish_leaving_lyric_editor(&mut self, ctx: &egui::Context, leave: Leave) {
         self.ui.lyric_editor = None;
+        self.ui.panel_waits = false;
         self.update_gapless_next();
         match leave {
             Leave::Close => {}
