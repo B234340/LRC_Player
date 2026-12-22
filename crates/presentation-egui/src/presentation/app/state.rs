@@ -405,7 +405,7 @@ impl GuiApp {
                 eq_compare_setup: None,
                 eq_curve: None,
                 signal_open: false,
-                scroll_to_sound: 0,
+                settings_tabs: Default::default(),
                 autoeq_picker: None,
                 peq_side: Default::default(),
                 toasts: Toasts::new(),

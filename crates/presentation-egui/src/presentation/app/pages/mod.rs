@@ -11,6 +11,7 @@ mod now_playing;
 mod playlists;
 mod queue;
 mod settings;
+mod settings_tabs;
 
 use std::hash::{Hash, Hasher};
 
@@ -30,6 +31,7 @@ use crate::presentation::ui::{
 
 pub(crate) use album_filter::AlbumFilter;
 pub(crate) use artists::ArtistFilter;
+pub(crate) use settings_tabs::{SettingsSection, SettingsTabs};
 
 /// What the rescan button was clicked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

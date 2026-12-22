@@ -196,8 +196,7 @@ pub(crate) struct UiShell {
     pub(crate) eq_curve: Option<EqCurve>,
     /// Signal-path popover (opened from the transport's quality indicator).
     pub(crate) signal_open: bool,
-    /// Frames left in which Settings scrolls its 音質 section into view.
-    pub(crate) scroll_to_sound: u8,
+    pub(crate) settings_tabs: pages::SettingsTabs,
     /// Pending AutoEq file picker (see `app/audio_quality.rs`).
     pub(crate) autoeq_picker: Option<Receiver<audio_quality::AutoEqPick>>,
     /// PEQ channel shown / edited in L・R 別 mode.

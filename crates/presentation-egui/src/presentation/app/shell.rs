@@ -10,7 +10,7 @@ use lrc_player_application::dto::{volume_to_linear, RepeatMode as DtoRepeat};
 use lrc_player_application::infrastructure::audio::engine::{EngineState, PeqChannelMode, PeqSide, SignalPath};
 use lrc_player_domain::model::PlaybackState;
 
-use crate::presentation::app::{library_index::file_title, lyrics::lyric_lines, playlists, scan, GuiApp, Modal};
+use crate::presentation::app::{library_index::file_title, lyrics::lyric_lines, pages::SettingsSection, playlists, scan, GuiApp, Modal};
 use crate::presentation::ui::{
     format::format_duration_opt,
     i18n::Tr,
@@ -605,7 +605,7 @@ impl GuiApp {
             self.ui.signal_open = false;
         }
         open_settings.then(|| {
-            self.ui.scroll_to_sound = 3;
+            self.ui.settings_tabs.go_to(SettingsSection::Sound);
             UiAction::Navigate(Page::Settings)
         })
     }

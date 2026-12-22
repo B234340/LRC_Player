@@ -1,9 +1,11 @@
-//! Settings: appearance, playback, lyrics, keyboard shortcuts and about.
+//! Settings: appearance, library, playback, sound, lyrics, keyboard shortcuts and about
+//! (tabs: `settings_tabs.rs`).
 
 use eframe::egui::{self, vec2, Align, Layout, Sense, Ui, Vec2};
 use lrc_player_application::config::{Language, LogLevel, ResamplerSetting};
 use lrc_player_application::infrastructure::audio::engine::{Crossfeed, CrossfeedLevel, DitherMode, Normalization, NormalizationMode};
 
+use super::settings_tabs::SettingsSection;
 use crate::presentation::app::{GuiApp, Modal};
 use crate::presentation::ui::{speed_label, SPEED_CHOICES};
 use crate::presentation::ui::{
@@ -29,13 +31,16 @@ fn data_dir() -> Option<std::path::PathBuf> {
 pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
     let mut actions = Vec::new();
     section_header(ui, tr.t("nav.settings"), None, |_| {});
-    ui.add_space(16.0);
-    egui::ScrollArea::vertical().id_salt("settings_page").auto_shrink([false, false]).show(ui, |ui| {
+    ui.add_space(8.0);
+    app.ui.settings_tabs.show(ui, &tr);
+    let out = egui::ScrollArea::vertical().id_salt("settings_page").auto_shrink([false, false]).show(ui, |ui| {
+        ui.add_space(16.0);
         page_column(ui, SECTION_MAX_WIDTH, |ui| {
         let pal = theme::palette(ui);
         let restart = tr.t("settings.restart_required");
 
         // ---------------- appearance ----------------
+        app.ui.settings_tabs.section_starts(ui, SettingsSection::Appearance);
         settings_section(ui, tr.t("settings.appearance"), None, |ui| {
             settings_row(ui, true, tr.t("settings.theme"), None, |ui| {
                 let labels = [tr.t("settings.theme_light"), tr.t("settings.theme_dark"), tr.t("settings.theme_system")];
@@ -73,6 +78,12 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
                     app.save_config();
                 }
             });
+            settings_row(ui, false, tr.t("settings.spectrum"), Some(tr.t("settings.spectrum_hint")), |ui| {
+                if toggle_switch(ui, &mut app.config.show_spectrum).changed() {
+                    app.save_config();
+                    app.save_state();
+                }
+            });
             settings_row(ui, false, tr.t("settings.fetch_artwork"), Some(tr.t("settings.fetch_artwork_hint")), |ui| {
                 if toggle_switch(ui, &mut app.config.fetch_artwork_online).changed() {
                     app.save_config();
@@ -94,9 +105,10 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
             });
         });
 
-        // ---------------- playback ----------------
+        // ---------------- library ----------------
         let scanning = app.scanning;
         let mut rescan = None;
+        app.ui.settings_tabs.section_starts(ui, SettingsSection::Library);
         settings_section(ui, tr.t("settings.library"), None, |ui| {
             let tracks = format!("{} {}", format_count(app.library.rows.len()), tr.t("table.tracks_count"));
             settings_row(ui, true, tr.t("settings.rescan"), Some(tr.t("settings.rescan_hint")), |ui| {
@@ -105,6 +117,9 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
             });
         });
         super::apply_rescan_click(app, rescan, &mut actions);
+
+        // ---------------- playback ----------------
+        app.ui.settings_tabs.section_starts(ui, SettingsSection::Playback);
         settings_section(ui, tr.t("settings.playback"), Some(tr.t("settings.playback_hint")), |ui| {
             let active = app.active_output_device.clone();
             settings_row(ui, true, tr.t("settings.output_device"), active.as_deref(), |ui| {
@@ -213,35 +228,16 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
                     }
                 });
             }
-            settings_row(ui, false, tr.t("settings.log_level"), Some(restart), |ui| {
-                let levels = [LogLevel::Error, LogLevel::Warn, LogLevel::Info, LogLevel::Debug, LogLevel::Trace];
-                let mut level = app.config.log_level;
-                let w = combo_width(ui, 140.0);
-                with_max_width(ui, w, |ui| {
-                    egui::ComboBox::from_id_salt("settings_log").selected_text(level.as_filter_str()).width(w).truncate().show_ui(ui, |ui| {
-                        for l in levels {
-                            ui.selectable_value(&mut level, l, l.as_filter_str());
-                        }
-                    });
-                });
-                if level != app.config.log_level {
-                    app.config.log_level = level;
-                    app.save_config();
-                }
-            });
         });
 
         // ---------------- sound quality ----------------
-        if app.ui.scroll_to_sound > 0 {
-            // Opened from the signal-path popover (a few frames: the rows settle their layout).
-            app.ui.scroll_to_sound -= 1;
-            ui.scroll_to_cursor(Some(Align::Min));
-        }
+        app.ui.settings_tabs.section_starts(ui, SettingsSection::Sound);
         settings_section(ui, tr.t("settings.sound"), Some(tr.t("settings.sound_hint")), |ui| {
             sound_quality_rows(app, ui, tr);
         });
 
         // ---------------- lyrics ----------------
+        app.ui.settings_tabs.section_starts(ui, SettingsSection::Lyrics);
         settings_section(ui, tr.t("settings.lyrics"), None, |ui| {
             settings_row(ui, true, tr.t("settings.karaoke"), Some(tr.t("settings.karaoke_hint")), |ui| {
                 if toggle_switch(ui, &mut app.config.karaoke).changed() {
@@ -282,12 +278,6 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
                     }
                 });
             });
-            settings_row(ui, false, tr.t("settings.spectrum"), Some(tr.t("settings.spectrum_hint")), |ui| {
-                if toggle_switch(ui, &mut app.config.show_spectrum).changed() {
-                    app.save_config();
-                    app.save_state();
-                }
-            });
             settings_row(ui, false, tr.t("settings.offsets"), Some(tr.t("settings.offsets_hint")), |ui| {
                 ui.label(theme::muted(ui, format!("{}", app.lyrics_offsets.len())));
             });
@@ -295,6 +285,7 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
         });
 
         // ---------------- shortcuts ----------------
+        app.ui.settings_tabs.section_starts(ui, SettingsSection::Shortcuts);
         settings_section(ui, tr.t("settings.shortcuts"), None, |ui| {
             for (i, (keys, desc)) in SHORTCUT_LIST.iter().enumerate() {
                 settings_row(ui, i == 0, tr.t(desc), None, |ui| {
@@ -311,6 +302,7 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
         });
 
         // ---------------- about ----------------
+        app.ui.settings_tabs.section_starts(ui, SettingsSection::About);
         settings_section(ui, tr.t("settings.about"), None, |ui| {
             settings_row(ui, true, tr.t("app.name"), Some(tr.t("settings.about_hint")), |ui| {
                 ui.label(theme::muted(ui, format!("v{}", env!("CARGO_PKG_VERSION"))));
@@ -319,6 +311,22 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
                 let idle = !app.report_running();
                 if ui.add_enabled_ui(idle, |ui| button(ui, ButtonKind::Secondary, Some(Icon::Export), tr.t("report.make"))).inner.clicked() {
                     app.ui.modal = Some(Modal::Report { include_private: false });
+                }
+            });
+            settings_row(ui, false, tr.t("settings.log_level"), Some(restart), |ui| {
+                let levels = [LogLevel::Error, LogLevel::Warn, LogLevel::Info, LogLevel::Debug, LogLevel::Trace];
+                let mut level = app.config.log_level;
+                let w = combo_width(ui, 140.0);
+                with_max_width(ui, w, |ui| {
+                    egui::ComboBox::from_id_salt("settings_log").selected_text(level.as_filter_str()).width(w).truncate().show_ui(ui, |ui| {
+                        for l in levels {
+                            ui.selectable_value(&mut level, l, l.as_filter_str());
+                        }
+                    });
+                });
+                if level != app.config.log_level {
+                    app.config.log_level = level;
+                    app.save_config();
                 }
             });
             if let Some(dir) = data_dir() {
@@ -333,6 +341,7 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
         ui.allocate_space(vec2(1.0, 8.0));
         });
     });
+    app.ui.settings_tabs.finish(ui, &out);
     actions
 }
 

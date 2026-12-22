@@ -31,7 +31,7 @@ fn sound_tools() {
                 h.set_size(Vec2::new(w, 1900.0));
                 with_app(&mut h, |a| {
                     a.ui.sidebar.collapsed = collapsed;
-                    a.ui.scroll_to_sound = 3;
+                    a.ui.settings_tabs.go_to(crate::presentation::app::pages::SettingsSection::Sound);
                 });
                 shoot(&mut h, &format!("tools_{name}_{w}_{tag}"));
             }

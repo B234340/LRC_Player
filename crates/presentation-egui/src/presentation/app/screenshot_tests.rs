@@ -965,7 +965,7 @@ fn sound_quality() {
             with_app(&mut h, |a| {
                 a.ui.right_panel = panel;
                 a.navigate(Page::Settings);
-                a.ui.scroll_to_sound = 3;
+                a.ui.settings_tabs.go_to(crate::presentation::app::pages::SettingsSection::Sound);
             });
             let pname = if panel.is_some() { "panel" } else { "nopanel" };
             shoot(&mut h, &format!("sound_settings_{w}x{ht}_{pname}_{suffix}"));
@@ -974,7 +974,7 @@ fn sound_quality() {
         h.set_size(Vec2::new(1000.0, 1500.0));
         with_app(&mut h, |a| {
             a.navigate(Page::Settings);
-            a.ui.scroll_to_sound = 3;
+            a.ui.settings_tabs.go_to(crate::presentation::app::pages::SettingsSection::Sound);
         });
         shoot(&mut h, &format!("sound_settings_1000x1500_panel_{suffix}"));
 
@@ -1602,6 +1602,7 @@ mod lyric_choice;
 mod library_empty;
 mod new_playlist;
 mod lyric_editor;
+mod settings_tabs;
 mod sound_tools;
 mod albums;
 mod diagnostics;

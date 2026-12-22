@@ -4,6 +4,7 @@ mod albums;
 mod library_empty;
 mod new_playlist;
 mod queue_order;
+mod settings_tabs;
 mod shell_input;
 mod undo;
 
