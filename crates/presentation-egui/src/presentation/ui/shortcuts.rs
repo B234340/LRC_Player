@@ -1,7 +1,7 @@
 //! Global keyboard shortcuts as data (one table drives both the handler and the list shown
 //! in Settings).
 
-use eframe::egui::{Context, Event, Key, KeyboardShortcut, Modifiers};
+use eframe::egui::{Context, Event, Key, KeyboardShortcut, Modifiers, PointerButton};
 
 use super::{
     actions::{LyricEditorAction, Page, RightPanel, UiAction},
@@ -55,13 +55,17 @@ fn platform_keys_for(keys: &str, mac: bool) -> String {
 
 /// Consume global shortcuts for this frame and return the resulting actions.
 ///
-/// Call at the *start* of `update`, before drawing widgets. Shortcuts are ignored while a
-/// text field has keyboard focus; plain arrows/Space are also left alone while any widget
-/// has focus (e.g. the track table uses ↑/↓ and Enter, a focused button uses Space).
+/// Call at the *start* of `update`, before drawing widgets. While a text field has keyboard
+/// focus only the mouse's back button counts; plain arrows/Space are left alone while any
+/// widget has focus (e.g. the track table uses ↑/↓ and Enter, a focused button uses Space).
 /// `volume_gain` is the current linear gain (for ↑/↓).
 pub fn global_shortcuts(ctx: &Context, volume_gain: f32) -> Vec<UiAction> {
     let mut out = Vec::new();
-    if ctx.egui_wants_keyboard_input() {
+    if ctx.input(|i| i.pointer.button_pressed(PointerButton::Extra1)) {
+        out.push(UiAction::Back);
+    }
+    // (`egui_wants_keyboard_input` is true for any focused widget, also a list that was clicked)
+    if ctx.text_edit_focused() {
         return out;
     }
     let widget_focused = ctx.memory(|m| m.focused().is_some());
@@ -79,9 +83,7 @@ pub fn global_shortcuts(ctx: &Context, volume_gain: f32) -> Vec<UiAction> {
         if i.consume_shortcut(&cmd(Key::U)) {
             out.push(UiAction::Navigate(Page::Queue));
         }
-        if i.consume_key(Modifiers::ALT, Key::ArrowLeft)
-            || i.pointer.button_pressed(eframe::egui::PointerButton::Extra1)
-        {
+        if i.consume_key(Modifiers::ALT, Key::ArrowLeft) {
             out.push(UiAction::Back);
         }
         if i.consume_key(Modifiers::SHIFT, Key::ArrowLeft) {

@@ -1,5 +1,7 @@
 //! Unit tests for GUI-side logic that does not need a window.
 
+mod shell_input;
+
 use crate::presentation::app::playback::{eq_from_dto, eq_to_dto, map_engine_state};
 use lrc_player_application::dto::EqDto;
 use lrc_player_application::infrastructure::audio::engine::EngineState;

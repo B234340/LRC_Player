@@ -475,6 +475,12 @@ fn a_text_field_gets_the_keys_while_it_has_the_focus() {
     assert_eq!(t.texts()[0], "one two x");
     assert_eq!(t.times(), [Some(1_000), Some(5_000)]);
     assert_eq!(t.editor().doc.lines()[0].word_marks().len(), 1, "the words keep their times");
+    let page = t.app.ui.page;
+    for (key, modifiers) in [(Key::M, Modifiers::NONE), (Key::Comma, Modifiers::COMMAND), (Key::ArrowRight, Modifiers::SHIFT)] {
+        t.key(key, modifiers);
+    }
+    assert_eq!((t.app.muted, t.app.current_queue_index, t.app.ui.page), (false, Some(0), page));
+    assert!(t.editor().view.editing.is_some());
 
     // Enter ends typing; undo then takes back the text as one step.
     t.key(Key::Enter, Modifiers::NONE);
@@ -483,6 +489,23 @@ fn a_text_field_gets_the_keys_while_it_has_the_focus() {
     t.key(Key::Z, Modifiers::COMMAND);
     assert_eq!(t.texts()[0], "one two");
     assert!(!t.editor().doc.is_dirty());
+}
+
+/// The mouse's back button counts while a line is typed: like everything that leaves the
+/// editor it asks first, with the typed text among the changes.
+#[test]
+fn the_back_button_asks_while_a_line_is_typed() {
+    let mut t = T::opened(TWO);
+    t.key(Key::F2, Modifiers::NONE);
+    t.frame(vec![]);
+    t.frame(vec![Event::Text("x".into())]);
+    let pos = egui::pos2(5.0, 5.0);
+    let back = |pressed| Event::PointerButton { pos, button: egui::PointerButton::Extra1, pressed, modifiers: Modifiers::NONE };
+    t.frame(vec![Event::PointerMoved(pos), back(true)]);
+    assert!(matches!(t.modal(), Some(LyricEditorModal::Unsaved { leave: Leave::Close })), "{:?}", t.app.ui.modal);
+    assert_eq!(t.texts()[0], "onex");
+    t.frame(vec![back(false)]);
+    assert!(t.app.ui.lyric_editor.is_some());
 }
 
 #[test]

@@ -448,7 +448,6 @@ impl GuiApp {
     /// Applies queued overlay clicks, refreshes the overlay's snapshot and keeps its viewport
     /// alive. Called from `after_frame` (so also while the main window is minimized).
     pub(crate) fn sync_desktop_lyrics(&mut self, ctx: &egui::Context) {
-        self.desktop_lyrics_shortcuts(ctx);
         let queued = std::mem::take(&mut lock(&self.ui.desktop_lyrics.shared).actions);
         for action in queued {
             self.apply_desktop_lyrics_action(ctx, action);
@@ -614,10 +613,10 @@ impl GuiApp {
         }
     }
 
-    /// Ctrl+Shift+L (show / hide) and Ctrl+Alt+L (lock / unlock) in the main window. Runs
+    /// Ctrl+Shift+L (show / hide) and Ctrl+Alt+L (lock / unlock) in the main window. Call
     /// before the global shortcuts, which would read Ctrl+Shift+L as Ctrl+L (lyrics panel).
-    fn desktop_lyrics_shortcuts(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
+    pub(crate) fn desktop_lyrics_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.text_edit_focused() {
             return;
         }
         let (toggle, lock_key) = ctx.input_mut(consume_shortcuts);
@@ -672,7 +671,7 @@ fn overlay_ui(ui: &mut egui::Ui, class: ViewportClass, shared: &Arc<Mutex<Shared
         sh.actions.push(DesktopLyricsAction::Close);
         wake_main = true;
     }
-    if !ctx.egui_wants_keyboard_input() {
+    if !ctx.text_edit_focused() {
         let (toggle, lock_key) = ctx.input_mut(consume_shortcuts);
         if toggle {
             sh.actions.push(DesktopLyricsAction::Close);

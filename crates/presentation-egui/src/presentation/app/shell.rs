@@ -123,6 +123,7 @@ impl GuiApp {
         let mut actions: Vec<UiAction> = Vec::new();
 
         // ---- keyboard ----
+        self.desktop_lyrics_shortcuts(&ctx);
         let dialog_open = self.ui.modal.is_some() || self.ui.details.is_some();
         if !dialog_open {
             if self.ui.lyric_editor.is_some() {
