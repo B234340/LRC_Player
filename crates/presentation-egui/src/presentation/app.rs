@@ -51,7 +51,7 @@ mod lyric_choice;
 mod lyric_editor;
 mod lyric_editor_dialogs;
 mod lyric_fetch;
-mod lyrics;
+pub(crate) mod lyrics;
 mod media_controls;
 mod native_dialog;
 mod pages;

@@ -449,12 +449,14 @@ pub struct Config {
     pub ambient: AmbientSetting,
 }
 
-/// Always-on display (clock, lyrics and track on a black full screen).
+/// Always-on display (clock, lyrics and track in full screen).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AmbientSetting {
     pub show_clock: bool,
     pub show_lyrics: bool,
+    /// The blurred cover behind everything (off: black).
+    pub show_backdrop: bool,
     /// How bright everything is drawn, `0..=1` (darker: less burn-in).
     pub brightness: f32,
     /// The display does not turn off meanwhile.
@@ -468,7 +470,7 @@ pub const AMBIENT_BRIGHTNESS_RANGE: std::ops::RangeInclusive<f32> = 0.2..=1.0;
 
 impl Default for AmbientSetting {
     fn default() -> Self {
-        Self { show_clock: true, show_lyrics: true, brightness: 0.7, keep_display_on: true, saver_keeps_display_on: false }
+        Self { show_clock: true, show_lyrics: true, show_backdrop: true, brightness: 0.7, keep_display_on: true, saver_keeps_display_on: false }
     }
 }
 

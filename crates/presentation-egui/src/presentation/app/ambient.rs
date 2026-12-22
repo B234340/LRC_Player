@@ -11,12 +11,12 @@ use eframe::egui::{self, Event, Key, ViewportCommand};
 use lrc_player_application::infrastructure::lyrics::LyricsTimeline;
 use lrc_player_domain::model::PlaybackState;
 
-use super::{desktop_lyrics, keep_awake::KeepAwake, GuiApp};
+use super::{desktop_lyrics, keep_awake::KeepAwake, lyrics::lyric_lines, GuiApp};
 use crate::presentation::local_time::LocalTime;
 use crate::presentation::ui::{
     shortcuts,
-    text::{self, TextLang},
-    views::ambient::{ambient_view, AmbientAction, AmbientProps, AmbientViewState},
+    text::TextLang,
+    views::ambient::{ambient_view, AmbientAction, AmbientLyrics, AmbientProps, AmbientViewState},
     widgets::Tex,
     UiAction,
 };
@@ -37,8 +37,8 @@ pub(crate) struct Ambient {
     /// The sleep timer has paused the music: the display may turn off.
     asleep: bool,
     pub(crate) awake: KeepAwake,
-    /// Language and "instrumental" of the lyrics with this revision.
-    lyrics: Option<(u64, TextLang, bool)>,
+    /// "Instrumental" of the lyrics with this revision.
+    instrumental: Option<(u64, bool)>,
 }
 
 impl Ambient {
@@ -51,7 +51,7 @@ impl Ambient {
             left_at: None,
             asleep: false,
             awake: KeepAwake::new(system),
-            lyrics: None,
+            instrumental: None,
         }
     }
 
@@ -137,31 +137,40 @@ impl GuiApp {
         let settings = self.config.ambient.sanitized();
         let has_track = !self.play_path.is_empty();
         let (title, artist) = (self.current_title(), self.play_artist.clone().unwrap_or_default());
-        let seed = self.play_album.clone().unwrap_or_else(|| title.clone());
+        let album = self.play_album.clone().unwrap_or_default();
+        let seed = if album.is_empty() { title.clone() } else { album.clone() };
         let notice = self.ui.show_volume_until.is_some_and(|t| Instant::now() < t).then(|| {
             if self.muted { tr.t("ambient.muted").to_owned() } else { tr.f("ambient.volume", &[&(self.volume * 100.0).round()]) }
         });
         if let Some(until) = self.ui.show_volume_until {
             ctx.request_repaint_after(until.saturating_duration_since(Instant::now()));
         }
-        let (lang, instrumental) = self.ui.ambient.lyrics.map_or((TextLang::Latin, false), |(_, l, i)| (l, i));
+        let instrumental = self.ui.ambient.instrumental.is_some_and(|(_, i)| i);
+        // Sharper cover on a large screen (size of the last frame), as on the Now Playing page.
+        let hires = match &self.play_artwork_handle {
+            Some(_) if has_track => self.artwork.play_artwork_hires(&self.play_path, self.ui.ambient.view.wanted_art_px),
+            _ => None,
+        };
         let mut view = std::mem::take(&mut self.ui.ambient.view);
+        let timeline = self.ambient_timeline().filter(|_| settings.show_lyrics && !instrumental);
+        let lines = timeline.map(|t| lyric_lines(t, self.config.karaoke));
+        let position = timeline.and_then(|t| t.position_at(self.play_position_ms));
         let props = AmbientProps {
             clock: settings.show_clock.then(LocalTime::now).flatten(),
             minute: minute_count(),
             has_track,
             title: &title,
             artist: &artist,
-            artwork: self.play_artwork_handle.as_ref().map(Tex::from),
+            album: &album,
+            artwork: hires.as_ref().or(self.play_artwork_handle.as_ref()).map(Tex::from),
+            backdrop: self.play_backdrop_handle.as_ref().map(Tex::from),
+            black: !settings.show_backdrop,
             seed: &seed,
-            lyrics: settings.show_lyrics.then(|| {
-                desktop_lyrics::lyrics_at(self.ambient_timeline(), has_track, instrumental, self.config.karaoke, lang, self.lyrics_revision, self.play_position_ms).content
-            }),
+            lyrics: lines.as_ref().map(|lines| AmbientLyrics { lines, revision: self.lyrics_revision, position }),
             playing: self.is_playing(),
             position_ms: self.play_position_ms,
             duration_ms: self.play_duration_ms.unwrap_or(0),
             brightness: settings.brightness,
-            accent: self.ui.accent,
             interactive: true,
             notice: notice.as_deref(),
             tr,
@@ -189,11 +198,8 @@ impl GuiApp {
 
     fn refresh_ambient_lyrics(&mut self) {
         let revision = self.lyrics_revision;
-        if self.ui.ambient.lyrics.is_none_or(|(r, _, _)| r != revision) {
-            let (lang, instrumental) = self.ambient_timeline().map_or((TextLang::Latin, false), |t| {
-                (text::dominant_lang(t.lines().iter().map(|l| l.text.as_str())), desktop_lyrics::is_instrumental(t))
-            });
-            self.ui.ambient.lyrics = Some((revision, lang, instrumental));
+        if self.ui.ambient.instrumental.is_none_or(|(r, _)| r != revision) {
+            self.ui.ambient.instrumental = Some((revision, self.ambient_timeline().is_some_and(desktop_lyrics::is_instrumental)));
         }
     }
 

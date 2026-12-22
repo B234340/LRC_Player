@@ -23,6 +23,9 @@ fn ambient_display() {
                 a.play_position_ms = 24_100;
             });
             shoot(&mut h, &format!("ambient_lyrics_{w}x{ht}_{tag}"));
+            with_app(&mut h, |a| a.config.ambient.show_backdrop = false);
+            shoot(&mut h, &format!("ambient_black_{w}x{ht}_{tag}"));
+            with_app(&mut h, |a| a.config.ambient.show_backdrop = true);
             with_app(&mut h, |a| a.ui.ambient.view.hold_controls());
             shoot(&mut h, &format!("ambient_controls_{w}x{ht}_{tag}"));
             with_app(&mut h, |a| a.config.ambient.show_lyrics = false);

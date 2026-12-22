@@ -563,6 +563,9 @@ fn ambient_rows(app: &mut GuiApp, ui: &mut Ui, tr: Tr, actions: &mut Vec<UiActio
     let a = &mut app.config.ambient;
     settings_row(ui, false, tr.t("settings.ambient_clock"), None, |ui| save |= toggle_switch(ui, &mut a.show_clock).changed());
     settings_row(ui, false, tr.t("settings.ambient_lyrics"), None, |ui| save |= toggle_switch(ui, &mut a.show_lyrics).changed());
+    settings_row(ui, false, tr.t("settings.ambient_backdrop"), Some(tr.t("settings.ambient_backdrop_hint")), |ui| {
+        save |= toggle_switch(ui, &mut a.show_backdrop).changed();
+    });
     settings_row(ui, false, tr.t("settings.ambient_brightness"), Some(tr.t("settings.ambient_brightness_hint")), |ui| {
         let (lo, hi) = (*AMBIENT_BRIGHTNESS_RANGE.start() * 100.0, *AMBIENT_BRIGHTNESS_RANGE.end() * 100.0);
         let mut pct = (a.brightness * 100.0).round();

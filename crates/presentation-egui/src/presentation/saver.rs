@@ -12,14 +12,17 @@ use eframe::egui::{self, Event, Rect};
 use lrc_player_application::config::{Config, Language};
 use lrc_player_application::infrastructure::lyrics::LyricsTimeline;
 
-use crate::presentation::app::{ambient::minute_count, desktop_lyrics, keep_awake::KeepAwake, startup_cloak};
+use crate::presentation::app::{ambient::minute_count, desktop_lyrics, keep_awake::KeepAwake, lyrics::lyric_lines, startup_cloak};
 use crate::presentation::local_time::LocalTime;
 use crate::presentation::now_playing_file::{self as file, NowPlaying};
 use crate::presentation::ui::{
     fonts,
-    text::{self, TextLang},
+    text::TextLang,
     theme,
-    views::ambient::{ambient_view, AmbientProps, AmbientViewState},
+    views::{
+        ambient::{ambient_view, AmbientLyrics, AmbientProps, AmbientViewState},
+        make_backdrop,
+    },
     widgets::Tex,
     Accent, Lang, ThemeMode, Tr,
 };
@@ -54,19 +57,20 @@ const GRACE: Duration = Duration::from_millis(700);
 /// The pointer may move this far (points), e.g. from a bump of the desk.
 const POINTER_SLACK: f32 = 10.0;
 /// Longer side of the cover texture.
-const COVER_PX: u32 = 640;
+const COVER_PX: u32 = 1400;
 
-type Cover = Option<egui::ColorImage>;
+/// Cover and its blurred copy.
+type Cover<T> = Option<(T, T)>;
 
 pub struct SaverApp {
     data: PathBuf,
     config: Config,
     now: Option<NowPlaying>,
     read_at: Option<Instant>,
-    lyrics: Option<(u64, Option<LyricsTimeline>, TextLang, bool)>,
-    cover: Option<egui::TextureHandle>,
+    lyrics: Option<(u64, Option<LyricsTimeline>, bool)>,
+    cover: Cover<egui::TextureHandle>,
     cover_path: Option<PathBuf>,
-    cover_rx: Option<Receiver<Cover>>,
+    cover_rx: Option<Receiver<Cover<egui::ColorImage>>>,
     fonts_rx: Option<Receiver<egui::FontDefinitions>>,
     view: AmbientViewState,
     awake: KeepAwake,
@@ -133,7 +137,8 @@ impl SaverApp {
             self.follow_track(ctx);
         }
         if let Some(cover) = self.cover_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.cover = cover.map(|image| ctx.load_texture("saver_cover", image, egui::TextureOptions::LINEAR));
+            let load = |name, image| ctx.load_texture(name, image, egui::TextureOptions::LINEAR);
+            self.cover = cover.map(|(cover, blurred)| (load("saver_cover", cover), load("saver_backdrop", blurred)));
             self.cover_rx = None;
         }
     }
@@ -143,10 +148,8 @@ impl SaverApp {
         if self.lyrics.as_ref().map(|l| l.0) != id {
             self.lyrics = id.map(|id| {
                 let timeline = file::read_lyrics(&self.data, id);
-                let (lang, instrumental) = timeline.as_ref().map_or((TextLang::Latin, false), |t| {
-                    (text::dominant_lang(t.lines().iter().map(|l| l.text.as_str())), desktop_lyrics::is_instrumental(t))
-                });
-                (id, timeline, lang, instrumental)
+                let instrumental = timeline.as_ref().is_some_and(desktop_lyrics::is_instrumental);
+                (id, timeline, instrumental)
             });
         }
         let cover = self.now.as_ref().and_then(|n| n.cover.clone());
@@ -196,12 +199,10 @@ impl SaverApp {
         let now = self.now.as_ref().unwrap_or(&blank);
         let has_track = self.now.is_some();
         let position = now.position_at(file::unix_ms());
-        let (timeline, lang, instrumental) = match &self.lyrics {
-            Some((_, t, lang, instrumental)) => (t.as_ref(), *lang, *instrumental),
-            None => (None, TextLang::Latin, false),
-        };
-        let revision = now.lyrics.unwrap_or(0);
-        let lyrics = desktop_lyrics::lyrics_at(timeline, has_track, instrumental, self.config.karaoke, lang, revision, position);
+        let (timeline, instrumental) = self.lyrics.as_ref().map_or((None, false), |(_, t, i)| (t.as_ref(), *i));
+        let next = desktop_lyrics::lyrics_at(timeline, has_track, instrumental, self.config.karaoke, TextLang::Latin, 0, position);
+        let shown = timeline.filter(|t| settings.show_lyrics && !instrumental && !t.is_empty());
+        let lines = shown.map(|t| lyric_lines(t, self.config.karaoke));
         let clock = LocalTime::now();
         let tr = Tr::new(if self.config.language == Language::Ja { Lang::Ja } else { Lang::En });
         let props = AmbientProps {
@@ -210,14 +211,20 @@ impl SaverApp {
             has_track,
             title: &now.title,
             artist: &now.artist,
-            artwork: self.cover.as_ref().map(Tex::from),
+            album: &now.album,
+            artwork: self.cover.as_ref().map(|c| Tex::from(&c.0)),
+            backdrop: self.cover.as_ref().map(|c| Tex::from(&c.1)),
+            black: !settings.show_backdrop,
             seed: if now.album.is_empty() { &now.title } else { &now.album },
-            lyrics: settings.show_lyrics.then_some(lyrics.content),
+            lyrics: lines.as_ref().map(|lines| AmbientLyrics {
+                lines,
+                revision: now.lyrics.unwrap_or(0),
+                position: shown.and_then(|t| t.position_at(position)),
+            }),
             playing: now.playing,
             position_ms: position,
             duration_ms: now.duration_ms,
             brightness: settings.brightness,
-            accent: Accent::from_key(&self.config.accent).unwrap_or_default(),
             interactive: false,
             notice: None,
             tr,
@@ -233,13 +240,13 @@ impl SaverApp {
         let mut part = ui.new_child(egui::UiBuilder::new().max_rect(self.area.unwrap_or(full)));
         ambient_view(&mut part, &props, &mut self.view);
 
-        let next = if now.playing && settings.show_lyrics && lyrics.filling {
+        let delay = if now.playing && settings.show_lyrics && next.filling {
             KARAOKE_FRAME
         } else {
-            let line = lyrics.to_next_line.filter(|_| now.playing).map_or(POLL, |ms| Duration::from_millis(ms + 5));
+            let line = next.to_next_line.filter(|_| now.playing).map_or(POLL, |ms| Duration::from_millis(ms + 5));
             POLL.min(line)
         };
-        ctx.request_repaint_after(next);
+        ctx.request_repaint_after(delay);
         true
     }
 }
@@ -258,10 +265,13 @@ impl eframe::App for SaverApp {
     }
 }
 
-fn load_cover(path: &Path) -> Cover {
+fn load_cover(path: &Path) -> Cover<egui::ColorImage> {
     let image = image::open(path).map_err(|err| tracing::debug!("cover {}: {err}", path.display())).ok()?;
-    let image = image.thumbnail(COVER_PX, COVER_PX).to_rgba8();
-    Some(egui::ColorImage::from_rgba_unmultiplied([image.width() as usize, image.height() as usize], &image))
+    let image = if image.width().max(image.height()) > COVER_PX { image.thumbnail(COVER_PX, COVER_PX) } else { image };
+    let image = image.to_rgba8();
+    let image = egui::ColorImage::from_rgba_unmultiplied([image.width() as usize, image.height() as usize], &image);
+    let blurred = make_backdrop(&image);
+    Some((image, blurred))
 }
 
 #[cfg(test)]

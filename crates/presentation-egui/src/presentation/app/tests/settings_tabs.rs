@@ -66,7 +66,7 @@ fn scrolling_marks_the_section_on_screen() {
     assert_eq!(current(&h), SettingsSection::About);
     wheel(&mut h, 100_000.0);
     assert_eq!(current(&h), SettingsSection::Appearance);
-    wheel(&mut h, -750.0);
+    wheel(&mut h, -1_000.0);
     assert!(![SettingsSection::Appearance, SettingsSection::About].contains(&current(&h)), "{:?}", current(&h));
 }
 

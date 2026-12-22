@@ -22,6 +22,8 @@ use crate::presentation::ui::{
     widgets::slider::wheel_notches,
 };
 
+pub use lrc_player_application::infrastructure::lyrics::LyricPosition;
+
 /// One lyric line (borrowed from the app's timeline).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LyricLine<'a> {
@@ -50,6 +52,8 @@ pub struct LyricsProps<'a> {
     /// White-on-artwork colors (Now Playing) instead of theme colors.
     pub on_backdrop: bool,
     pub show_controls: bool,
+    /// Lines can be clicked and scrolled (off on the always-on display).
+    pub interactive: bool,
     /// Enable the "Save to file" button.
     pub can_save_offset: bool,
     /// Current text shift (lines, karaoke characters); shown in the shift popover.
@@ -68,6 +72,34 @@ pub struct LyricsProps<'a> {
     /// The lyrics this track has (choice in the ⋮ popover).
     pub files: LyricFilesProps<'a>,
     pub tr: Tr,
+}
+
+impl<'a> LyricsProps<'a> {
+    /// Lyrics over the artwork that only follow playback: no clicks, no controls.
+    pub fn display_only(lines: &'a [LyricLine<'a>], revision: u64, at: Option<LyricPosition>, font_size: f32, align: Align, tr: Tr) -> Self {
+        Self {
+            lines,
+            revision,
+            current: at.map(|p| p.line_index),
+            highlighted_chars: at.map_or(0.0, |p| p.highlighted_chars),
+            offset_ms: 0,
+            font_size,
+            align,
+            on_backdrop: true,
+            show_controls: false,
+            interactive: false,
+            can_save_offset: false,
+            line_shift: 0,
+            char_shift: 0,
+            can_char_shift: false,
+            can_edit_timing: false,
+            can_generate_timing: false,
+            generating_timing: false,
+            desktop_lyrics: false,
+            files: LyricFilesProps { track: "", files: &[], searching: false },
+            tr,
+        }
+    }
 }
 
 struct LineGalleys {
@@ -164,7 +196,7 @@ pub fn lyrics_view(ui: &mut Ui, props: &LyricsProps<'_>, state: &mut LyricsViewS
     let area = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - controls_h));
     let pad_x = 20.0;
     let wrap = (area.width() - pad_x * 2.0).max(60.0);
-    let big_size = props.font_size.clamp(12.0, 64.0);
+    let big_size = props.font_size.clamp(12.0, if props.interactive { 64.0 } else { 140.0 });
     let small_size = (big_size * SMALL_RATIO).round();
 
     let (bright, dim, hover_c) = if props.on_backdrop {
@@ -227,7 +259,7 @@ pub fn lyrics_view(ui: &mut Ui, props: &LyricsProps<'_>, state: &mut LyricsViewS
     };
 
     // ---- wheel detaches auto-follow ----
-    let hovered = ui.rect_contains_pointer(area);
+    let hovered = props.interactive && ui.rect_contains_pointer(area);
     if hovered {
         let notches = wheel_notches(ui);
         if notches != 0.0 {
@@ -282,18 +314,17 @@ pub fn lyrics_view(ui: &mut Ui, props: &LyricsProps<'_>, state: &mut LyricsViewS
         }
 
         let hit = rect.expand2(vec2(10.0, gap * 0.4));
-        let resp = ui
-            .interact(hit, id.with(("line", i)), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        if resp.hovered() && !is_cur {
+        let resp = props.interactive.then(|| ui.interact(hit, id.with(("line", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand));
+        let (hovered, clicked) = resp.map_or((false, false), |r| (r.hovered(), r.clicked()));
+        if hovered && !is_cur {
             painter.rect_filled(hit, 8.0, if props.on_backdrop { Color32::from_white_alpha(14) } else { theme::with_alpha(pal.hover, 0.7) });
         }
-        if resp.clicked() {
+        if clicked {
             actions.push(UiAction::SeekToLyricLine { index: i, start_ms: props.lines[i].start_ms });
             state.follow = true;
         }
 
-        let base = if is_cur { bright } else if resp.hovered() { hover_c } else { dim };
+        let base = if is_cur { bright } else if hovered { hover_c } else { dim };
         if is_cur && props.lines[i].karaoke {
             paint_karaoke(&painter, pos, galley, props.highlighted_chars, dim, bright, edge_a);
         } else {
