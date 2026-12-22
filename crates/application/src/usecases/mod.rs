@@ -1,4 +1,6 @@
 pub mod build_app_vm;
+pub mod device_eq;
+pub mod eq_presets;
 pub mod play_track;
 pub mod scan_library;
 
