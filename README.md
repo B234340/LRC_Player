@@ -6,8 +6,9 @@ Windows を主な対象とし、macOS と Linux でもソースからビルド�
 
 *A desktop music player focused on synced lyrics (LRC) — karaoke-style word timing, a desktop
 lyrics window, embedded lyrics, crossfade, playback speed, a sleep timer, play counts, loudness
-normalization, a parametric EQ with automatic fitting to a target curve,
-and WASAPI exclusive output. The UI is Japanese by default (English is available).*
+normalization, a parametric EQ with automatic fitting to a target curve, EQ presets per output device,
+loudness-matched (optionally blind) A/B comparison of EQ settings, and WASAPI exclusive output.
+The UI is Japanese by default (English is available).*
 
 ![再生画面](docs/images/now_playing.png)
 
@@ -26,7 +27,10 @@ and WASAPI exclusive output. The UI is Japanese by default (English is available
 - 音量の正規化（ReplayGain タグ、なければ EBU R128 で自動測定）
 - 10 バンドのグラフィック EQ と、最大 20 フィルターのパラメトリック EQ
 - パラメトリック EQ の自動作成：ターゲットと測定データ（.txt / .csv）を読み込み、近づけるフィルターを計算。L/R 別の適用にも対応
-- AutoEq / Equalizer APO 形式の読み込み、クロスフィード、自動ヘッドルーム、ディザー
+- AutoEq / Equalizer APO 形式の読み込みと書き出し（L/R 別の設定にも対応）
+- 名前を付けて保存できる EQ プリセットと、出力デバイスごとの EQ の自動切り替え
+- 2 つの EQ を音量をそろえて聴き比べる A/B 比較（どちらかを隠すブラインド比較も可）
+- クロスフィード、自動ヘッドルーム、ディザー
 - WASAPI 排他モード（Windows）と、再生中の信号経路の表示（ビットパーフェクトかどうか）
 - ギャップレス再生と、曲間のクロスフェード（2〜12 秒。同じアルバムの曲はギャップレスのまま）
 - 再生速度（0.5〜2 倍）とスリープタイマー（15〜120 分後、または曲の終わりで停止）
