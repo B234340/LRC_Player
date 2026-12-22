@@ -586,10 +586,7 @@ fn header_rows(ui: &mut Ui, h: &HeaderState, enabled: &mut bool, pre: &mut f32, 
         .on_hover_text(tr.t("peq.copy_hint"));
     };
     let row = |ui: &mut Ui, add: &mut dyn FnMut(&mut Ui)| {
-        ui.horizontal(|ui| {
-            ui.set_min_height(32.0);
-            add(ui);
-        });
+        centred_row(ui, HEADER_ROW_H, |ui| add(ui));
     };
 
     if !h.separate && switch_w + gap + mode_w + gap + pre_w <= avail {
@@ -631,6 +628,22 @@ fn button_width(ui: &Ui, text: &str, icon: bool) -> f32 {
     w + if icon { 22.0 } else { 0.0 } + 28.0
 }
 
+/// Height of a filter row and of every field in it (the theme's `interact_size`).
+const FILTER_ROW_H: f32 = 28.0;
+/// Height of the rows above the filters (the segmented selectors are the tallest).
+const HEADER_ROW_H: f32 = 34.0;
+
+/// A left-to-right row of a fixed height, everything on its centre line. (`Ui::horizontal`
+/// grows with its contents, so what comes before a taller widget sits higher.)
+fn centred_row<R>(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let size = vec2(ui.available_width(), height);
+    ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+        ui.set_min_height(height);
+        add(ui)
+    })
+    .inner
+}
+
 /// One filter row. Returns (changed, remove clicked).
 fn filter_row(ui: &mut Ui, i: usize, f: &mut PeqFilter, tr: Tr, pal: &theme::Palette) -> (bool, bool) {
     let mut changed = false;
@@ -638,7 +651,7 @@ fn filter_row(ui: &mut Ui, i: usize, f: &mut PeqFilter, tr: Tr, pal: &theme::Pal
     let avail = ui.available_width();
     let wide = avail >= 446.0;
     let index = |ui: &mut Ui| {
-        let (r, _) = ui.allocate_exact_size(vec2(18.0, 24.0), Sense::hover());
+        let (r, _) = ui.allocate_exact_size(vec2(18.0, FILTER_ROW_H), Sense::hover());
         let g = ui.painter().layout_no_wrap(format!("{}", i + 1), FontId::proportional(11.0), pal.text_faint);
         ui.painter().galley(pos2(r.right() - g.size().x, r.center().y - g.size().y / 2.0), g, pal.text_faint);
     };
@@ -666,19 +679,19 @@ fn filter_row(ui: &mut Ui, i: usize, f: &mut PeqFilter, tr: Tr, pal: &theme::Pal
             .speed(speed)
             .custom_formatter(|v, _| hz_text(v as f32))
             .custom_parser(parse_hz);
-        c |= ui.add_sized(vec2(w * 1.25, 24.0), freq).on_hover_text(tr.t("peq.freq")).changed();
+        c |= ui.add_sized(vec2(w * 1.25, FILTER_ROW_H), freq).on_hover_text(tr.t("peq.freq")).changed();
         let pass = is_pass(f.kind);
         let gain = egui::DragValue::new(&mut f.gain_db).range(-PEQ_MAX_GAIN_DB..=PEQ_MAX_GAIN_DB).speed(0.05).fixed_decimals(1).suffix(" dB");
         let tip = if pass { tr.t("peq.gain_pass") } else { tr.t("peq.gain") };
-        c |= ui.add_enabled_ui(!pass, |ui| ui.add_sized(vec2(w, 24.0), gain)).inner.on_hover_text(tip).on_disabled_hover_text(tip).changed();
+        c |= ui.add_enabled_ui(!pass, |ui| ui.add_sized(vec2(w, FILTER_ROW_H), gain)).inner.on_hover_text(tip).on_disabled_hover_text(tip).changed();
         let q = egui::DragValue::new(&mut f.q).range(0.1..=10.0).speed(0.01).fixed_decimals(2).prefix("Q ");
-        c |= ui.add_sized(vec2(w * 0.85, 24.0), q).on_hover_text(tr.t("peq.q")).changed();
+        c |= ui.add_sized(vec2(w * 0.85, FILTER_ROW_H), q).on_hover_text(tr.t("peq.q")).changed();
         c
     };
     let remove_btn = |ui: &mut Ui| icon_button(ui, Icon::Close, 13.0, false, tr.t("peq.remove")).clicked();
 
     if wide {
-        ui.horizontal(|ui| {
+        centred_row(ui, FILTER_ROW_H, |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             index(ui);
             changed |= kind_combo(ui, f, 128.0);
@@ -687,14 +700,14 @@ fn filter_row(ui: &mut Ui, i: usize, f: &mut PeqFilter, tr: Tr, pal: &theme::Pal
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| remove = remove_btn(ui));
         });
     } else {
-        ui.horizontal(|ui| {
+        centred_row(ui, FILTER_ROW_H, |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             index(ui);
             let w = (ui.available_width() - 30.0 - 6.0).clamp(80.0, 160.0);
             changed |= kind_combo(ui, f, w);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| remove = remove_btn(ui));
         });
-        ui.horizontal(|ui| {
+        centred_row(ui, FILTER_ROW_H, |ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.add_space(24.0);
             let w = ((ui.available_width() - 12.0) / 3.1).max(48.0);
@@ -920,6 +933,35 @@ mod tests {
                     assert!(width <= w + 1.0, "{mode:?} width {w} expanded {expanded}: {width}");
                 }
             }
+        }
+    }
+
+    /// Type, fields and delete button of a filter share one centre line, wide and narrow (there
+    /// the type and the fields are two rows).
+    #[test]
+    fn filter_rows_are_centred() {
+        for (width, rows) in [(500.0, 1), (360.0, 2)] {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx, crate::presentation::ui::theme::ThemeMode::Dark, Default::default());
+            ctx.enable_accesskit();
+            let mut f = new_filter();
+            let mut nodes = Vec::new();
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width + 16.0, 300.0))), ..Default::default() };
+                let out = ctx.run_ui(input, |ui| {
+                    ui.set_width(width);
+                    let pal = theme::palette(ui);
+                    let area = ui.scope(|ui| filter_row(ui, 0, &mut f, Tr::JA, &pal)).response.rect;
+                    assert!(area.height() <= rows as f32 * (FILTER_ROW_H + 8.0), "{area}");
+                });
+                nodes = out.platform_output.accesskit_update.expect("accessibility tree").nodes;
+            }
+            // Only the row's widgets are that small.
+            let mut centres: Vec<f64> = nodes.iter().filter_map(|(_, n)| n.bounds()).filter(|b| (20.0..=30.0).contains(&(b.y1 - b.y0)) && b.x1 - b.x0 < 200.0).map(|b| (b.y0 + b.y1) / 2.0).collect();
+            assert!(centres.len() >= 5, "type, three fields, delete: {centres:?}");
+            centres.sort_by(f64::total_cmp);
+            centres.dedup_by(|a, b| (*a - *b).abs() <= 0.51);
+            assert_eq!(centres.len(), rows, "{centres:?}");
         }
     }
 }
