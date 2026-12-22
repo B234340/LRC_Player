@@ -21,7 +21,7 @@ use crate::presentation::ui::{
     UiAction,
 };
 
-/// The progress bar moves at least this often while playing.
+/// The progress bar and the slow drift of the picture move at least this often.
 const PROGRESS_TICK: Duration = Duration::from_secs(1);
 /// The window size is not saved for this long after leaving: it may still be the full screen's.
 const RESTORE_TIME: Duration = Duration::from_secs(1);
@@ -173,7 +173,7 @@ impl GuiApp {
         let position = timeline.and_then(|t| t.position_at(self.play_position_ms));
         let props = AmbientProps {
             clock: settings.show_clock.then(LocalTime::now).flatten(),
-            minute: minute_count(),
+            minutes: minutes(),
             has_track,
             track_no,
             title: &title,
@@ -230,10 +230,10 @@ impl GuiApp {
     /// When the mode needs its next frame: `None` = at the karaoke frame rate.
     pub(crate) fn ambient_tick(&self) -> Option<Duration> {
         let minute = LocalTime::now().map_or(Duration::from_secs(60), LocalTime::to_next_minute);
-        if self.playback_state != PlaybackState::Playing {
-            return Some(minute);
-        }
         let tick = minute.min(PROGRESS_TICK);
+        if self.playback_state != PlaybackState::Playing {
+            return Some(tick);
+        }
         let Some(t) = self.ambient_timeline().filter(|_| self.config.ambient.show_lyrics) else { return Some(tick) };
         let now = desktop_lyrics::lyrics_at(Some(t), true, false, self.config.karaoke, TextLang::Latin, 0, self.play_position_ms);
         if now.filling {
@@ -243,7 +243,7 @@ impl GuiApp {
     }
 }
 
-/// Minutes since 1970.
-pub(crate) fn minute_count() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 60)
+/// Minutes since 1970, with the fraction.
+pub(crate) fn minutes() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() / 60.0)
 }

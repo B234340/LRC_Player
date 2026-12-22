@@ -12,7 +12,7 @@ use eframe::egui::{self, Event, Rect};
 use lrc_player_application::config::{Config, Language};
 use lrc_player_application::infrastructure::lyrics::LyricsTimeline;
 
-use crate::presentation::app::{ambient::minute_count, desktop_lyrics, keep_awake::KeepAwake, lyrics::lyric_lines, startup_cloak};
+use crate::presentation::app::{ambient::minutes, desktop_lyrics, keep_awake::KeepAwake, lyrics::lyric_lines, startup_cloak};
 use crate::presentation::local_time::LocalTime;
 use crate::presentation::now_playing_file::{self as file, NowPlaying};
 use crate::presentation::ui::{
@@ -216,7 +216,7 @@ impl SaverApp {
         let tr = Tr::new(if self.config.language == Language::Ja { Lang::Ja } else { Lang::En });
         let props = AmbientProps {
             clock: clock.filter(|_| settings.show_clock),
-            minute: minute_count(),
+            minutes: minutes(),
             has_track,
             track_no: now.track_no,
             title: &now.title,

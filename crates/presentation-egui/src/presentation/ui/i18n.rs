@@ -1768,7 +1768,7 @@ fn builtin(key: &str, lang: Lang) -> Option<&'static str> {
         "settings.ambient_backdrop" => ("背景にアルバムアートを表示", "Album art in the background"),
         "settings.ambient_backdrop_hint" => ("ぼかしたアルバムアートを敷きます。オフにすると背景が黒になり、有機 EL では焼き付きと消費電力を減らせます", "Blurred, behind everything. Off: black, which helps against burn-in and saves power on OLED screens"),
         "settings.ambient_brightness" => ("明るさ", "Brightness"),
-        "settings.ambient_brightness_hint" => ("焼き付きを減らすため、暗めをおすすめします。表示位置も 1 分ごとに少し動きます", "Darker is better against burn-in. The picture also moves a little every minute"),
+        "settings.ambient_brightness_hint" => ("焼き付きを減らすため、暗めをおすすめします。表示位置も気づかない速さで動き続けます", "Darker is better against burn-in. The picture also drifts slowly"),
         "settings.ambient_keep_on" => ("表示中は画面を消さない", "Keep the display on meanwhile"),
         "settings.ambient_keep_on_hint" => ("その間は、放置による自動ロックも働かないことがあります", "Meanwhile the computer may not lock itself when left alone either"),
         "desktop_lyrics.settings" => ("デスクトップ歌詞の設定…", "Desktop lyrics settings…"),

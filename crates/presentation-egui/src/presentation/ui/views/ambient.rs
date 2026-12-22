@@ -2,7 +2,7 @@
 //! Playing page (cover, title and progress on the left, the lyrics beside it, the blurred cover
 //! behind) with a clock. Drawn by the app itself (`app/ambient.rs`) and by the screen saver.
 //!
-//! Against burn-in the text is a warm, softened white, everything is dimmed (`brightness`) and moves a little every minute
+//! Against burn-in the text is a warm, softened white, everything is dimmed (`brightness`) and drifts slowly
 //! ([`burn_in_shift`]), cover and lyrics change sides with every track, and the background can
 //! be black. The pointer and the controls show only for
 //! a moment after the mouse moved.
@@ -28,8 +28,8 @@ use crate::presentation::ui::{
 pub struct AmbientProps<'a> {
     /// The clock (`None`: not shown).
     pub clock: Option<LocalTime>,
-    /// Any count that goes up every minute (moves the picture).
-    pub minute: u64,
+    /// Time in minutes from any start (moves the picture).
+    pub minutes: f64,
     pub has_track: bool,
     /// Goes up with every track: cover and lyrics change sides.
     pub track_no: u64,
@@ -107,10 +107,11 @@ const TEXT: Color32 = theme::WARM_WHITE;
 const MUTED: Color32 = Color32::from_rgba_premultiplied(153, 143, 127, 170);
 const FAINT: Color32 = Color32::from_rgba_premultiplied(45, 42, 37, 50);
 
-/// Offset of the whole picture at a minute, each axis within `-1..=1`. The two periods have no
-/// common multiple, so the picture does not keep returning to the same places.
-pub fn burn_in_shift(minute: u64) -> Vec2 {
-    let m = (minute % 1_000_000) as f64;
+/// Offset of the whole picture at a time, each axis within `-1..=1`. It drifts too slowly to be
+/// noticed (at most 0.61 per minute). The two periods have no common multiple, so the picture
+/// does not keep returning to the same places.
+pub fn burn_in_shift(minutes: f64) -> Vec2 {
+    let m = minutes.rem_euclid(1_000_000.0);
     vec2((m * 0.61).sin() as f32, (m * 0.47 + 1.0).sin() as f32)
 }
 
@@ -230,7 +231,9 @@ pub fn ambient_view(ui: &mut Ui, props: &AmbientProps<'_>, state: &mut AmbientVi
     }
 
     let u = unit(full);
-    let shift = burn_in_shift(props.minute) * SHIFT_MAX * u;
+    // In whole pixels: everything moves together, and text stays sharp.
+    let ppp = ui.ctx().pixels_per_point();
+    let shift = (burn_in_shift(props.minutes) * SHIFT_MAX * u * ppp).round() / ppp;
     let area = full.translate(shift);
     let mut content = ui.new_child(UiBuilder::new().max_rect(area));
     content.set_clip_rect(full);
@@ -385,20 +388,24 @@ mod tests {
 
     #[test]
     fn the_picture_keeps_moving_and_stays_near_its_place() {
-        for m in 0..5_000u64 {
+        for m in 0..5_000 {
+            let m = f64::from(m);
             let a = burn_in_shift(m);
             assert!(a.x.abs() <= 1.0 && a.y.abs() <= 1.0);
-            let moved = (1..=3).map(|n| (burn_in_shift(m + n) - a).length()).fold(0.0, f32::max);
+            let moved = (1..=3).map(|n| (burn_in_shift(m + f64::from(n)) - a).length()).fold(0.0, f32::max);
             assert!(moved > 0.3, "from minute {m} it stays in place");
+            // A second later it is less than a pixel on, on a 4K screen too (unit 2.7).
+            let step = (burn_in_shift(m + 1.0 / 60.0) - a) * SHIFT_MAX * 2.7;
+            assert!(step.x.abs() < 1.0 && step.y.abs() < 1.0, "a jump at minute {m}");
         }
         // Over an evening every quarter of the range is used.
         for quarter in 0..4 {
             let (lo, hi) = (-1.0 + quarter as f32 * 0.5, -0.5 + quarter as f32 * 0.5);
-            assert!((0..240).any(|m| (lo..=hi).contains(&burn_in_shift(m).x)) && (0..240).any(|m| (lo..=hi).contains(&burn_in_shift(m).y)));
+            let at = |m: i32| burn_in_shift(f64::from(m));
+            assert!((0..240).any(|m| (lo..=hi).contains(&at(m).x)) && (0..240).any(|m| (lo..=hi).contains(&at(m).y)));
         }
     }
 
-    /// On every shape of screen the parts stay on it, apart from each other, also when moved.
     #[test]
     fn the_parts_fit_every_screen() {
         for size in [[1280.0, 800.0], [1920.0, 1080.0], [3440.0, 1440.0], [1024.0, 768.0], [800.0, 1280.0], [1080.0, 1920.0], [640.0, 480.0]] {

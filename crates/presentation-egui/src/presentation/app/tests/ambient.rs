@@ -137,7 +137,7 @@ fn the_display_may_turn_off_after_the_sleep_timer_or_when_set_so() {
 #[test]
 fn frame_rate() {
     let mut t = shown();
-    let minute = Duration::from_secs(61);
+    let minute = Duration::from_secs(1);
     t.app.playback_state = PlaybackState::Paused;
     assert!(t.app.ambient_tick().is_some_and(|d| d > Duration::ZERO && d <= minute), "the clock goes on");
     t.app.playback_state = PlaybackState::Playing;
