@@ -381,3 +381,39 @@ fn each_kind_of_edit_keeps_its_own_undo() {
     undo(&mut t);
     assert_eq!(t.app.queue, names(0..4));
 }
+
+// ---- folders ----
+
+#[test]
+fn a_removed_folder_comes_back_at_its_place() {
+    let list = |names: &[&str]| names.iter().map(|n| format!("/m/{n}")).collect::<Vec<_>>();
+    for lyrics in [false, true] {
+        let mut t = T::new();
+        t.app.scan_targets = list(&["a", "b", "c", "d"]);
+        t.app.scan_lrc_targets = list(&["a", "b", "c", "d"]);
+        let folders = move |app: &GuiApp| if lyrics { app.scan_lrc_targets.clone() } else { app.scan_targets.clone() };
+        for name in ["a", "c", "d"] {
+            t.app.dispatch(&t.ctx, UiAction::RemoveFolder { path: format!("/m/{name}").into(), lyrics });
+            assert_eq!(folders(&t.app).len(), 3);
+            t.app.navigate(Page::Settings);
+            undo(&mut t);
+            assert_eq!(folders(&t.app), list(&["a", "b", "c", "d"]));
+        }
+        assert_eq!((t.app.scan_targets.len(), t.app.scan_lrc_targets.len()), (4, 4));
+
+        // Other folders came and went.
+        t.app.remove_folder("/m/c", lyrics);
+        let action = offer(&mut t.app).unwrap();
+        if lyrics { &mut t.app.scan_lrc_targets } else { &mut t.app.scan_targets }.retain(|p| p != "/m/b");
+        t.app.add_folder("/m/new".into(), lyrics);
+        t.app.dispatch(&t.ctx, action);
+        assert_eq!(folders(&t.app), list(&["a", "c", "d", "new"]));
+
+        // Added again by hand: nothing left to undo.
+        t.app.remove_folder("/m/c", lyrics);
+        let stale = offer(&mut t.app).unwrap();
+        t.app.add_folder("/m/c".into(), lyrics);
+        t.app.dispatch(&t.ctx, stale);
+        assert_eq!(folders(&t.app), list(&["a", "d", "new", "c"]));
+    }
+}

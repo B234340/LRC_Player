@@ -253,7 +253,7 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
         settings_section(ui, tr.t("folders.exclude_section"), Some(tr.t("folders.exclude_hint")), |ui| {
             let mut remove = None;
             for (i, p) in app.scan_excludes.iter().enumerate() {
-                if folder_row(ui, i == 0, p, tr.t("folders.remove")) {
+                if folder_row(ui, i == 0, p, tr.t("folders.exclude_remove")) {
                     remove = Some(i);
                 }
             }

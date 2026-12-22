@@ -96,6 +96,10 @@ async fn a_removed_folder_is_dropped_by_a_full_library_scan_only() {
     assert_eq!(last.changed, 1);
     assert_eq!(library(&db), [one.join("a.mp3")]);
 
+    // Put back (the removal was undone): its tracks return.
+    scan(&[&one, &two], &db, true).await;
+    assert_eq!(library(&db).len(), 2);
+
     // No folders left at all.
     scan(&[], &db, true).await;
     assert!(library(&db).is_empty());

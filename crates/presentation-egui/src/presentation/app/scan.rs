@@ -6,12 +6,12 @@
 //! shortly after startup, when files change in a watched folder, and when a folder or an
 //! exclude is added or removed. Scans are incremental, so these are cheap.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use lrc_player_shared::ipc as ipc_mod;
 
-use crate::presentation::app::{scan_status, GuiApp};
+use crate::presentation::app::{scan_status, undo::{FolderUndo, UndoStep}, GuiApp};
 
 /// Sends a scan request without blocking the UI thread.
 fn send_request(request: ipc_mod::ScanRequest) {
@@ -211,17 +211,20 @@ impl GuiApp {
 
     /// Removes a folder from the music list (`lyrics == false`) or the lyrics list only: the
     /// same path may be in both (`.lrc` files next to the audio). Its tracks leave the
-    /// library right away.
+    /// library right away; undoing it scans the folder again.
     pub(crate) fn remove_folder(&mut self, dir: &str, lyrics: bool) {
         let list = if lyrics { &mut self.scan_lrc_targets } else { &mut self.scan_targets };
-        let before = list.len();
-        list.retain(|p| p != dir);
-        if list.len() != before {
-            self.save_state();
-            let tr = self.tr();
-            self.toast_info(tr.f("toast.folder_removed", &[&dir]));
-            self.sync_library();
+        if !list.iter().any(|p| p == dir) {
+            return;
         }
+        let before = list.clone();
+        list.retain(|p| p != dir);
+        self.save_state();
+        self.sync_library();
+        // (a drive has no name of its own)
+        let name = Path::new(dir).file_name().map_or(dir.into(), |n| n.to_string_lossy());
+        let text = self.tr().f("toast.folder_removed", &[&name]);
+        self.offer_undo(text, UndoStep::Folder(FolderUndo::new(dir.to_owned(), lyrics, before)));
     }
 
     /// Adds an exclude pattern; tracks it matches leave the library.
