@@ -4,9 +4,12 @@
 //! The estimate needs no audio: it is the K-weighted (ITU-R BS.1770) level change the EQ stage
 //! causes on pink noise, whose spectrum is close to the long-term average of music. Computed
 //! from the coefficients the renderer runs with; crossfeed, normalization and volume are the
-//! same for both candidates and left out.
+//! same for both candidates and left out. So is the low-volume compensation, but it changes how
+//! much the bass and treble an EQ alters count: [`eq_loudness_at_volume`] takes that into
+//! account.
 
 use super::dsp::{auto_headroom_from_peak_db, combined_response_db, peak_response_db, EqSettings};
+use super::low_volume::{low_volume_response_db, LowVolumeCompensation};
 use super::peq::{ParametricEq, PeqSide};
 
 /// What the EQ stage (both EQs, their preamps and auto headroom) does to the level.
@@ -33,6 +36,21 @@ pub fn eq_loudness(
     auto_headroom: bool,
     sample_rate: u32,
 ) -> EqLoudness {
+    eq_loudness_at_volume(eq, peq, auto_headroom, sample_rate, &LowVolumeCompensation::default(), 1.0)
+}
+
+/// [`eq_loudness`] of music that the low-volume compensation boosts as it does at `volume`
+/// (linear, not 0 when muted). For a comparison use the same settings and volume for both
+/// sides; without it they can end up about 1 dB apart at low volume. `peak_db` is that of the
+/// EQ stage alone, as the compensation never raises the output above full scale.
+pub fn eq_loudness_at_volume(
+    eq: &EqSettings,
+    peq: &ParametricEq,
+    auto_headroom: bool,
+    sample_rate: u32,
+    low_volume: &LowVolumeCompensation,
+    volume: f32,
+) -> EqLoudness {
     let sample_rate = sample_rate.max(1);
     let hi = HIGH_HZ.min(sample_rate as f32 * 0.49);
     let lo = LOW_HZ.min(hi);
@@ -40,7 +58,11 @@ pub fn eq_loudness(
     let freqs: Vec<f32> = (0..POINTS)
         .map(|i| lo * (hi / lo).powf(i as f32 / (POINTS - 1) as f32))
         .collect();
-    let weights: Vec<f64> = freqs.iter().map(|&f| k_weight(f as f64)).collect();
+    let weights: Vec<f64> = freqs
+        .iter()
+        .zip(low_volume_response_db(low_volume, volume, sample_rate, &freqs))
+        .map(|(&f, boost)| k_weight(f as f64) * 10f64.powf(boost as f64 / 10.0))
+        .collect();
     let total: f64 = weights.iter().sum();
     let mut ratios = 0.0;
     let peak = peak_response_db(eq, peq, sample_rate);

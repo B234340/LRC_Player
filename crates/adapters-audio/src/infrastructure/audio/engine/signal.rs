@@ -3,6 +3,7 @@
 use super::channel_tools::ChannelTools;
 use super::convert::ResamplerKind;
 use super::crossfeed::CrossfeedLevel;
+use super::low_volume::LowVolumeBoost;
 use super::normalization::GainSource;
 use super::DeviceInfo;
 
@@ -27,6 +28,9 @@ pub struct SignalPath {
     pub eq: bool,
     /// The parametric EQ is active (enabled with at least one effective filter or a preamp).
     pub parametric_eq: bool,
+    /// Boost of the low-volume compensation at the current volume (`None` while it does
+    /// nothing). Unchanged by mute.
+    pub low_volume: Option<LowVolumeBoost>,
     /// Crossfeed level, when crossfeed is enabled and the output is stereo.
     pub crossfeed: Option<CrossfeedLevel>,
     /// Channel tools (swap, polarity, balance), when they change the signal: not neutral and
@@ -136,6 +140,7 @@ impl SignalPath {
             && !self.channels_mapped
             && !self.eq
             && !self.parametric_eq
+            && self.low_volume.is_none()
             && self.crossfeed.is_none()
             && self.channel_tools.is_none()
             && self.normalization_db == 0.0
@@ -167,6 +172,7 @@ mod tests {
             },
             eq: false,
             parametric_eq: false,
+            low_volume: None,
             crossfeed: None,
             channel_tools: None,
             normalization_db: 0.0,
@@ -184,11 +190,12 @@ mod tests {
     #[test]
     fn bit_perfect_only_when_everything_is_off() {
         assert!(plain().compute_bit_perfect());
-        let cases: [fn(&mut SignalPath); 10] = [
+        let cases: [fn(&mut SignalPath); 11] = [
             |s| s.resampled = true,
             |s| s.channels_mapped = true,
             |s| s.eq = true,
             |s| s.parametric_eq = true,
+            |s| s.low_volume = Some(LowVolumeBoost { low_db: 0.4, high_db: 0.2 }),
             |s| s.crossfeed = Some(CrossfeedLevel::Strong),
             |s| s.channel_tools = Some(ChannelTools { invert_left: true, ..Default::default() }),
             |s| s.normalization_db = -3.0,

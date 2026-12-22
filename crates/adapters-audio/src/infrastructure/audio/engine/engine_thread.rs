@@ -10,13 +10,14 @@ use std::time::{Duration, Instant};
 use cpal::traits::StreamTrait;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 
+use super::channel_tools::{ChannelCoeffs, ChannelTools};
 use super::convert::{Converter, SourceFormat};
 use super::crossfade::{hold_samples, Hold, MixIn};
-use super::channel_tools::{ChannelCoeffs, ChannelTools};
 use super::crossfeed::CrossfeedCoeffs;
 use super::device_watch::{DeviceWatch, PresentPolicy};
 use super::dither::{DitherControl, DitherMode};
 use super::dsp::{auto_headroom_db_from, db_to_linear, EqCoeffs, EqSettings};
+use super::low_volume::LowVolumeCompensation;
 use super::normalization::{resolve_gain, GainSource, TrackGain};
 use super::output;
 #[cfg(target_os = "macos")]
@@ -56,6 +57,7 @@ pub(crate) enum Command {
     },
     SetCrossfeed(Crossfeed),
     SetChannelTools(ChannelTools),
+    SetLowVolume(LowVolumeCompensation),
     SetAutoHeadroom(bool),
     SetDevice(Option<String>),
     SetExclusive(bool),
@@ -90,6 +92,8 @@ pub(crate) struct DspInfo {
     pub(crate) peq: bool,
     pub(crate) crossfeed: Option<super::CrossfeedLevel>,
     pub(crate) channel_tools: Option<ChannelTools>,
+    /// The settings: the boost depends on the volume.
+    pub(crate) low_volume: LowVolumeCompensation,
     pub(crate) headroom_db: f32,
     pub(crate) resampler: super::ResamplerKind,
 }
@@ -219,6 +223,7 @@ pub(crate) struct EngineThread {
     peq: ParametricEq,
     xfeed: Crossfeed,
     channel_tools: ChannelTools,
+    low_volume: LowVolumeCompensation,
     auto_headroom: bool,
     /// Trim of `AudioEngine::set_eq_chain` (dB, <= 0; 0 = none).
     trim_db: f32,
@@ -340,6 +345,7 @@ enum DspPart {
     Eqs,
     Crossfeed,
     ChannelTools,
+    LowVolume,
 }
 
 impl EngineThread {
@@ -374,6 +380,7 @@ impl EngineThread {
             peq: ParametricEq::default(),
             xfeed: Crossfeed::default(),
             channel_tools: ChannelTools::default(),
+            low_volume: LowVolumeCompensation::default(),
             auto_headroom: true,
             trim_db: 0.0,
             headroom_db: 0.0,
@@ -633,6 +640,10 @@ impl EngineThread {
             Command::SetChannelTools(t) => {
                 self.channel_tools = t.sanitized();
                 self.send_dsp(DspPart::ChannelTools);
+            }
+            Command::SetLowVolume(c) => {
+                self.low_volume = c;
+                self.send_dsp(DspPart::LowVolume);
             }
             Command::SetAutoHeadroom(on) => {
                 self.auto_headroom = on;
@@ -2087,12 +2098,15 @@ impl EngineThread {
         let peqc = PeqCoeffs::from_settings(&self.peq, rate);
         let xfc = CrossfeedCoeffs::new(&self.xfeed, rate, channels);
         let chc = ChannelCoeffs::new(&self.channel_tools, channels);
-        let mut v = Vec::with_capacity(3);
+        let mut v = Vec::with_capacity(4);
         if matches!(part, DspPart::All | DspPart::Crossfeed) {
             v.push(RtCommand::SetCrossfeed(xfc));
         }
         if matches!(part, DspPart::All | DspPart::ChannelTools) {
             v.push(RtCommand::SetChannelTools(chc));
+        }
+        if matches!(part, DspPart::All | DspPart::LowVolume) {
+            v.push(RtCommand::SetLowVolume(self.low_volume));
         }
         if matches!(part, DspPart::All | DspPart::Eqs) {
             let auto = if self.auto_headroom {
@@ -2113,6 +2127,7 @@ impl EngineThread {
             peq: peqc.active,
             crossfeed: xfc.active.then_some(self.xfeed.level),
             channel_tools: chc.active.then_some(self.channel_tools),
+            low_volume: self.low_volume,
             headroom_db: self.headroom_db,
             resampler: self.cfg.resampler,
         };
@@ -2698,6 +2713,7 @@ fn supersedes(later: &Command, earlier: &Command) -> bool {
             )
             | (SetCrossfeed(_), SetCrossfeed(_))
             | (SetChannelTools(_), SetChannelTools(_))
+            | (SetLowVolume(_), SetLowVolume(_))
             | (SetAutoHeadroom(_), SetAutoHeadroom(_))
             | (SetNormalization(_), SetNormalization(_))
     )

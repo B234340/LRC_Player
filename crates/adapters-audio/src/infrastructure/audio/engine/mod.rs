@@ -35,6 +35,7 @@ mod dsp;
 mod engine_thread;
 mod eq_loudness;
 pub mod loudness;
+mod low_volume;
 mod normalization;
 mod output;
 mod output_coreaudio;
@@ -79,7 +80,8 @@ pub use dsp::{
     auto_headroom_preview_db, combined_response_db, EqSettings, EQ_BANDS, EQ_FREQUENCIES_HZ,
     EQ_MAX_GAIN_DB,
 };
-pub use eq_loudness::{eq_loudness, match_eq_loudness, EqLoudness};
+pub use eq_loudness::{eq_loudness, eq_loudness_at_volume, match_eq_loudness, EqLoudness};
+pub use low_volume::{low_volume_response_db, LowVolumeBoost, LowVolumeCompensation};
 pub use normalization::{GainSource, LoudnessHint, Normalization, NormalizationMode};
 pub use peq::{
     parse_apo, parse_autoeq, write_apo, ApoImport, FilterKind, ParametricEq, PeqChannel,
@@ -464,8 +466,16 @@ impl AudioEngine {
         self.send(Command::SetChannelTools(t));
     }
 
+    /// Boosts low and high frequencies at low volume (off by default; see
+    /// [`LowVolumeCompensation`]). Follows every volume change by itself (not mute), from the
+    /// first sample on; changes are crossfaded.
+    pub fn set_low_volume_compensation(&self, c: LowVolumeCompensation) {
+        self.send(Command::SetLowVolume(c));
+    }
+
     /// Automatic headroom (default on): lowers the level by the active EQs' largest boost net
-    /// of their preamps, so boosts do not drive the limiter.
+    /// of their preamps, so boosts do not drive the limiter. The low-volume compensation needs
+    /// none: its boost is always smaller than the volume drop it follows.
     pub fn set_auto_headroom(&self, on: bool) {
         self.send(Command::SetAutoHeadroom(on));
     }
@@ -691,6 +701,8 @@ fn signal_path(
     let device = info.device.as_ref()?;
     let dsp = &info.dsp;
     let resampled = (e.meta.sample_rate != 0 && e.meta.sample_rate != device.sample_rate) || e.speed != 1.0;
+    // (mute leaves the compensation as it is)
+    let low_volume = dsp.low_volume.boost(volume);
     let volume = if muted { 0.0 } else { volume };
     let mut s = SignalPath {
         codec: e.meta.codec.to_string(),
@@ -704,6 +716,7 @@ fn signal_path(
         eq: dsp.eq,
         parametric_eq: dsp.peq,
         crossfeed: dsp.crossfeed,
+        low_volume,
         channel_tools: dsp.channel_tools,
         normalization_db: e.gain.db,
         normalization_source: e.gain.source,

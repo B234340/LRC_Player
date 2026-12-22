@@ -13,9 +13,10 @@
 //! bookkeeping, and the spectrum tap.
 //!
 //! Per-sample chain: `x * norm` -> graphic EQ (+preamp) -> parametric EQ (+preamp) ->
-//! crossfeed -> channel tools -> auto headroom (and trim) -> `* fade envelope * volume` -> limiter (a linked, zero-latency
-//! peak limiter whenever anything can boost or the track was resampled, else a hard clamp;
-//! both are the identity inside ±1). With every stage off/unity the samples pass bit-exactly.
+//! low-volume compensation -> crossfeed -> channel tools -> auto headroom (and trim) ->
+//! `* fade envelope * volume` -> limiter (a linked, zero-latency peak limiter whenever anything
+//! can boost or the track was resampled, else a hard clamp; both are the identity inside ±1).
+//! With every stage off/unity the samples pass bit-exactly.
 //! Content that starts at its first frame (a load or seek to 0:00) is not faded in, so its
 //! opening transient stays intact; seeks into a track still fade in.
 //!
@@ -36,6 +37,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use super::channel_tools::ChannelCoeffs;
 use super::crossfeed::CrossfeedCoeffs;
 use super::dsp::{hard_limit, ChainCoeffs, ChainState, EqCoeffs};
+use super::low_volume::{LowVolumeCoeffs, LowVolumeCompensation};
 use super::peq::PeqCoeffs;
 
 /// Positional marker. `at` is an absolute index into the sample stream (in samples, i.e.
@@ -88,6 +90,8 @@ pub(crate) enum RtCommand {
     },
     SetCrossfeed(CrossfeedCoeffs),
     SetChannelTools(ChannelCoeffs),
+    /// Settings, not coefficients: the renderer designs the filters for the current volume.
+    SetLowVolume(LowVolumeCompensation),
     /// Normalization gain (linear) and resampling flag of track `seq`. Applied exactly at the
     /// track's `TrackStart`; for the audible track the gain ramps to the new value.
     SetTrackParams {
@@ -620,6 +624,9 @@ pub(crate) fn new_pair(cfg: RenderConfig, shared: Arc<RtShared>) -> (Feeder, Ren
         vol: f32::NAN,
         // One-pole smoother, ~10 ms time constant.
         vol_coef: 1.0 - (-1.0 / (cfg.rate.max(1) as f32 * 0.010)).exp(),
+        vol_max: f32::INFINITY,
+        low_volume: LowVolumeCompensation::default(),
+        low_volume_step: None,
         fx: ChainState::new(),
         fx_old: ChainState::new(),
         fx_target: ChainCoeffs::BYPASS,
@@ -681,7 +688,13 @@ pub struct Renderer {
     fade_frames: usize,
     vol: f32,
     vol_coef: f32,
-    /// Filter chain (graphic EQ, parametric EQ, crossfeed, channel tools, headroom).
+    /// Largest volume the running chain(s) may be heard at (see [`Renderer::update_chain`]).
+    vol_max: f32,
+    low_volume: LowVolumeCompensation,
+    /// Step of `low_volume` in `fx_target` (`None`: to be determined).
+    low_volume_step: Option<u8>,
+    /// Filter chain (graphic EQ, parametric EQ, low-volume compensation, crossfeed, channel
+    /// tools, headroom).
     fx: ChainState,
     /// Previous chain (with its filter state) while crossfading to `fx`.
     fx_old: ChainState,
@@ -768,6 +781,13 @@ impl Renderer {
                 }
                 RtCommand::SetCrossfeed(c) => self.fx_target.xfeed = c,
                 RtCommand::SetChannelTools(c) => self.fx_target.channels = c,
+                RtCommand::SetLowVolume(c) => {
+                    let c = c.sanitized();
+                    if c != self.low_volume {
+                        self.low_volume = c;
+                        self.low_volume_step = None;
+                    }
+                }
                 RtCommand::SetTrackParams {
                     seq,
                     gain,
@@ -775,23 +795,45 @@ impl Renderer {
                 } => self.set_track_params(seq, gain, resampled),
             }
         }
+        self.follow_volume();
         self.update_chain();
+    }
+
+    /// Requests the low-volume compensation that belongs to the current volume (mute does not
+    /// count).
+    fn follow_volume(&mut self) {
+        let step = self.low_volume.step(self.shared.volume(), self.low_volume_step);
+        if self.low_volume_step != Some(step) {
+            self.low_volume_step = Some(step);
+            self.fx_target.low_volume = LowVolumeCoeffs::new(&self.low_volume, step, self.rate);
+        }
     }
 
     /// Moves the filter chain towards `fx_target`. While audio is audible the old and new
     /// chains are crossfaded (a hard coefficient/gain switch is an audible click); while silent
     /// it switches at once. A target arriving during a crossfade is applied after it.
+    ///
+    /// `vol_max` makes a rising volume wait until the low-volume boost has been taken back. A
+    /// falling volume need not wait: it falls faster than the boost fades in.
     fn update_chain(&mut self) {
-        if self.fx_xfade_left > 0 || *self.fx.coeffs() == self.fx_target {
-            return;
+        let vol_max = self.fx_target.low_volume.max_volume;
+        if self.fx_xfade_left == 0 && *self.fx.coeffs() != self.fx_target {
+            if self.mode != Mode::Playing || self.env <= 0.0 || self.ch > XFADE_MAX_CHANNELS {
+                self.fx.set(self.fx_target);
+                // (not `min`: before the first callback the volume is NaN)
+                if self.vol > vol_max {
+                    self.vol = vol_max;
+                }
+            } else {
+                self.fx_old = self.fx;
+                self.fx.set(self.fx_target);
+                self.fx_xfade_left = self.fx_xfade_len;
+            }
         }
-        if self.mode != Mode::Playing || self.env <= 0.0 || self.ch > XFADE_MAX_CHANNELS {
-            self.fx.set(self.fx_target);
-            return;
+        self.vol_max = self.fx.coeffs().low_volume.max_volume;
+        if self.fx_xfade_left > 0 {
+            self.vol_max = self.vol_max.min(self.fx_old.coeffs().low_volume.max_volume);
         }
-        self.fx_old = self.fx;
-        self.fx.set(self.fx_target);
-        self.fx_xfade_left = self.fx_xfade_len;
     }
 
     fn set_track_params(&mut self, seq: u64, gain: f32, resampled: bool) {
@@ -1105,6 +1147,8 @@ impl Renderer {
             } else if self.env > target {
                 self.env = (self.env - self.env_step).max(target);
             }
+            // (changes when a chain crossfade ends)
+            let vol_target = vol_target.min(self.vol_max);
             if self.vol != vol_target {
                 let next = self.vol + (vol_target - self.vol) * self.vol_coef;
                 // Near the target the f32 increment rounds away (the smoother would stall a
@@ -1210,7 +1254,7 @@ impl Renderer {
         let muted = self.shared.muted.load(Ordering::Relaxed);
         let vol_target = if muted { 0.0 } else { self.shared.volume() };
         if self.vol.is_nan() {
-            self.vol = vol_target;
+            self.vol = vol_target.min(self.vol_max);
         }
 
         let mut k = 0usize;
@@ -1320,7 +1364,7 @@ impl Renderer {
                 self.tap_write(0.0);
             }
             // While silent, let the volume smoother settle on its target.
-            self.vol = vol_target;
+            self.vol = vol_target.min(self.vol_max);
         } else {
             out[frames * ch..].iter_mut().for_each(|s| *s = 0.0);
         }

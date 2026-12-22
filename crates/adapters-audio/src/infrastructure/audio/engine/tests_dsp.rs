@@ -793,7 +793,7 @@ fn cycles_sine(rate: u32, cycles: usize) -> Vec<i16> {
 }
 
 /// Random transport mixed with random DSP changes (normalization + late hints, parametric
-/// EQ, crossfeed, channel tools, auto headroom): output stays finite, in range and free of steps beyond the
+/// EQ, crossfeed, channel tools, low-volume compensation, auto headroom): output stays finite, in range and free of steps beyond the
 /// signal's own slope plus fade/ramp slopes.
 #[test]
 fn stress_transport_with_dsp_changes() {
@@ -928,6 +928,15 @@ fn stress_transport_with_dsp_changes() {
                 };
                 engine.set_channel_tools(t);
                 format!("{t:?}")
+            }
+            85..=88 => {
+                let c = LowVolumeCompensation {
+                    enabled: rng.range(0, 4) > 0,
+                    reference: rng.unit(),
+                    strength: rng.unit(),
+                };
+                engine.set_low_volume_compensation(c);
+                format!("{c:?}")
             }
             _ => "render".into(),
         };

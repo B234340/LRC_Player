@@ -1,11 +1,12 @@
 //! Small realtime-safe DSP building blocks: biquads (RBJ cookbook, plus a magnitude-matched
 //! peak for the graphic EQ) with f64 coefficients and state, the graphic EQ, the filter chain
-//! run by the renderer (graphic EQ -> parametric EQ -> crossfeed -> channel tools), the output
-//! clamp and helpers for dB/linear conversion. Everything here is `Copy`/allocation-free so it
-//! can be handed to the audio callback through a lock-free queue.
+//! run by the renderer (graphic EQ -> parametric EQ -> low-volume compensation -> crossfeed ->
+//! channel tools), the output clamp and helpers for dB/linear conversion. Everything here is
+//! `Copy`/allocation-free so it can be handed to the audio callback through a lock-free queue.
 
 use super::channel_tools::ChannelCoeffs;
 use super::crossfeed::{CrossfeedCoeffs, CrossfeedState};
+use super::low_volume::{LowVolumeCoeffs, LowVolumeState};
 use super::peq::{FilterKind, ParametricEq, PeqCoeffs, PeqSide, PeqState};
 
 /// Number of graphic-EQ bands.
@@ -413,13 +414,15 @@ pub(crate) fn hard_limit(x: f32) -> f32 {
 
 // ----- filter chain ---------------------------------------------------------------------------
 
-/// Everything the renderer's filter section needs (computed off the realtime thread):
-/// graphic EQ -> parametric EQ -> crossfeed -> channel tools, plus the auto-headroom (and trim)
-/// gain.
+/// Everything the renderer's filter section needs (computed off the realtime thread,
+/// except the low-volume compensation, which the renderer fits to the volume):
+/// graphic EQ -> parametric EQ -> low-volume compensation -> crossfeed -> channel tools, plus
+/// the auto-headroom (and trim) gain.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ChainCoeffs {
     pub(crate) eq: EqCoeffs,
     pub(crate) peq: PeqCoeffs,
+    pub(crate) low_volume: LowVolumeCoeffs,
     pub(crate) xfeed: CrossfeedCoeffs,
     pub(crate) channels: ChannelCoeffs,
     /// Linear auto-headroom gain times the comparison trim (<= 1; exactly 1.0 when neither
@@ -431,6 +434,7 @@ impl ChainCoeffs {
     pub(crate) const BYPASS: ChainCoeffs = ChainCoeffs {
         eq: EqCoeffs::BYPASS,
         peq: PeqCoeffs::BYPASS,
+        low_volume: LowVolumeCoeffs::BYPASS,
         xfeed: CrossfeedCoeffs::BYPASS,
         channels: ChannelCoeffs::BYPASS,
         headroom: 1.0,
@@ -438,7 +442,12 @@ impl ChainCoeffs {
 
     /// False => the whole section is an exact bypass.
     pub(crate) fn active(&self) -> bool {
-        self.eq.active || self.peq.active || self.xfeed.active || self.channels.active || self.headroom != 1.0
+        self.eq.active
+            || self.peq.active
+            || self.low_volume.active
+            || self.xfeed.active
+            || self.channels.active
+            || self.headroom != 1.0
     }
 }
 
@@ -454,6 +463,7 @@ pub(crate) struct ChainState {
     gain: [f32; 2],
     eq: EqState,
     peq: PeqState,
+    low: LowVolumeState,
     xf: CrossfeedState,
 }
 
@@ -465,6 +475,7 @@ impl ChainState {
             gain: [1.0; 2],
             eq: EqState::new(),
             peq: PeqState::new(),
+            low: LowVolumeState::new(),
             xf: CrossfeedState::new(),
         }
     }
@@ -475,6 +486,9 @@ impl ChainState {
     pub(crate) fn set(&mut self, c: ChainCoeffs) {
         self.eq.set(c.eq);
         self.peq.remap(&self.c.peq, &c.peq);
+        if !self.c.low_volume.active && c.low_volume.active {
+            self.low.reset();
+        }
         if !self.c.xfeed.active && c.xfeed.active {
             self.xf.reset();
         }
@@ -488,6 +502,7 @@ impl ChainState {
     pub(crate) fn clear_state(&mut self) {
         self.eq.reset();
         self.peq.reset();
+        self.low.reset();
         self.xf.reset();
     }
 
@@ -506,6 +521,7 @@ impl ChainState {
     pub(crate) fn process_frame(&mut self, frame: &mut [f32]) {
         let eq_on = self.c.eq.band_mask != 0;
         let peq_on = self.c.peq.has_filters();
+        let low_on = self.c.low_volume.active;
         self.c.channels.process_input(frame);
         for (ch, s) in frame.iter_mut().enumerate() {
             let g = self.gain[usize::from(ch == 1)];
@@ -515,6 +531,9 @@ impl ChainState {
             }
             if peq_on {
                 y = self.peq.process(&self.c.peq, ch, y);
+            }
+            if low_on {
+                y = self.low.process(&self.c.low_volume, ch, y);
             }
             // One rounding to f32 at the end. Without filters `y` is the input exactly and
             // `(x * g as f64) as f32 == x * g` (the f64 product of two f32 values is exact), so a
@@ -600,6 +619,9 @@ fn max_boost_db_from(
 /// of their preamps (`max_boost + eq_preamp + peq_preamp`), so EQ boosts do not drive the
 /// limiter. 0 when that sum is not positive (the preamps already leave enough room). With
 /// separate PEQ channels this is the worst case over both channels (one gain for all).
+///
+/// The low-volume compensation is left out on purpose: together with the volume it follows it
+/// never exceeds unity (see [`super::low_volume`]), so this headroom stays sufficient.
 pub(crate) fn auto_headroom_db(eq: &EqSettings, peq: &ParametricEq, sample_rate: u32) -> f32 {
     let eqc = EqCoeffs::from_settings(eq, sample_rate);
     let peqc = PeqCoeffs::from_settings(peq, sample_rate);
@@ -1292,8 +1314,8 @@ mod tests {
             eq: EqCoeffs::from_settings(&eq, fs),
             peq: PeqCoeffs::from_settings(&peq, fs),
             xfeed: CrossfeedCoeffs::new(&xf, fs, 2),
-            channels: ChannelCoeffs::BYPASS,
             headroom: db_to_linear(hr),
+            ..ChainCoeffs::BYPASS
         });
         let frames = fs as usize * 10;
         let mut buf: Vec<f32> = (0..frames * 2)
