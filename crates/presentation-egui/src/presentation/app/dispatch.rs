@@ -426,7 +426,14 @@ impl GuiApp {
                     self.dispatch(ctx, *then);
                 }
             }
-            UiAction::OverwriteEqPreset => self.overwrite_eq_preset(),
+            UiAction::OverwriteEqPreset => {
+                self.overwrite_eq_preset();
+            }
+            UiAction::OverwriteEqPresetThen(then) => {
+                if self.overwrite_eq_preset() {
+                    self.dispatch(ctx, *then);
+                }
+            }
             UiAction::RenameEqPreset { id, name } => self.rename_eq_preset(&id, &name),
             UiAction::DuplicateEqPreset(id) => self.duplicate_eq_preset(&id),
             UiAction::DeleteEqPreset(id) => self.delete_eq_preset(&id),

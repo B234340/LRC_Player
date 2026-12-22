@@ -225,13 +225,13 @@ impl GuiApp {
         })
     }
 
-    /// Stores the EQ in use in the active preset.
-    pub fn overwrite_eq_preset(&mut self) {
+    /// Stores the EQ in use in the active preset. Returns whether it is on disk.
+    pub fn overwrite_eq_preset(&mut self) -> bool {
         self.edit_eq_presets(|app, live| {
             app.eq_presets.library.overwrite_active(live)?;
             let name = app.eq_presets.library.active().map(|p| p.name.clone()).unwrap_or_default();
             Ok(Some(app.tr().f("toast.eq_preset_saved", &[&name])))
-        });
+        })
     }
 
     pub fn rename_eq_preset(&mut self, id: &str, name: &str) {
@@ -525,6 +525,14 @@ mod tests {
         assert!(last_toast(&app).contains("保存できませんでした"), "{}", last_toast(&app));
         assert_eq!((app.eq_preset_library(), &app.peq), (&before, &peq(1.0)));
         assert!(app.eq_unsaved());
+        // The same with a preset to overwrite.
+        app.eq_presets.library.presets[0].name = "Base".into();
+        app.eq_presets.library.apply(&before.presets[0].id).unwrap();
+        assert!(app.eq_preset_edited());
+        let then = Box::new(UiAction::RevertEqPreset);
+        app.dispatch(&ctx, UiAction::OverwriteEqPresetThen(then));
+        assert!(app.eq_preset_edited(), "the preset keeps its values");
+        assert_eq!(app.peq, peq(1.0), "not switched");
 
         app.ui.modal = Some(Modal::Eq(EqModal::SaveAs { name: "Speakers".into(), then: None }));
         device(&mut app, Some("DAC"));

@@ -17,7 +17,7 @@ use crate::presentation::ui::{
         settings::combo_width,
         settings_row,
     },
-    widgets::{dialog, dialog_error, dialog_text, dialog_text_field, DialogButton, DialogResult, DialogSpec},
+    widgets::{dialog, dialog_error, dialog_text, dialog_text_field, ButtonKind, DialogButton, DialogResult, DialogSpec},
     Icon, UiAction,
 };
 
@@ -157,12 +157,18 @@ impl GuiApp {
                 // Presets cannot be saved during a comparison.
                 let can_save = !revert && self.eq_compare.is_none();
                 let (title, confirm) = if revert { ("eq_preset.revert_title", "eq_preset.revert_ok") } else { ("eq_preset.replace_title", "eq_preset.replace_ok") };
-                let extra = can_save.then(|| DialogButton::secondary(None, tr.t("eq_preset.save_first")));
-                let spec = spec(tr.t(title), 440.0, DialogButton::primary(tr.t(confirm)), extra);
+                let save = if edited.is_some() { "eq_preset.overwrite_first" } else { "eq_preset.save_first" };
+                let extra = can_save.then(|| DialogButton::secondary(None, tr.t(save)));
+                // (it throws the unsaved EQ away)
+                let confirm = DialogButton { kind: ButtonKind::DangerSolid, icon: None, label: tr.t(confirm) };
+                let spec = spec(tr.t(title), 500.0, confirm, extra);
                 let result = dialog(ctx, &spec, |ui, _| {
                     match &edited {
                         Some(name) => dialog_text(ui, &tr.f("eq_preset.lose_edits", &[name])),
                         None => dialog_text(ui, tr.t("eq_preset.lose_unsaved")),
+                    }
+                    if let Some(name) = edited.as_ref().filter(|_| can_save) {
+                        dialog_text(ui, &tr.f("eq_preset.overwrite_first_note", &[name]));
                     }
                     if !can_save && !revert {
                         dialog_text(ui, tr.t("eq_preset.lose_in_compare"));
@@ -172,6 +178,10 @@ impl GuiApp {
                 match result {
                     DialogResult::Confirm => {
                         actions.push(*then);
+                        None
+                    }
+                    DialogResult::Extra if edited.is_some() => {
+                        actions.push(UiAction::OverwriteEqPresetThen(then));
                         None
                     }
                     DialogResult::Extra => match self.save_as_dialog(Some(then)) {
@@ -268,6 +278,17 @@ mod tests {
 
     fn key(key: egui::Key) -> egui::Event {
         egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }
+    }
+
+    /// Where this text is drawn.
+    fn find_text(ctx: &egui::Context, app: &mut GuiApp, text: &str) -> Option<egui::Pos2> {
+        frame(ctx, app, vec![]);
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0)));
+        let out = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| app.draw_shell(ui));
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect().center()),
+            _ => None,
+        })
     }
 
     fn eq_modal(app: &GuiApp) -> Option<&EqModal> {
@@ -375,7 +396,22 @@ mod tests {
         frame(&ctx, &mut app, vec![key(egui::Key::Enter)]);
         assert!(app.ui.modal.is_none());
         assert_eq!(app.peq, peq(6.0));
-        assert!(app.eq_preset_library().presets.iter().any(|p| p.name == "Edits"));
+        let edits = app.eq_preset_library().presets.iter().find(|p| p.name == "Edits").unwrap().id.clone();
+
+        // Edits of a preset are saved in it: no name is asked, no copy is made.
+        app.dispatch(&ctx, UiAction::ApplyEqPreset(one.clone()));
+        app.set_parametric_eq(peq(2.0));
+        let count = app.eq_preset_library().presets.len();
+        app.dispatch(&ctx, confirm(UiAction::ApplyEqPreset(edits.clone())));
+        assert!(eq_modal(&app).is_some());
+        let save = find_text(&ctx, &mut app, "上書き保存して切り替え").expect("the button");
+        let button = |pressed| egui::Event::PointerButton { pos: save, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(save), button(true)]);
+        frame(&ctx, &mut app, vec![button(false)]);
+        assert!(app.ui.modal.is_none());
+        assert_eq!((app.eq_preset_library().presets.len(), app.eq_preset_library().active_id()), (count, Some(edits.as_str())));
+        app.dispatch(&ctx, UiAction::ApplyEqPreset(one.clone()));
+        assert_eq!(app.peq, peq(2.0), "stored in the preset it came from");
 
         // Keeping a preset from a comparison loses the edits too; the EQ in use does not.
         app.set_parametric_eq(peq(5.0));

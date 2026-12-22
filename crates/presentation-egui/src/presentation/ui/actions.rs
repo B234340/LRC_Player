@@ -368,6 +368,8 @@ pub enum UiAction {
     SaveEqPresetThen { name: String, then: Box<UiAction> },
     /// Store the EQ in use in the active preset.
     OverwriteEqPreset,
+    /// `OverwriteEqPreset`, then this if it was saved.
+    OverwriteEqPresetThen(Box<UiAction>),
     RenameEqPreset { id: String, name: String },
     DuplicateEqPreset(String),
     DeleteEqPreset(String),
