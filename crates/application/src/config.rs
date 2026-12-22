@@ -112,6 +112,75 @@ pub enum CrossfeedLevelSetting {
     Strong,
 }
 
+/// Swapping of the left and right channel (`"off"` | `"after_eq"` | `"before_eq"`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelSwapSetting {
+    #[default]
+    Off,
+    /// After the EQs: for a reversed cable or wiring, so that each driver keeps its correction.
+    /// The one to offer first when swapping is turned on.
+    AfterEq,
+    /// Before the EQs: for a reversed recording or way of wearing.
+    BeforeEq,
+}
+
+/// Channel tools: swap, balance and polarity of the two front channels. Neutral by default.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ChannelToolsSetting {
+    pub swap: ChannelSwapSetting,
+    /// -1 (left only) ..= 1 (right only); 0 = centre. Only lowers the opposite side.
+    pub balance: f32,
+    pub invert_left: bool,
+    pub invert_right: bool,
+}
+
+impl ChannelToolsSetting {
+    /// Values from a hand-edited file brought into range.
+    pub fn sanitized(self) -> Self {
+        let balance = if self.balance.is_finite() { self.balance.clamp(-1.0, 1.0) } else { 0.0 };
+        Self { balance, ..self }
+    }
+}
+
+/// Range of [`VolumeCompensationSetting::reference_volume`]. Not down to 0: there is no
+/// distance to silence.
+pub const COMPENSATION_REFERENCE_RANGE: std::ops::RangeInclusive<f32> = 0.1..=1.0;
+
+/// Low-volume compensation: a bass and a treble boost that grows with how far the volume is
+/// below `reference_volume`. Off by default.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct VolumeCompensationSetting {
+    pub enabled: bool,
+    /// Volume at and above which nothing is added: a slider position like `StateDto::volume`
+    /// (1 = 100 %), not a linear gain (see `volume_to_linear`).
+    pub reference_volume: f32,
+    /// 0 (nothing) ..= 1 (full).
+    pub strength: f32,
+}
+
+impl Default for VolumeCompensationSetting {
+    fn default() -> Self {
+        Self { enabled: false, reference_volume: 1.0, strength: 0.5 }
+    }
+}
+
+impl VolumeCompensationSetting {
+    /// Values from a hand-edited file brought into range.
+    pub fn sanitized(self) -> Self {
+        let d = Self::default();
+        let reference = if self.reference_volume.is_finite() { self.reference_volume } else { d.reference_volume };
+        let strength = if self.strength.is_finite() { self.strength } else { d.strength };
+        Self {
+            reference_volume: reference.clamp(*COMPENSATION_REFERENCE_RANGE.start(), *COMPENSATION_REFERENCE_RANGE.end()),
+            strength: strength.clamp(0.0, 1.0),
+            ..self
+        }
+    }
+}
+
 /// Dither policy for integer output (`"auto"` | `"off"`).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -340,6 +409,12 @@ pub struct Config {
     pub crossfeed_enabled: bool,
     #[serde(default)]
     pub crossfeed_level: CrossfeedLevelSetting,
+    /// Swap, balance and polarity of the channels (stereo output only).
+    #[serde(default)]
+    pub channel_tools: ChannelToolsSetting,
+    /// Bass and treble boost at low volume.
+    #[serde(default)]
+    pub volume_compensation: VolumeCompensationSetting,
     /// Lower the level by the EQs' largest boost so boosts do not clip.
     #[serde(default = "default_true")]
     pub auto_headroom: bool,
@@ -457,6 +532,8 @@ impl Default for Config {
             prevent_clipping: true,
             crossfeed_enabled: false,
             crossfeed_level: CrossfeedLevelSetting::default(),
+            channel_tools: ChannelToolsSetting::default(),
+            volume_compensation: VolumeCompensationSetting::default(),
             auto_headroom: true,
             dither: DitherSetting::default(),
             exclusive_mode: false,
@@ -506,8 +583,12 @@ impl Config {
     /// moved aside (see `lrc_player_shared::recovery`) rather than left to be overwritten.
     pub(crate) fn load_from(path: &std::path::Path) -> Self {
         let Ok(s) = fs::read_to_string(path) else { return Default::default() };
-        match serde_json::from_str(&s) {
-            Ok(cfg) => cfg,
+        match serde_json::from_str::<Self>(&s) {
+            Ok(mut cfg) => {
+                cfg.channel_tools = cfg.channel_tools.sanitized();
+                cfg.volume_compensation = cfg.volume_compensation.sanitized();
+                cfg
+            }
             Err(err) => {
                 lrc_player_shared::recovery::quarantine(path, &err.to_string());
                 Default::default()
@@ -689,6 +770,54 @@ mod tests {
             let v: CrossfeedLevelSetting = serde_json::from_str(&format!("\"{text}\"")).unwrap();
             assert_eq!(v, level);
         }
+    }
+
+    #[test]
+    fn channel_tools_and_compensation_default_to_neutral_and_round_trip() {
+        let old: Config = serde_json::from_str(r#"{"resampler_taps": 32, "preferred_output_device": null}"#).unwrap();
+        assert_eq!(old.channel_tools, ChannelToolsSetting { swap: ChannelSwapSetting::Off, balance: 0.0, invert_left: false, invert_right: false });
+        assert!(!old.volume_compensation.enabled, "opt-in");
+        assert_eq!(old.volume_compensation.reference_volume, 1.0);
+        let cfg = Config {
+            channel_tools: ChannelToolsSetting { swap: ChannelSwapSetting::AfterEq, balance: -0.25, invert_left: true, invert_right: false },
+            volume_compensation: VolumeCompensationSetting { enabled: true, reference_volume: 0.8, strength: 0.75 },
+            ..Config::default()
+        };
+        let json = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(json["channel_tools"]["swap"], "after_eq");
+        let back: Config = serde_json::from_value(json).unwrap();
+        assert_eq!(back.channel_tools, cfg.channel_tools);
+        assert_eq!(back.volume_compensation, cfg.volume_compensation);
+        // Values in range pass unchanged.
+        assert_eq!(cfg.channel_tools.sanitized(), cfg.channel_tools);
+        assert_eq!(cfg.volume_compensation.sanitized(), cfg.volume_compensation);
+        let swap: ChannelSwapSetting = serde_json::from_str("\"before_eq\"").unwrap();
+        assert_eq!(swap, ChannelSwapSetting::BeforeEq);
+    }
+
+    #[test]
+    fn hand_edited_channel_and_compensation_values_are_brought_into_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let load = |tools: &str, comp: &str| {
+            let text = format!(
+                r#"{{"resampler_taps": 32, "preferred_output_device": null, "channel_tools": {tools}, "volume_compensation": {comp}}}"#
+            );
+            std::fs::write(&path, text).unwrap();
+            let cfg = Config::load_from(&path);
+            assert!(path.exists(), "still a readable file");
+            (cfg.channel_tools, cfg.volume_compensation)
+        };
+        // Missing fields take their defaults.
+        let (tools, comp) = load(r#"{"balance": 7}"#, r#"{"enabled": true, "reference_volume": 0, "strength": -3}"#);
+        assert_eq!(tools, ChannelToolsSetting { balance: 1.0, ..Default::default() });
+        assert_eq!(comp, VolumeCompensationSetting { enabled: true, reference_volume: 0.1, strength: 0.0 });
+        // Too large for f32: infinite.
+        let (tools, comp) = load(r#"{"balance": -1e300, "invert_right": true}"#, r#"{"reference_volume": 1e300, "strength": 50}"#);
+        assert_eq!(tools, ChannelToolsSetting { balance: 0.0, invert_right: true, ..Default::default() });
+        assert_eq!(comp, VolumeCompensationSetting { enabled: false, reference_volume: 1.0, strength: 1.0 });
+        let nan = VolumeCompensationSetting { enabled: true, reference_volume: f32::NAN, strength: f32::NAN }.sanitized();
+        assert_eq!(nan, VolumeCompensationSetting { enabled: true, ..Default::default() });
     }
 
     #[test]
