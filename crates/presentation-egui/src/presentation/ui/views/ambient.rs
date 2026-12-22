@@ -295,8 +295,8 @@ fn places(size: Vec2, clock: bool, lyrics: bool) -> Places {
     }
     let top = inner.top() + if clock { CLOCK_STACK_H } else { 0.0 };
     let room = inner.bottom() - top;
-    // The cover with its title takes a little less than half of the screen (cover 420 at 800×1280).
-    let art = if lyrics { (size.y * 0.446 - below).min(room - below - INFO_GAP - LYRICS_MIN) } else { room - below };
+    // The cover with its title takes a little less than half of the screen (cover 400 at 800×1280).
+    let art = if lyrics { (size.y * 0.43 - below).min(room - below - INFO_GAP - LYRICS_MIN) } else { room - below };
     let art = art.min(inner.width() * 0.9).max(80.0);
     let start = if lyrics { top } else { top + ((room - art - below) / 2.0).max(0.0) };
     let (art, info) = block(start, inner.center().x, art);
@@ -628,7 +628,7 @@ mod tests {
         // Upright: the clock stays at the top, then the lyrics, the title still under the cover.
         let size = vec2(860.0, 1376.0);
         let (p, m) = (places(size, true, true), places(size, true, true).exchanged(size));
-        assert!(((p.info.bottom() - p.art.top()) / size.y - 0.446).abs() < 0.01, "a little less than half");
+        assert!(((p.info.bottom() - p.art.top()) / size.y - 0.43).abs() < 0.01, "a little less than half");
         assert!(p.clock.unwrap().bottom() <= p.art.top() && p.info.bottom() < p.lyrics.unwrap().top());
         assert!(m.clock == p.clock && m.clock.unwrap().bottom() <= m.lyrics.unwrap().top() + 0.5);
         assert!(m.lyrics.unwrap().bottom() < m.art.top() && m.art.bottom() < m.info.top());
