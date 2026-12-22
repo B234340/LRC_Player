@@ -2722,6 +2722,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "criterion",
+ "encoding_rs",
  "lrc_player_shared",
  "rusqlite",
  "serde",
@@ -2752,6 +2753,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "hex",
+ "icu_normalizer",
  "image 0.24.9",
  "lrc_player_adapters_artwork",
  "lrc_player_adapters_audio",

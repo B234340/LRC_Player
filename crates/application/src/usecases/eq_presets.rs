@@ -41,7 +41,7 @@ pub fn clean_preset_name(name: &str) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-fn truncated(s: &str, chars: usize) -> String {
+pub(crate) fn truncated(s: &str, chars: usize) -> String {
     s.chars().take(chars).collect::<String>().trim_end().to_string()
 }
 
@@ -49,7 +49,12 @@ fn truncated(s: &str, chars: usize) -> String {
 /// Upper and lower case count as the same name.
 fn unique_name<'a>(name: &str, taken: impl Iterator<Item = &'a EqPreset>) -> String {
     let taken: HashSet<String> = taken.map(|p| p.name.to_lowercase()).collect();
-    if !taken.contains(&name.to_lowercase()) {
+    numbered_name(name, EQ_PRESET_NAME_MAX_CHARS, |name| taken.contains(&name.to_lowercase()))
+}
+
+/// `name` if it is free, else with the first free number, at most `max_chars` long.
+pub(crate) fn numbered_name(name: &str, max_chars: usize, taken: impl Fn(&str) -> bool) -> String {
+    if !taken(name) {
         return name.to_string();
     }
     // "Name (2)" counts on as "Name (3)", not "Name (2) (2)".
@@ -61,9 +66,9 @@ fn unique_name<'a>(name: &str, taken: impl Iterator<Item = &'a EqPreset>) -> Str
     (2..)
         .map(|n| {
             let suffix = format!(" ({n})");
-            truncated(base, EQ_PRESET_NAME_MAX_CHARS - suffix.len()) + &suffix
+            truncated(base, max_chars - suffix.len()) + &suffix
         })
-        .find(|candidate| !taken.contains(&candidate.to_lowercase()))
+        .find(|candidate| !taken(candidate))
         .expect("some number is free")
 }
 

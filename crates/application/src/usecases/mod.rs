@@ -2,6 +2,7 @@ pub mod build_app_vm;
 pub mod device_eq;
 pub mod eq_presets;
 pub mod play_track;
+pub mod playlist_files;
 pub mod scan_library;
 
 pub mod add_to_playlist;

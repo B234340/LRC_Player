@@ -15,6 +15,9 @@ image = "0.24"
 rusqlite = "0.29"
 blake3 = "1.4"
 tracing = "0.1"
+# Unicode normalisation of file names (`usecases::playlist_files`); already in the tree through
+# eframe (url -> idna).
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 
 lrc_player_domain = { path = "../domain" }
 lrc_player_ports = { path = "../ports" }

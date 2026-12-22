@@ -8,6 +8,7 @@ use crate::dto::{EqPresetLibrary, PlaylistDto, StateDto};
 pub use lrc_player_adapters_persistence::persistence::{
     JsonStore, MetaCache, SharedMetaCache, SqliteStore, TrackMetadataRow, VersionedLoad, DEFAULT_STATE_SAVE_DEBOUNCE,
 };
+pub use lrc_player_adapters_persistence::persistence::m3u;
 pub type PlaylistsFile = lrc_player_adapters_persistence::persistence::PlaylistsFile<PlaylistDto>;
 pub type StateFile = lrc_player_adapters_persistence::persistence::StateFile<StateDto>;
 /// `data/eq_presets.json`; opened with `repositories::open_eq_presets`.
