@@ -237,6 +237,8 @@ const INFO_GAP: f32 = 20.0;
 const CLOCK_H: f32 = 144.0;
 /// The same in the upright layout, date below.
 const CLOCK_STACK_H: f32 = 206.0;
+/// Height the lyrics keep below the cover on screens that are hardly upright.
+const LYRICS_MIN: f32 = 180.0;
 /// Left padding of the lines in the lyrics view, so the clock starts where they do.
 const LYRICS_PAD: f32 = 20.0;
 
@@ -293,7 +295,9 @@ fn places(size: Vec2, clock: bool, lyrics: bool) -> Places {
     }
     let top = inner.top() + if clock { CLOCK_STACK_H } else { 0.0 };
     let room = inner.bottom() - top;
-    let art = if lyrics { (room * 0.36).min(inner.width() * 0.6) } else { (room - below).min(inner.width() * 0.8) }.max(80.0);
+    // As beside each other: the cover with its title takes about half of the screen.
+    let art = if lyrics { (size.y * 0.5 - below).min(room - below - INFO_GAP - LYRICS_MIN) } else { room - below };
+    let art = art.min(inner.width() * 0.9).max(80.0);
     let start = if lyrics { top } else { top + ((room - art - below) / 2.0).max(0.0) };
     let (art, info) = block(start, inner.center().x, art);
     Places {
@@ -596,7 +600,7 @@ mod tests {
 
     #[test]
     fn the_parts_fit_every_screen() {
-        for size in [[1280.0, 800.0], [1920.0, 1080.0], [3440.0, 1440.0], [1024.0, 768.0], [800.0, 1280.0], [1080.0, 1920.0], [640.0, 480.0]] {
+        for size in [[1280.0, 800.0], [1920.0, 1080.0], [3440.0, 1440.0], [1024.0, 768.0], [800.0, 1280.0], [1080.0, 1920.0], [1000.0, 1010.0], [640.0, 480.0]] {
             let full = Rect::from_min_size(egui::Pos2::ZERO, size.into());
             let size = full.size() / unit(full);
             let screen = Rect::from_min_size(egui::Pos2::ZERO, size).shrink2(SHIFT_MAX);
@@ -608,7 +612,7 @@ mod tests {
                         assert!(a.is_positive() && screen.expand(0.5).contains_rect(*a), "{size:?} {p:?}");
                         assert!(parts[i + 1..].iter().all(|b| !a.shrink(0.5).intersects(*b)), "{size:?} {p:?}");
                     }
-                    assert!(p.lyrics.is_none_or(|l| l.height() > 220.0 && l.width() > 380.0), "{size:?} {p:?}");
+                    assert!(p.lyrics.is_none_or(|l| l.height() > 170.0 && l.width() > 380.0), "{size:?} {p:?}");
                 }
             }
         }
@@ -624,6 +628,7 @@ mod tests {
         // Upright: the clock stays at the top, then the lyrics, the title still under the cover.
         let size = vec2(860.0, 1376.0);
         let (p, m) = (places(size, true, true), places(size, true, true).exchanged(size));
+        assert!(((p.info.bottom() - p.art.top()) / size.y - 0.5).abs() < 0.01, "the cover with its title takes half");
         assert!(p.clock.unwrap().bottom() <= p.art.top() && p.info.bottom() < p.lyrics.unwrap().top());
         assert!(m.clock == p.clock && m.clock.unwrap().bottom() <= m.lyrics.unwrap().top() + 0.5);
         assert!(m.lyrics.unwrap().bottom() < m.art.top() && m.art.bottom() < m.info.top());
