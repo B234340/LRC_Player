@@ -138,6 +138,10 @@ fn slot_button(ui: &mut Ui, slot: EqCompareSlot, name: Option<&str>, playing: bo
     }
 }
 
+/// Below this width the popover needs more lines: the hint on hiding the comparison stands above
+/// its button, and in a low window the response gives way to the results.
+pub const NARROW_COMPARE: f32 = 440.0;
+
 /// The running comparison: response of the side that is heard, A / B, and below the loudness
 /// match, results and "use this" (open) or the answers (blind).
 pub fn compare_view(ui: &mut Ui, s: &EqCompareStatus, curve: Option<&EqCurve>, max_height: f32, tr: Tr) -> Vec<UiAction> {
@@ -147,16 +151,19 @@ pub fn compare_view(ui: &mut Ui, s: &EqCompareStatus, curve: Option<&EqCurve>, m
     ui.label(theme::title(ui, &title).color(pal.text));
     ui.add_space(8.0);
     let graph_h = if max_height < 470.0 { 76.0 } else { 112.0 };
+    let no_graph = s.results.is_some() && max_height < 470.0 && ui.available_width() < NARROW_COMPARE;
     if s.blind() {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), graph_h), Sense::hover());
         ui.painter().rect_filled(rect, theme::radius::MD, pal.input_bg);
         ui.painter().rect_stroke(rect, theme::radius::MD, Stroke::new(1.0, pal.border), egui::StrokeKind::Inside);
         let g = ui.painter().layout(tr.t("eq_compare.hidden").to_owned(), egui::FontId::proportional(theme::size::BODY), pal.text_muted, rect.width() - 24.0);
         ui.painter().galley(rect.center() - g.size() / 2.0, g, pal.text_muted);
-    } else {
+    } else if !no_graph {
         response_graph(ui, curve, graph_h, tr);
     }
-    ui.add_space(10.0);
+    if !no_graph {
+        ui.add_space(10.0);
+    }
 
     // A / B
     let gap = 10.0;

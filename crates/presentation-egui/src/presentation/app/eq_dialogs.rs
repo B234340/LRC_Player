@@ -429,4 +429,31 @@ mod tests {
         assert!(app.ui.modal.is_none() && app.eq_compare.is_none());
         assert_eq!(app.peq, peq(5.0));
     }
+
+    /// While a comparison runs, closing the popover only hides it, and the button says so.
+    #[test]
+    fn hiding_a_comparison_says_that_it_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx, dir.path(), false);
+        app.set_parametric_eq(peq(3.0));
+        app.ui.eq_open = true;
+        let (close, hide) = (Tr::JA.t("dialog.close"), Tr::JA.t("eq_compare.hide"));
+        assert!(find_text(&ctx, &mut app, close).is_some() && find_text(&ctx, &mut app, hide).is_none());
+        for blind in [false, true] {
+            app.ui.eq_open = true;
+            app.dispatch(&ctx, UiAction::StartEqCompare { a: EqCompareSource::Current, b: EqCompareSource::Off, blind });
+            app.ui.toasts = Default::default(); // the one on the end would lie over the button
+            assert!(find_text(&ctx, &mut app, close).is_none());
+            let pos = find_text(&ctx, &mut app, hide).expect("the button");
+            assert!(find_text(&ctx, &mut app, Tr::JA.t("eq_compare.end")).is_some());
+            for pressed in [true, false] {
+                let button = egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                frame(&ctx, &mut app, vec![egui::Event::PointerMoved(pos), button]);
+            }
+            assert!(!app.ui.eq_open, "blind {blind}, {pos}");
+            assert!(app.eq_compare.is_some(), "the comparison goes on");
+            app.dispatch(&ctx, UiAction::EndEqCompare);
+        }
+    }
 }

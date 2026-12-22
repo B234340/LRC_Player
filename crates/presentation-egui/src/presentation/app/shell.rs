@@ -19,7 +19,7 @@ use crate::presentation::ui::{
     shortcuts,
     theme::{self, metrics},
     views::{
-        eq_auto::AutoEqView, eq_compare::{compare_setup, compare_view}, eq_graph::OverlayInput, eq_panel, eq_presets::device_eq_control, lyrics_view, quality_badge, queue_panel, signal_path_view, EqCurve,
+        eq_auto::AutoEqView, eq_compare::{compare_setup, compare_view, NARROW_COMPARE}, eq_graph::OverlayInput, eq_panel, eq_presets::device_eq_control, lyrics_view, quality_badge, queue_panel, signal_path_view, EqCurve,
         EqPanelProps, LyricsProps, QueueItem,
         QueueProps, TrackRow,
     },
@@ -492,14 +492,29 @@ impl GuiApp {
                         actions.extend(eq_panel(ui, &props));
                     }
                     ui.add_space(6.0);
+                    // Closing the popover does not end a running comparison: say so, and how to.
+                    // The hint stands beside the button, or above it when there is little room.
+                    let comparing = compare.is_some();
+                    let hint_beside = ui.available_width() >= NARROW_COMPARE;
+                    let hide_hint = |ui: &mut egui::Ui| ui.add(egui::Label::new(theme::caption(ui, tr.t("eq_compare.hide_hint"))).wrap());
+                    if comparing && !hint_beside {
+                        eq_panel::padded(ui, hide_hint);
+                    }
+                    let close_label = tr.t(if comparing { "eq_compare.hide" } else { "dialog.close" });
                     // A fixed-height row: a bare right-to-left layout would take (and center
                     // in) all the height left in the area.
                     let row = vec2(ui.available_width(), 32.0);
                     ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         // Same 8 px inset as the EQ panel's own content.
                         ui.add_space(8.0);
-                        if button(ui, ButtonKind::Ghost, None, tr.t("dialog.close")).clicked() {
+                        if button(ui, ButtonKind::Ghost, None, close_label).clicked() {
                             close = true;
+                        }
+                        if comparing && hint_beside {
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add_space(8.0);
+                                hide_hint(ui);
+                            });
                         }
                         // What the output in use does to the EQ (the editors only).
                         let device = self.active_output_device.as_deref().filter(|_| compare.is_none() && self.ui.eq_compare_setup.is_none());
