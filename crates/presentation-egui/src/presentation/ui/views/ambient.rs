@@ -3,7 +3,8 @@
 //! behind) with a clock. Drawn by the app itself (`app/ambient.rs`) and by the screen saver.
 //!
 //! Against burn-in everything is dimmed (`brightness`) and moves a little every minute
-//! ([`burn_in_shift`]); the background can be black. The pointer and the controls show only for
+//! ([`burn_in_shift`]), cover and lyrics change sides with every track, and the background can
+//! be black. The pointer and the controls show only for
 //! a moment after the mouse moved.
 //!
 //! The view is pure: it fills `ui.max_rect()` and returns [`AmbientAction`]s.
@@ -30,6 +31,8 @@ pub struct AmbientProps<'a> {
     /// Any count that goes up every minute (moves the picture).
     pub minute: u64,
     pub has_track: bool,
+    /// Goes up with every track: cover and lyrics change sides.
+    pub track_no: u64,
     pub title: &'a str,
     pub artist: &'a str,
     pub album: &'a str,
@@ -76,6 +79,8 @@ pub struct AmbientViewState {
     /// The controls stay until then (egui time).
     controls_until: Option<f64>,
     lyrics: LyricsViewState,
+    /// The track on screen, and since when (egui time).
+    track: Option<(u64, f64)>,
     /// Side of the cover in the last frame (physical pixels).
     pub wanted_art_px: f32,
 }
@@ -88,6 +93,8 @@ impl AmbientViewState {
     }
 }
 
+/// Fade-in of the next track on the other side.
+const TRACK_FADE_S: f64 = 0.8;
 /// How long the controls stay after the pointer moved.
 const CONTROLS_S: f64 = 3.0;
 /// Farthest the picture moves from its place, in units of the layout.
@@ -148,6 +155,14 @@ struct Places {
     lyrics: Option<Rect>,
     /// Cover and lyrics side by side.
     wide: bool,
+}
+
+impl Places {
+    /// Left and right exchanged.
+    fn mirrored(self, width: f32) -> Self {
+        let m = |r: Rect| Rect::from_min_max(pos2(width - r.right(), r.top()), pos2(width - r.left(), r.bottom()));
+        Self { art: m(self.art), info: m(self.info), clock: self.clock.map(m), lyrics: self.lyrics.map(m), wide: self.wide }
+    }
 }
 
 fn places(size: Vec2, clock: bool, lyrics: bool) -> Places {
@@ -228,7 +243,22 @@ pub fn ambient_view(ui: &mut Ui, props: &AmbientProps<'_>, state: &mut AmbientVi
             paint_backdrop(&behind, full, props.backdrop, props.seed, 0);
         }
         let lyrics = props.lyrics.filter(|l| !l.lines.is_empty());
-        let p = places(full.size() / u, props.clock.is_some(), lyrics.is_some());
+        let mut p = places(full.size() / u, props.clock.is_some(), lyrics.is_some());
+        if props.track_no % 2 == 1 {
+            p = p.mirrored(full.width() / u);
+        }
+        let since = match state.track {
+            Some((no, since)) if no == props.track_no => since,
+            Some(_) => now,
+            // (no fade when it opens)
+            None => now - TRACK_FADE_S,
+        };
+        state.track = Some((props.track_no, since));
+        let fade = ((now - since) / TRACK_FADE_S).clamp(0.0, 1.0) as f32;
+        if fade < 1.0 {
+            content.multiply_opacity(fade);
+            ui.ctx().request_repaint();
+        }
         let art = place(p.art);
         state.wanted_art_px = art.width() * ui.ctx().pixels_per_point();
         paint_shadow(content.painter(), art, (14.0 * u) as u8, (36.0 * u).min(120.0) as u8, 140);
@@ -371,16 +401,28 @@ mod tests {
             let size = full.size() / unit(full);
             let screen = Rect::from_min_size(egui::Pos2::ZERO, size).shrink2(SHIFT_MAX);
             for (clock, lyrics) in [(true, true), (true, false), (false, true), (false, false)] {
-                let p = places(size, clock, lyrics);
-                assert_eq!((p.clock.is_some(), p.lyrics.is_some()), (clock, lyrics));
-                let parts: Vec<Rect> = [Some(p.art), Some(p.info), p.clock, p.lyrics].into_iter().flatten().collect();
-                for (i, a) in parts.iter().enumerate() {
-                    assert!(a.is_positive() && screen.expand(0.5).contains_rect(*a), "{size:?} {p:?}");
-                    assert!(parts[i + 1..].iter().all(|b| !a.shrink(0.5).intersects(*b)), "{size:?} {p:?}");
+                for p in [places(size, clock, lyrics), places(size, clock, lyrics).mirrored(size.x)] {
+                    assert_eq!((p.clock.is_some(), p.lyrics.is_some()), (clock, lyrics));
+                    let parts: Vec<Rect> = [Some(p.art), Some(p.info), p.clock, p.lyrics].into_iter().flatten().collect();
+                    for (i, a) in parts.iter().enumerate() {
+                        assert!(a.is_positive() && screen.expand(0.5).contains_rect(*a), "{size:?} {p:?}");
+                        assert!(parts[i + 1..].iter().all(|b| !a.shrink(0.5).intersects(*b)), "{size:?} {p:?}");
+                    }
+                    assert!(p.lyrics.is_none_or(|l| l.height() > 220.0 && l.width() > 380.0), "{size:?} {p:?}");
                 }
-                assert!(p.lyrics.is_none_or(|l| l.height() > 220.0 && l.width() > 380.0), "{size:?} {p:?}");
             }
         }
+    }
+
+    #[test]
+    fn mirrored_parts_change_sides() {
+        let size = vec2(1280.0, 800.0);
+        let p = places(size, true, true);
+        let m = p.mirrored(size.x);
+        assert!(p.art.right() < p.lyrics.unwrap().left() && m.art.left() > m.lyrics.unwrap().right());
+        assert!((m.art.size() - p.art.size()).length() < 0.01 && m.art.top() == p.art.top());
+        let (a, b) = (m.mirrored(size.x).art, p.art);
+        assert!((a.min - b.min).length() < 0.01);
     }
 
     #[test]

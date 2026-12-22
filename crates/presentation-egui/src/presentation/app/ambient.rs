@@ -37,6 +37,8 @@ pub(crate) struct Ambient {
     /// The sleep timer has paused the music: the display may turn off.
     asleep: bool,
     pub(crate) awake: KeepAwake,
+    /// Track last seen, and how many there have been.
+    track: (String, u64),
     /// "Instrumental" of the lyrics with this revision.
     instrumental: Option<(u64, bool)>,
 }
@@ -51,6 +53,7 @@ impl Ambient {
             left_at: None,
             asleep: false,
             awake: KeepAwake::new(system),
+            track: Default::default(),
             instrumental: None,
         }
     }
@@ -118,6 +121,17 @@ impl GuiApp {
         ctx.request_repaint();
     }
 
+    /// How many tracks have played (also while the mode is off, for the screen saver).
+    pub(crate) fn track_no(&mut self) -> u64 {
+        let (path, count) = &mut self.ui.ambient.track;
+        if !self.play_path.is_empty() && *path != self.play_path {
+            // (the first one keeps the usual sides)
+            *count += u64::from(!path.is_empty());
+            path.clone_from(&self.play_path);
+        }
+        *count
+    }
+
     /// Takes the place of the shell while the mode is on.
     pub(crate) fn ambient_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
@@ -134,6 +148,7 @@ impl GuiApp {
         let left = self.ui.ambient.reached_fullscreen && fullscreen == Some(false);
 
         self.refresh_ambient_lyrics();
+        let track_no = self.track_no();
         let settings = self.config.ambient.sanitized();
         let has_track = !self.play_path.is_empty();
         let (title, artist) = (self.current_title(), self.play_artist.clone().unwrap_or_default());
@@ -159,6 +174,7 @@ impl GuiApp {
             clock: settings.show_clock.then(LocalTime::now).flatten(),
             minute: minute_count(),
             has_track,
+            track_no,
             title: &title,
             artist: &artist,
             album: &album,

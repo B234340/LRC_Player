@@ -117,6 +117,7 @@ impl GuiApp {
             self.saver_feed.lyrics = Some((key, id));
         }
         let now = NowPlaying {
+            track_no: self.track_no(),
             title: self.current_title(),
             artist: self.play_artist.clone().unwrap_or_default(),
             album: self.play_album.clone().unwrap_or_default(),

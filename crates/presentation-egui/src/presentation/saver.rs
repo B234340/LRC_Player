@@ -209,6 +209,7 @@ impl SaverApp {
             clock: clock.filter(|_| settings.show_clock),
             minute: minute_count(),
             has_track,
+            track_no: now.track_no,
             title: &now.title,
             artist: &now.artist,
             album: &now.album,

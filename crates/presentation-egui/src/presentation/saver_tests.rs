@@ -93,6 +93,8 @@ fn saver_screens() {
     let timeline = LyricsTimeline::parse("[00:01.00]灯りが揺れる\n[00:05.00]静かな窓の向こうで\n[00:09.00]朝を待っている\n");
     file::write_lyrics(dir.path(), &file::Lyrics { id: 3, timeline }).unwrap();
     let now = NowPlaying { title: "窓辺の灯り".into(), artist: "架空の楽団".into(), album: "夜明け前".into(), cover: Some(cover), duration_ms: 200_000, position_ms: 6_000, speed: 1.0, lyrics: Some(3), ..Default::default() };
+    // The second track: sides exchanged.
+    let now = NowPlaying { track_no: 1, ..now };
     // One display; the primary one to the right of a smaller one.
     for (name, size, area) in [
         ("saver_one", vec2(1920.0, 1080.0), None),

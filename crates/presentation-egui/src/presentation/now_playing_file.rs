@@ -23,6 +23,9 @@ const LYRICS_FILE: &str = "now_playing_lyrics.json";
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NowPlaying {
+    /// Goes up with every track.
+    #[serde(default)]
+    pub track_no: u64,
     pub title: String,
     pub artist: String,
     pub album: String,

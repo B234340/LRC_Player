@@ -151,3 +151,14 @@ fn frame_rate() {
     t.app.config.ambient.show_lyrics = false;
     assert!(t.app.ambient_tick().is_some_and(|d| d > Duration::from_millis(305) || d <= minute));
 }
+
+/// Every new track changes the sides, a pause or the same track again does not.
+#[test]
+fn tracks_are_counted_for_the_sides() {
+    let mut t = T::new();
+    let mut play = |path: &str| {
+        t.app.play_path = path.into();
+        t.app.track_no()
+    };
+    assert_eq!([play(""), play("a"), play("a"), play("b"), play(""), play("b"), play("a")], [0, 0, 0, 1, 1, 1, 2]);
+}

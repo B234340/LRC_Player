@@ -64,6 +64,7 @@ fn the_screen_saver_hears_about_track_lyrics_and_the_end() {
     app.play_path = "/music/b.flac".into();
     app.sync_saver_feed();
     wait(data, "next track", |n| n.is_some());
+    assert_eq!(read(data).unwrap().track_no, 1, "the other side");
     app.saver_feed = SaverFeed::off();
     assert_eq!(std::fs::read_dir(data).unwrap().count(), 0, "nothing is left at the end");
 }
