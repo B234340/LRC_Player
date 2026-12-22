@@ -1,6 +1,6 @@
 //! Parametric EQ: user-defined RBJ-cookbook biquads (peak, shelves, low/high-pass), up to
-//! [`PEQ_MAX_FILTERS`], with its own preamp; plus a parser for the Equalizer APO / AutoEq
-//! `ParametricEQ.txt` format. Runs after (in series with) the 10-band graphic EQ.
+//! [`PEQ_MAX_FILTERS`], with its own preamp; plus a parser and a writer for the Equalizer
+//! APO / AutoEq `ParametricEQ.txt` format. Runs after (in series with) the 10-band graphic EQ.
 //!
 //! **Channels.** In [`PeqChannelMode::Linked`] (the default) one filter set and preamp apply to
 //! every output channel. In [`PeqChannelMode::Separate`] the main `preamp_db`/`filters` are the
@@ -374,7 +374,47 @@ impl PeqState {
     }
 }
 
-// ----- AutoEq / Equalizer APO parser -------------------------------------------------------
+// ----- AutoEq / Equalizer APO parser and writer --------------------------------------------
+
+/// Result of [`parse_apo`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ApoImport {
+    /// The settings that apply to the left and right channels (`enabled`).
+    pub eq: ParametricEq,
+    /// Lines whose content was not (or not fully) taken over: other channels, unsupported
+    /// filter types and unsupported commands. `OFF` filters, comments and free text do not
+    /// count.
+    pub skipped: usize,
+}
+
+/// Equalizer APO commands that change the sound (or select what does) but have no counterpart
+/// here. Anything else that is not recognised is free text (REW writes such header lines).
+const APO_UNSUPPORTED_COMMANDS: [&str; 13] = [
+    "graphiceq",
+    "convolution",
+    "copy",
+    "include",
+    "delay",
+    "device",
+    "stage",
+    "if",
+    "elseif",
+    "else",
+    "eval",
+    "loudnesscorrection",
+    "vstplugin",
+];
+
+/// Parses the Equalizer APO / AutoEq `ParametricEQ.txt` format; see [`parse_apo`], which also
+/// tells how much of the text was skipped. Unlike it, this fails when there is no active
+/// filter, even if there is a preamp.
+pub fn parse_autoeq(text: &str) -> Result<ParametricEq> {
+    let ApoImport { eq, skipped } = parse_apo(text)?;
+    if eq.filters.is_empty() && eq.right.filters.is_empty() {
+        return Err(no_filters_error(skipped));
+    }
+    Ok(eq)
+}
 
 /// Parses the Equalizer APO / AutoEq `ParametricEQ.txt` format:
 ///
@@ -388,13 +428,23 @@ impl PeqState {
 /// Supported types: `PK`/`PEQ` (peak), `LSC`/`LS` and `HSC`/`HS` (shelves, with `Q x`, an
 /// optional slope `LSC 6 dB ...` or the default slope 1 i.e. Q 0.7071), `LP`/`LPQ` and
 /// `HP`/`HPQ` (Q optional, default 0.7071). A peak's bandwidth may be given as `BW Oct x`
-/// instead of `Q`. Frequencies accept `Hz` or `kHz`. Several `Preamp:` lines add up. `OFF`
-/// filters, comments (`#`, `;`, `//`) and unrecognised lines/filter types are ignored. Fails
-/// when no active filter is found, on a malformed active filter (with its line number), or
-/// when there are more than [`PEQ_MAX_FILTERS`] active filters. The result is `enabled`.
-pub fn parse_autoeq(text: &str) -> Result<ParametricEq> {
-    let mut preamp_db = 0.0f32;
-    let mut filters = Vec::new();
+/// instead of `Q`. Frequencies accept `Hz` or `kHz`. Several `Preamp:` lines add up.
+///
+/// `Channel:` selects the channels the following lines apply to, until the next one (initially
+/// all): `L`/`1`, `R`/`2`, `all` or a list. A side gets everything that selected it, in file
+/// order. The result is [`PeqChannelMode::Linked`] when both sides end up equal, else
+/// [`PeqChannelMode::Separate`].
+///
+/// `OFF` filters, comments (`#`, `;`, `//`) and free text are ignored; other content that
+/// cannot be applied is counted in [`ApoImport::skipped`]. Fails when nothing applies to L or
+/// R (no active filter, and no preamp either or only next to skipped lines), on a malformed
+/// active filter (with its line number), or when a side has more than [`PEQ_MAX_FILTERS`]
+/// active filters.
+pub fn parse_apo(text: &str) -> Result<ApoImport> {
+    let mut sides = [PeqChannel::default(), PeqChannel::default()];
+    let mut selected = [true; 2];
+    let mut has_preamp = false;
+    let mut skipped = 0;
     for (idx, raw) in text.lines().enumerate() {
         let line_no = idx + 1;
         let line = raw.trim().trim_start_matches('\u{feff}');
@@ -409,34 +459,129 @@ pub fn parse_autoeq(text: &str) -> Result<ParametricEq> {
             continue;
         };
         let key = key.trim().to_ascii_lowercase();
-        if key == "preamp" {
+        let reaches_us = selected != [false; 2];
+        if key == "channel" {
+            let all_known;
+            (selected, all_known) = parse_channels(rest);
+            skipped += usize::from(!all_known);
+        } else if key == "preamp" {
+            if !reaches_us {
+                skipped += 1;
+                continue;
+            }
             let v = parse_db_value(rest)
                 .ok_or_else(|| anyhow!("line {line_no}: invalid preamp {:?}", rest.trim()))?;
-            preamp_db += v;
-        } else if key == "filter" || key.starts_with("filter ") {
-            if let Some(f) = parse_filter(rest).map_err(|e| anyhow!("line {line_no}: {e}"))? {
-                filters.push(f);
+            has_preamp = true;
+            for (side, _) in sides.iter_mut().zip(selected).filter(|(_, on)| *on) {
+                side.preamp_db += v;
             }
+        } else if key == "filter" || key.starts_with("filter ") {
+            match parse_filter(rest) {
+                Ok(FilterLine::Off) => {}
+                Ok(FilterLine::Unsupported) => skipped += 1,
+                // Another channel's filter, whether we understand it or not.
+                _ if !reaches_us => skipped += 1,
+                Ok(FilterLine::On(f)) => {
+                    for (side, _) in sides.iter_mut().zip(selected).filter(|(_, on)| *on) {
+                        side.filters.push(f);
+                    }
+                }
+                Err(e) => bail!("line {line_no}: {e}"),
+            }
+        } else if APO_UNSUPPORTED_COMMANDS.contains(&key.as_str()) {
+            let no_op = key == "device" && rest.trim().eq_ignore_ascii_case("all");
+            skipped += usize::from(!no_op);
         }
     }
-    if filters.is_empty() {
-        bail!(
-            "no active filters found (expected lines like \
-             \"Filter 1: ON PK Fc 105 Hz Gain 4.2 dB Q 0.70\")"
-        );
+    let [left, right] = sides;
+    if left.filters.is_empty() && right.filters.is_empty() && (!has_preamp || skipped > 0) {
+        return Err(no_filters_error(skipped));
     }
-    if filters.len() > PEQ_MAX_FILTERS {
-        bail!(
-            "too many active filters ({} > {PEQ_MAX_FILTERS})",
-            filters.len()
-        );
+    let linked = left.filters == right.filters && (left.preamp_db - right.preamp_db).abs() < 1.0e-4;
+    for (ch, name) in [(&left, "left"), (&right, "right")] {
+        if ch.filters.len() > PEQ_MAX_FILTERS {
+            let side = if linked { String::new() } else { format!(" for the {name} channel") };
+            bail!(
+                "too many active filters{side} ({} > {PEQ_MAX_FILTERS})",
+                ch.filters.len()
+            );
+        }
     }
-    Ok(ParametricEq {
+    let eq = ParametricEq {
         enabled: true,
-        preamp_db,
-        filters,
-        ..Default::default()
-    })
+        preamp_db: left.preamp_db,
+        filters: left.filters,
+        channel_mode: if linked { PeqChannelMode::Linked } else { PeqChannelMode::Separate },
+        right: if linked { PeqChannel::default() } else { right },
+    };
+    Ok(ApoImport { eq, skipped })
+}
+
+fn no_filters_error(skipped: usize) -> anyhow::Error {
+    let note = match skipped {
+        0 => String::new(),
+        n => format!("; unsupported lines skipped: {n}"),
+    };
+    anyhow!(
+        "no active filters found (expected lines like \
+         \"Filter 1: ON PK Fc 105 Hz Gain 4.2 dB Q 0.70\"{note})"
+    )
+}
+
+/// The value of a `Channel:` line: which of L/R it selects, and whether every name in it is
+/// one of ours.
+fn parse_channels(list: &str) -> ([bool; 2], bool) {
+    let mut selected = [false; 2];
+    let mut all_known = true;
+    let mut names = 0;
+    for name in list.split(|c: char| c.is_whitespace() || c == ',').filter(|n| !n.is_empty()) {
+        names += 1;
+        match name.to_ascii_lowercase().as_str() {
+            "all" => selected = [true; 2],
+            "l" | "1" => selected[0] = true,
+            "r" | "2" => selected[1] = true,
+            _ => all_known = false,
+        }
+    }
+    (selected, all_known && names > 0)
+}
+
+/// Writes `eq` in the format [`parse_apo`] reads (and Equalizer APO applies): plain lines when
+/// linked, a `Channel: L` and a `Channel: R` section when separate. Values are written in full
+/// precision, as applied (clamped to the engine's ranges, at most [`PEQ_MAX_FILTERS`] filters
+/// per side). The format has no counterpart for [`ParametricEq::enabled`], which is ignored,
+/// nor for the (unused) gain of a pass filter.
+pub fn write_apo(eq: &ParametricEq) -> String {
+    let mut out = String::new();
+    match eq.channel_mode {
+        PeqChannelMode::Linked => write_apo_side(&mut out, eq, PeqSide::Left),
+        PeqChannelMode::Separate => {
+            for (side, name) in [(PeqSide::Left, "L"), (PeqSide::Right, "R")] {
+                out += &format!("Channel: {name}\n");
+                write_apo_side(&mut out, eq, side);
+            }
+            // Whatever is included after this file applies to every channel again.
+            out += "Channel: all\n";
+        }
+    }
+    out
+}
+
+fn write_apo_side(out: &mut String, eq: &ParametricEq, side: PeqSide) {
+    // `Display` of f32 is the shortest text that parses back to the same value. (+ 0.0: no "-0")
+    *out += &format!("Preamp: {} dB\n", eq.preamp_db_sanitized(side) + 0.0);
+    for (i, f) in eq.used_filters(side).iter().enumerate() {
+        let PeqFilter { kind, freq_hz, gain_db, q } = f.sanitized();
+        let gain = format!(" Gain {} dB", gain_db + 0.0);
+        let (ty, gain) = match kind {
+            FilterKind::Peak => ("PK", gain.as_str()),
+            FilterKind::LowShelf => ("LSC", gain.as_str()),
+            FilterKind::HighShelf => ("HSC", gain.as_str()),
+            FilterKind::LowPass => ("LPQ", ""),
+            FilterKind::HighPass => ("HPQ", ""),
+        };
+        *out += &format!("Filter {}: ON {ty} Fc {freq_hz} Hz{gain} Q {q}\n", i + 1);
+    }
 }
 
 /// "-6.2 dB" / "-6.2dB" / "-6.2".
@@ -465,13 +610,22 @@ fn num(tok: Option<&str>, what: &str) -> Result<f32> {
     Ok(v * t.1)
 }
 
-/// Parses the part after "Filter N:". `Ok(None)` for OFF filters and unknown types.
-fn parse_filter(rest: &str) -> Result<Option<PeqFilter>> {
+/// Content of a `Filter N:` line.
+enum FilterLine {
+    On(PeqFilter),
+    /// `OFF`, or `ON None` (how REW writes an unused slot).
+    Off,
+    /// A filter type we do not have.
+    Unsupported,
+}
+
+/// Parses the part after "Filter N:".
+fn parse_filter(rest: &str) -> Result<FilterLine> {
     let toks: Vec<&str> = rest.split_whitespace().collect();
     let mut i = 0;
     match toks.first().map(|t| t.to_ascii_uppercase()) {
         Some(t) if t == "ON" => i += 1,
-        Some(t) if t == "OFF" => return Ok(None),
+        Some(t) if t == "OFF" => return Ok(FilterLine::Off),
         _ => {}
     }
     let Some(ty) = toks.get(i).map(|t| t.to_ascii_uppercase()) else {
@@ -484,7 +638,8 @@ fn parse_filter(rest: &str) -> Result<Option<PeqFilter>> {
         "HS" | "HSC" | "HSQ" => FilterKind::HighShelf,
         "LP" | "LPQ" => FilterKind::LowPass,
         "HP" | "HPQ" => FilterKind::HighPass,
-        _ => return Ok(None),
+        "NONE" => return Ok(FilterLine::Off),
+        _ => return Ok(FilterLine::Unsupported),
     };
     // Optional shelf slope right after the type: "LSC 6 dB" / "LS 12dB".
     let mut slope_db: Option<f32> = None;
@@ -566,7 +721,7 @@ fn parse_filter(rest: &str) -> Result<Option<PeqFilter>> {
     if q <= 0.0 {
         bail!("{ty} filter with non-positive Q {q}");
     }
-    Ok(Some(PeqFilter {
+    Ok(FilterLine::On(PeqFilter {
         kind,
         freq_hz: fc,
         gain_db: gain,
@@ -698,6 +853,166 @@ something unknown
             .collect();
         let e = parse_autoeq(&many).unwrap_err();
         assert!(e.to_string().contains("too many"), "{e}");
+    }
+
+    #[test]
+    fn channel_sections_go_to_their_own_side() {
+        let text = "\
+Channel: L
+Preamp: -3 dB
+Filter 1: ON PK Fc 100 Hz Gain 3 dB Q 1
+Channel: R
+Preamp: -5 dB
+Filter 1: ON PK Fc 200 Hz Gain -4 dB Q 2
+";
+        let eq = parse_autoeq(text).unwrap();
+        assert_eq!(eq.channel_mode, PeqChannelMode::Separate);
+        assert_eq!((eq.preamp_db, eq.right.preamp_db), (-3.0, -5.0));
+        assert_eq!(eq.filters, [pk_q(100.0, 3.0, 1.0)]);
+        assert_eq!(eq.right.filters, [pk_q(200.0, -4.0, 2.0)]);
+    }
+
+    #[test]
+    fn channel_selection_rules() {
+        let pk = |f: f32| format!("Filter: ON PK Fc {f} Hz Gain 1 dB Q 1\n");
+        let freqs = |f: &[PeqFilter]| f.iter().map(|f| f.freq_hz).collect::<Vec<_>>();
+        // Everything before the first Channel line is for both; a selection holds until the next
+        // one; 1/2, lists and any case work; the order is the file's; preamps add up per side.
+        let text = format!(
+            "Preamp: -1 dB\n{}channel: r\nPreamp: -2 dB\n{}CHANNEL: 1\n{}{}Channel: l, R\n{}Channel: ALL\n{}Preamp: -4 dB\nChannel: 2\n{}",
+            pk(10.0), pk(20.0), pk(30.0), pk(40.0), pk(50.0), pk(60.0), pk(70.0)
+        );
+        let r = parse_apo(&text).unwrap();
+        assert_eq!(r.skipped, 0);
+        assert_eq!(r.eq.channel_mode, PeqChannelMode::Separate);
+        assert_eq!(freqs(&r.eq.filters), [10.0, 30.0, 40.0, 50.0, 60.0]);
+        assert_eq!(freqs(&r.eq.right.filters), [10.0, 20.0, 50.0, 60.0, 70.0]);
+        assert_eq!((r.eq.preamp_db, r.eq.right.preamp_db), (-5.0, -7.0));
+
+        // Equal sides are linked, however they were written.
+        let same = format!("Channel: L\nPreamp: -2 dB\n{0}Channel: R\nPreamp: -2 dB\n{0}", pk(10.0));
+        let eq = parse_autoeq(&same).unwrap();
+        assert_eq!(eq.channel_mode, PeqChannelMode::Linked);
+        assert_eq!((freqs(&eq.filters), eq.preamp_db), (vec![10.0], -2.0));
+        assert_eq!(eq.right, PeqChannel::default());
+
+        // One section only: the other side stays flat.
+        for (name, side) in [("L", PeqSide::Left), ("R", PeqSide::Right)] {
+            let eq = parse_autoeq(&format!("Channel: {name}\nPreamp: -2 dB\n{}", pk(10.0))).unwrap();
+            assert_eq!(eq.channel_mode, PeqChannelMode::Separate);
+            assert_eq!(eq.channel_ref(side).1.len(), 1);
+            assert_eq!(eq.channel(side.other()), PeqChannel::default());
+        }
+    }
+
+    #[test]
+    fn filter_limit_is_per_side() {
+        let section = |ch: &str, n: usize| {
+            let mut s = format!("Channel: {ch}\n");
+            for i in 1..=n {
+                s += &format!("Filter {i}: ON PK Fc {} Hz Gain 1 dB Q 1\n", 100 * i);
+            }
+            s
+        };
+        let eq = parse_autoeq(&(section("L", 20) + &section("R", 19))).unwrap();
+        assert_eq!((eq.filters.len(), eq.right.filters.len()), (20, 19));
+        let e = parse_autoeq(&(section("L", 3) + &section("R", 21))).unwrap_err().to_string();
+        assert!(e.contains("too many") && e.contains("right"), "{e}");
+        // Shared filters count for both sides.
+        assert!(parse_autoeq(&(section("all", 15) + &section("R", 6))).is_err());
+    }
+
+    #[test]
+    fn skipped_content_is_counted() {
+        let ok = "Filter 1: ON PK Fc 100 Hz Gain 3 dB Q 1\n";
+        let skipped = |extra: &str| parse_apo(&format!("{ok}{extra}")).unwrap().skipped;
+        // Nothing lost: comments, free text, OFF filters and empty REW slots.
+        assert_eq!(
+            skipped("# GraphicEQ: 20 1\nNotes: x\nroom\nFilter 2: OFF NO Fc 50 Hz\nFilter 3: ON None\nDevice: all\n"),
+            0
+        );
+        for line in [
+            "Filter 2: ON NO Fc 50 Hz",
+            "GraphicEQ: 20 -1; 100 2",
+            "Convolution: room.wav",
+            "Copy: L=R",
+            "Include: other.txt",
+            "Device: Speakers",
+            "Channel: L R C",
+        ] {
+            assert_eq!(skipped(&format!("{line}\n")), 1, "{line}");
+        }
+        // Another channel's section: the Channel line and what it holds (understood or not,
+        // but not what is off); none of it reaches L/R.
+        let r = parse_apo(&format!(
+            "{ok}Channel: SUB C\nPreamp: 9 dB\n{ok}Filter 2: ON PK Fc ? Hz\nFilter 3: OFF PK Fc 1 Hz\nChannel: L R\n{ok}"
+        ))
+        .unwrap();
+        assert_eq!(r.skipped, 4);
+        assert_eq!(r.eq.channel_mode, PeqChannelMode::Linked);
+        assert_eq!((r.eq.filters.len(), r.eq.preamp_db), (2, 0.0));
+        // Only unsupported content is an error, with or without a preamp.
+        for text in ["GraphicEQ: 20 1\n", "Preamp: -3 dB\nGraphicEQ: 20 1\n", "Channel: C\nPreamp: -3 dB\n"] {
+            let e = parse_apo(text).unwrap_err().to_string();
+            assert!(e.contains("no active filters") && e.contains("skipped"), "{e}");
+        }
+    }
+
+    #[test]
+    fn written_settings_parse_back_the_same() {
+        let f = |kind, freq_hz, gain_db, q| PeqFilter { kind, freq_hz, gain_db, q };
+        let all_kinds = vec![
+            f(FilterKind::Peak, 1234.5, -2.3, 1.41),
+            f(FilterKind::LowShelf, 105.0, 5.5, DEFAULT_Q),
+            f(FilterKind::HighShelf, 10_000.0, -30.0, 0.025),
+            f(FilterKind::LowPass, 18_000.0, 0.0, 0.5),
+            f(FilterKind::HighPass, 20.1, 0.0, 40.0),
+            f(FilterKind::Peak, 61.37, 0.0, 3.0),
+        ];
+        let linked = ParametricEq {
+            enabled: true,
+            preamp_db: -6.4,
+            filters: all_kinds.clone(),
+            ..Default::default()
+        };
+        let separate = |left: PeqChannel, right: PeqChannel| ParametricEq {
+            enabled: true,
+            preamp_db: left.preamp_db,
+            filters: left.filters,
+            channel_mode: PeqChannelMode::Separate,
+            right,
+        };
+        let full = PeqChannel { preamp_db: -6.4, filters: all_kinds };
+        let one = PeqChannel { preamp_db: 0.1, filters: vec![pk_q(3000.0, 1.5, 2.0)] };
+        let preamp_only = PeqChannel { preamp_db: -1.25, filters: vec![] };
+        for eq in [
+            linked.clone(),
+            ParametricEq { filters: vec![], ..linked.clone() },
+            ParametricEq { enabled: true, ..Default::default() },
+            separate(full.clone(), one.clone()),
+            separate(one.clone(), preamp_only.clone()),
+            separate(preamp_only.clone(), full),
+            separate(preamp_only.clone(), PeqChannel::default()),
+        ] {
+            let text = write_apo(&eq);
+            let r = parse_apo(&text).unwrap();
+            assert_eq!(r, ApoImport { eq, skipped: 0 }, "{text}");
+        }
+        assert_eq!(
+            write_apo(&separate(one, preamp_only)),
+            "Channel: L\nPreamp: 0.1 dB\nFilter 1: ON PK Fc 3000 Hz Gain 1.5 dB Q 2\n\
+             Channel: R\nPreamp: -1.25 dB\nChannel: all\n"
+        );
+        // What is written is what is applied: out-of-range values and extra filters are not.
+        let wild = ParametricEq {
+            enabled: false,
+            preamp_db: f32::NAN,
+            filters: vec![pk_q(1000.0, 99.0, 0.0); PEQ_MAX_FILTERS + 3],
+            ..Default::default()
+        };
+        let back = parse_apo(&write_apo(&wild)).unwrap().eq;
+        assert_eq!((back.preamp_db, back.filters.len()), (0.0, PEQ_MAX_FILTERS));
+        assert_eq!(back.filters[0], pk_q(1000.0, PEQ_MAX_GAIN_DB, 0.025));
     }
 
     #[test]

@@ -76,8 +76,8 @@ pub use dsp::{
 };
 pub use normalization::{GainSource, LoudnessHint, Normalization, NormalizationMode};
 pub use peq::{
-    parse_autoeq, FilterKind, ParametricEq, PeqChannel, PeqChannelMode, PeqFilter, PeqSide,
-    PEQ_MAX_FILTERS, PEQ_MAX_GAIN_DB,
+    parse_apo, parse_autoeq, write_apo, ApoImport, FilterKind, ParametricEq, PeqChannel,
+    PeqChannelMode, PeqFilter, PeqSide, PEQ_MAX_FILTERS, PEQ_MAX_GAIN_DB,
 };
 pub use renderer::SpectrumTap;
 pub use signal::SignalPath;
