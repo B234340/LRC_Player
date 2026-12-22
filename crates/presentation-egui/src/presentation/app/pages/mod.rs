@@ -5,6 +5,7 @@ mod albums;
 mod artists;
 mod folders;
 mod library;
+mod library_empty;
 mod now_playing;
 mod playlists;
 mod queue;

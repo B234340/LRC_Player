@@ -57,6 +57,10 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
         loading(ui, tr.t("library.loading"));
         return actions;
     }
+    if total == 0 {
+        actions.extend(super::library_empty::show(app, ui, tr));
+        return actions;
+    }
     let columns = library_columns(&app.ui.library_columns);
     let playing = app.is_playing();
     let entries = playlist_entries(&app.playlists, &tr);

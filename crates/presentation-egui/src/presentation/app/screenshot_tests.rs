@@ -1599,6 +1599,7 @@ fn eq_presets_and_compare() {
 }
 
 mod lyric_choice;
+mod library_empty;
 mod new_playlist;
 mod lyric_editor;
 mod sound_tools;

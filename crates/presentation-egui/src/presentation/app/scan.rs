@@ -97,6 +97,8 @@ impl GuiApp {
     }
 
     fn send_library_scan(&mut self, quiet: bool) {
+        self.scan_quiet = quiet;
+        self.scan_started_at = Some(Instant::now());
         // Without persistence (tests, screenshots) there is no scan server of this app, and
         // the socket belongs to whichever player is running: never talk to it.
         if !self.persist {
@@ -104,8 +106,6 @@ impl GuiApp {
         }
         // A newer request replaces a running scan (the scan server cancels it first).
         self.startup_sync_at = None;
-        self.scan_quiet = quiet;
-        self.scan_started_at = Some(Instant::now());
         self.last_scan_status = Some("Requested scan".to_string());
         self.scanning = true;
         self.save_state();
@@ -146,6 +146,9 @@ impl GuiApp {
     pub(crate) fn request_scan_cancel(&mut self) {
         self.last_scan_status = Some("Requested scan cancel".to_string());
         self.save_state();
+        if !self.persist {
+            return; // (as in `send_library_scan`)
+        }
         send_request(ipc_mod::ScanRequest {
             paths: Vec::new(),
             lrc_paths: Vec::new(),
@@ -194,13 +197,17 @@ impl GuiApp {
         }
     }
 
-    /// Adds a folder and starts a scan.
+    /// Adds a folder and starts a scan, also when it was added before.
     pub(crate) fn add_folder(&mut self, dir: PathBuf, lyrics: bool) {
         let path = dir.to_string_lossy().into_owned();
         let tr = self.tr();
         let list = if lyrics { &mut self.scan_lrc_targets } else { &mut self.scan_targets };
         if list.contains(&path) {
             self.toast_info(tr.f("toast.folder_exists", &[&path]));
+            // Its tracks may have been cleared or changed since.
+            if !self.scanning {
+                self.request_scan();
+            }
             return;
         }
         list.push(path.clone());
@@ -373,6 +380,22 @@ mod tests {
         // Removing a path that is not in the chosen list changes nothing.
         app.remove_folder("/nowhere", false);
         assert_eq!(app.scan_targets, ["/music/other".to_string()]);
+    }
+
+    #[test]
+    fn adding_a_registered_folder_again_scans_it() {
+        use crate::presentation::app::tests::test_app;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = eframe::egui::Context::default();
+        let mut app = test_app(&ctx, dir.path(), false);
+        app.scan_targets = vec!["/music".into()];
+        app.add_folder("/music".into(), false);
+        assert_eq!(app.scan_targets, ["/music"]);
+        assert!(app.scan_started_at.take().is_some() && !app.scan_quiet);
+        // The running scan reads it anyway.
+        app.scanning = true;
+        app.add_folder("/music".into(), false);
+        assert!(app.scan_started_at.is_none());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Unit tests for GUI-side logic that does not need a window.
 
+mod library_empty;
 mod new_playlist;
 mod queue_order;
 mod shell_input;
