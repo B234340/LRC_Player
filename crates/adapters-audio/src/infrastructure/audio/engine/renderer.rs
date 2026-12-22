@@ -357,6 +357,10 @@ pub(crate) struct RtShared {
     pub(crate) processing_active: AtomicBool,
     /// `now_ns()` of the last callback in which the limiter changed samples (0 = never).
     pub(crate) limiter_ns: AtomicU64,
+    /// Loads and seeks sent to the engine thread, and those whose result is published (not
+    /// used by the callback; see `AudioEngine::jump_pending`).
+    pub(crate) jumps_sent: AtomicU64,
+    pub(crate) jumps_done: AtomicU64,
 }
 
 impl RtShared {
@@ -379,6 +383,8 @@ impl RtShared {
             tap: SpectrumTap::new(1 << 18, epoch),
             processing_active: AtomicBool::new(false),
             limiter_ns: AtomicU64::new(0),
+            jumps_sent: AtomicU64::new(0),
+            jumps_done: AtomicU64::new(0),
         }
     }
 

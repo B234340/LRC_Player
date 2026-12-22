@@ -39,6 +39,8 @@ pub(crate) enum Command {
         autoplay: bool,
     },
     SetNext(Option<PathBuf>),
+    /// `SetNext(None)`, also for a successor that is already in the ring.
+    TakeBackNext,
     Play,
     Pause,
     Stop,
@@ -73,6 +75,13 @@ pub(crate) enum Command {
     /// Test hook: answered once every earlier command was handled and published.
     #[cfg(test)]
     Sync(Sender<()>),
+}
+
+impl Command {
+    /// Whether it moves the playback position (see `AudioEngine::jump_pending`).
+    pub(crate) fn is_jump(&self) -> bool {
+        matches!(self, Self::Load { .. } | Self::Seek(_))
+    }
 }
 
 /// Snapshot data published for [`super::AudioEngine::snapshot`].
@@ -243,6 +252,9 @@ pub(crate) struct EngineThread {
     /// Playback speed (1 = normal).
     speed: f32,
     next_src: Option<TrackSource>,
+    /// The caller asked for something else than the spliced successor after it was spliced
+    /// (see `drop_spliced`).
+    splice_revoked: bool,
     /// `next_path` being opened in the background (its result goes to `next_src`).
     opening: Option<PendingOpen>,
     /// Ring index of the `End` marker of the last track (no next queued).
@@ -395,6 +407,7 @@ impl EngineThread {
             crossfade_ms: 0,
             speed: 1.0,
             next_src: None,
+            splice_revoked: false,
             opening: None,
             end_index: None,
             last: None,
@@ -454,6 +467,7 @@ impl EngineThread {
             while let Ok(c) = self.cmd_rx.try_recv() {
                 batch.push(c);
             }
+            let jumps = batch.iter().filter(|c| c.is_jump()).count() as u64;
             let mut i = 0;
             while i < batch.len() {
                 // Coalesce runs of seeks: only the last one matters.
@@ -477,6 +491,7 @@ impl EngineThread {
             }
             self.housekeeping();
             self.publish();
+            self.rt.jumps_done.fetch_add(jumps, Ordering::Release);
             #[cfg(test)]
             for tx in self.sync_waiters.drain(..) {
                 let _ = tx.send(());
@@ -602,6 +617,10 @@ impl EngineThread {
             }
             Command::SetNext(p) => {
                 self.set_next(p);
+                self.release_hold_if_unused();
+            }
+            Command::TakeBackNext => {
+                self.take_back_next();
                 self.release_hold_if_unused();
             }
             Command::Play => {
@@ -855,8 +874,10 @@ impl EngineThread {
             self.next_src = None;
             self.next_path = None;
             self.opening = None;
+            self.splice_revoked = false;
             return;
         }
+        self.splice_revoked = self.entries.len() > 1;
         self.next_src = None;
         self.opening = None;
         self.next_path = path;
@@ -865,6 +886,30 @@ impl EngineThread {
         };
         // Preopen (in the background) to surface errors early and make the splice instant.
         self.start_open(path);
+    }
+
+    /// Clears the successor even if it is already in the ring: the audible track then starts
+    /// again at its position, without it.
+    fn take_back_next(&mut self) {
+        // The boundary may have been crossed a moment ago.
+        self.track_progress();
+        self.set_next(None);
+        if self.entries.len() > 1 {
+            if let Some(ms) = self.front_position_ms() {
+                let end = self.entries[0].duration_ms.unwrap_or(u64::MAX);
+                self.seek(ms.min(end));
+            }
+        }
+    }
+
+    /// The front track starts again: takes everything spliced behind it off the queue. The
+    /// successor is queued again, unless the caller has asked for another one (or none) since.
+    fn drop_spliced(&mut self) {
+        if self.entries.len() > 1 && !self.splice_revoked {
+            self.requeue_next(self.entries[1].path.clone());
+        }
+        self.splice_revoked = false;
+        self.entries.truncate(1);
     }
 
     /// Opens `path` (the queued successor) on a detached `lrc-open` thread; the result is
@@ -1037,6 +1082,7 @@ impl EngineThread {
             seq,
             base_frames: 0,
         });
+        self.splice_revoked = false;
         self.entries.push_back(entry);
         self.dec = Some(Decoding {
             src,
@@ -1121,11 +1167,8 @@ impl EngineThread {
             Some(d) if d.seq == front_seq => Some(d.src),
             _ => None,
         };
-        if self.entries.len() > 1 {
-            // We were already decoding the gapless successor; queue it again.
-            self.requeue_next(self.entries[1].path.clone());
-        }
-        self.entries.truncate(1);
+        // (We may already have been decoding the gapless successor.)
+        self.drop_spliced();
         self.entries[0].base_ms = ms;
         self.entries[0].speed = self.speed;
         self.restart_front(src);
@@ -1983,10 +2026,7 @@ impl EngineThread {
             Some(d) if Some(d.seq) == front_seq => Some(d.src),
             _ => None,
         };
-        if self.entries.len() > 1 {
-            self.requeue_next(self.entries[1].path.clone());
-        }
-        self.entries.truncate(1);
+        self.drop_spliced();
         let speed = self.speed;
         if let (Some(front), Some(ms)) = (self.entries.front_mut(), resume_ms) {
             front.base_ms = ms;

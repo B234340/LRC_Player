@@ -1125,6 +1125,81 @@ fn repeated_set_next_after_splice_does_not_play_next_twice() {
     );
 }
 
+/// 0.5 s of A with B already spliced in behind it (A's decoding finished), 0.1 s played.
+fn with_spliced_successor(name: &str) -> (TempDir, AudioEngine, std::path::PathBuf) {
+    let dir = TempDir::new(name);
+    let (a, b) = (dir.file("a.wav"), dir.file("b.wav"));
+    write_wav(&a, 48_000, 2, &cycles_sine(48_000, 2, 50));
+    write_wav(&b, 48_000, 2, &cycles_sine(48_000, 2, 30));
+    let engine = manual_engine(48_000, 2);
+    engine.load(a.clone(), 0, true);
+    engine.set_next(Some(b));
+    engine.sync();
+    std::thread::sleep(Duration::from_millis(100));
+    for _ in 0..10 {
+        render(&engine, 2, 480);
+    }
+    engine.sync();
+    (dir, engine, a)
+}
+
+fn advances(events: &[EngineEvent]) -> usize {
+    events.iter().filter(|e| matches!(e, EngineEvent::AdvancedToNext { .. })).count()
+}
+
+#[test]
+fn a_spliced_successor_can_be_taken_back() {
+    let (_dir, engine, a) = with_spliced_successor("take_back");
+    let before = engine.snapshot().position_ms;
+    engine.take_back_next();
+    engine.sync();
+    let after = engine.snapshot().position_ms;
+    assert!(after.abs_diff(before) < 60, "goes on where it was: {before} -> {after}");
+    let (_, events) = render_until_finished(&engine, 2, 480, 48_000 * 3);
+    assert_eq!(advances(&events), 0, "{events:?}");
+    assert!(events.iter().any(|e| matches!(e, EngineEvent::TrackFinished { path } if *path == a)));
+}
+
+#[test]
+fn a_seek_queues_the_spliced_successor_again_only_if_it_is_still_wanted() {
+    for (cleared, expected) in [(false, 1), (true, 0)] {
+        let (_dir, engine, _) = with_spliced_successor(if cleared { "seek_cleared" } else { "seek_kept" });
+        if cleared {
+            engine.set_next(None);
+        }
+        engine.seek(50);
+        let (_, events) = render_until_finished(&engine, 2, 480, 48_000 * 3);
+        assert_eq!(advances(&events), expected, "cleared: {cleared}, {events:?}");
+    }
+}
+
+/// Until a slow seek is done the snapshot has the old position, and says so.
+#[test]
+fn a_seek_on_its_way_is_reported() {
+    let dir = TempDir::new("jump_pending");
+    let a = dir.file("a.wav");
+    write_wav(&a, 48_000, 2, &cycles_sine(48_000, 2, 300));
+    let engine = manual_engine(48_000, 2);
+    engine.load(a.clone(), 1_000, true);
+    engine.sync();
+    render(&engine, 2, 480);
+    // (a seek to the start opens the file again)
+    test_hooks::set_open_delay(&a, 400);
+    engine.seek(20);
+    engine.seek(0);
+    assert!(engine.jump_pending());
+    assert!(engine.snapshot().position_ms >= 1_000);
+    engine.set_crossfade(0);
+    assert!(engine.jump_pending());
+    engine.sync();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while engine.jump_pending() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(engine.snapshot().position_ms < 1_000);
+}
+
 /// The renderer's command queue overflows while the output does not pull (stalled device /
 /// nobody rendering) and commands keep coming. The lost flush used to desynchronise the
 /// renderer for good (seek target never reached, position frozen).

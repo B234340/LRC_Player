@@ -197,8 +197,11 @@ impl GuiApp {
 
     pub(super) fn start_lyric_editor(&mut self, track: String, title: String, doc: LyricDocument) {
         self.ui.lyric_editor = Some(LyricEditor::new(track, title, doc));
-        // The engine may already have the next track.
+        // The engine may already have the next track, near the end even in its buffer.
         self.update_gapless_next();
+        if let Some(engine) = &self.engine {
+            engine.take_back_next();
+        }
     }
 
     /// Whether `action` shows another page, which means leaving the editor.
@@ -365,6 +368,8 @@ impl GuiApp {
     fn lyric_tap_position(&self) -> Option<u64> {
         let e = self.ui.lyric_editor.as_ref().filter(|_| !self.lyric_editor_away() && self.pending_seek_ms.is_none())?;
         match &self.engine {
+            // (sent, but the snapshot still has the old position)
+            Some(engine) if engine.jump_pending() => None,
             Some(engine) => tap_position(&engine.snapshot(), &e.track),
             None => (self.playback_state == PlaybackState::Playing).then_some(self.play_position_ms),
         }

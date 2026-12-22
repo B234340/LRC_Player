@@ -350,6 +350,9 @@ impl AudioEngine {
     }
 
     fn send(&self, cmd: Command) {
+        if cmd.is_jump() {
+            self.rt.jumps_sent.fetch_add(1, Ordering::Relaxed);
+        }
         let _ = self.cmd_tx.send(cmd);
     }
 
@@ -369,11 +372,19 @@ impl AudioEngine {
     /// The successor is spliced into the ring when the current track finishes *decoding*,
     /// up to `ring_ms` before it finishes playing. From then on it is committed: calling
     /// `set_next` again with the same path is a no-op (it will not play twice), and a
-    /// different path (or `None`) only affects what follows the spliced track. A `set_next`
+    /// different path (or `None`) only affects what follows the spliced track, unless a seek
+    /// discards the splice: then the latest call counts. A `set_next`
     /// arriving after the current track has already finished playing starts the next track
     /// after a short prebuffer instead of gaplessly.
     pub fn set_next(&self, path: Option<PathBuf>) {
         self.send(Command::SetNext(path));
+    }
+
+    /// Like `set_next(None)`, but also takes back a successor that is already spliced in, so
+    /// that the audible track is certainly the last one. Only in that case playback is
+    /// interrupted for a moment (as by a seek to the current position).
+    pub fn take_back_next(&self) {
+        self.send(Command::TakeBackNext);
     }
 
     pub fn play(&self) {
@@ -395,6 +406,13 @@ impl AudioEngine {
     /// paused at `ms`.
     pub fn seek(&self, ms: u64) {
         self.send(Command::Seek(ms));
+    }
+
+    /// Whether a load or seek was sent that [`AudioEngine::snapshot`] does not show yet, so that
+    /// its position is still the one before the jump. (Repositioning can take a while on a slow
+    /// drive.)
+    pub fn jump_pending(&self) -> bool {
+        self.rt.jumps_done.load(Ordering::Acquire) < self.rt.jumps_sent.load(Ordering::Relaxed)
     }
 
     /// Linear volume 0..=2 (smoothed in the callback, applied immediately).
