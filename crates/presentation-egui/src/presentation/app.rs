@@ -32,6 +32,7 @@ pub(crate) mod desktop_lyrics;
 mod dispatch;
 mod drop;
 mod eq_compare;
+mod eq_dialogs;
 mod eq_presets;
 mod peq_export;
 pub(crate) mod library_index;
@@ -131,6 +132,8 @@ pub(crate) enum Modal {
     ClearLibrary,
     /// Forget the play counts / recently played list.
     ClearPlayHistory,
+    /// EQ presets (`app/eq_dialogs.rs`).
+    Eq(eq_dialogs::EqModal),
 }
 
 /// A place in the app (page + detail view), for "Back".
@@ -159,6 +162,8 @@ pub(crate) struct UiShell {
     pub(crate) eq_open: bool,
     /// Tab shown in the EQ popover.
     pub(crate) eq_tab: EqTab,
+    /// Choosing what to compare, in the EQ popover.
+    pub(crate) eq_compare_setup: Option<crate::presentation::ui::actions::EqCompareSetup>,
     /// Cached frequency response for the EQ popover graph.
     pub(crate) eq_curve: Option<EqCurve>,
     /// Signal-path popover (opened from the transport's quality indicator).

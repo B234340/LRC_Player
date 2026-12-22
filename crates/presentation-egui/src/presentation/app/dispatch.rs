@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use lrc_player_domain::model::PlaybackState;
 
+use crate::presentation::app::eq_dialogs::EqModal;
 use crate::presentation::app::{ArtistViewMode, DetailsDialog, GuiApp, Modal, NavLocation};
 use crate::presentation::ui::{
     widgets::{gain_to_ui, ToastKind},
@@ -385,8 +386,21 @@ impl GuiApp {
             UiAction::RevertEqPreset => self.revert_eq_preset(),
             UiAction::SetDeviceEq { device, assignment } => self.set_device_eq(&device, assignment),
 
+            UiAction::AskSaveEqPreset => self.ask_save_eq_preset(),
+            UiAction::AskRenameEqPreset(id) => self.ask_about_eq_preset(id, |id, name| EqModal::Rename { id, name }),
+            UiAction::AskDeleteEqPreset(id) => self.ask_about_eq_preset(id, |id, name| EqModal::Delete { id, name }),
+            UiAction::ConfirmEqReplace(action) => self.confirm_eq_replace(ctx, action),
+
             // ----- EQ comparison -----
-            UiAction::StartEqCompare { a, b, blind } => self.start_eq_compare(a, b, blind),
+            UiAction::OpenEqCompareSetup => self.open_eq_compare_setup(),
+            UiAction::SetEqCompareSetup(setup) => self.ui.eq_compare_setup = setup,
+            UiAction::StartEqCompare { a, b, blind } => {
+                self.start_eq_compare(a, b, blind);
+                // (stays open when the pair was refused)
+                if self.eq_compare.is_some() {
+                    self.ui.eq_compare_setup = None;
+                }
+            }
             UiAction::PlayEqCompare(slot) => self.play_eq_compare(slot),
             UiAction::VoteEqCompare(vote) => self.vote_eq_compare(vote),
             UiAction::RevealEqCompare => self.reveal_eq_compare(),

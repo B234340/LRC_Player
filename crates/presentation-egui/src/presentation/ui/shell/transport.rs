@@ -13,7 +13,10 @@ use crate::presentation::ui::{
     text,
     icons::{icon_button, icon_button_ex, play_button, Icon, IconButtonStyle},
     theme::{self, metrics},
-    views::QualityBadge,
+    views::{
+        eq_presets::{quick_menu, EqPresetView},
+        QualityBadge,
+    },
     widgets::{artwork::paint_artwork, seek_bar, volume_control, Tex},
 };
 
@@ -35,6 +38,10 @@ pub struct TransportProps<'a> {
     pub right_panel: Option<RightPanel>,
     pub eq_open: bool,
     pub eq_enabled: bool,
+    /// Presets in the EQ button's context menu.
+    pub eq_presets: EqPresetView<'a>,
+    /// An A/B comparison of EQ settings is running (badge on the EQ button).
+    pub eq_comparing: bool,
     /// Number of queued tracks (badge on the queue button).
     pub queue_len: usize,
     /// No audio output device is available: the volume area shows a quiet indicator.
@@ -43,6 +50,8 @@ pub struct TransportProps<'a> {
     pub favorite: Option<bool>,
     /// Signal-path verdict of the audible track (`None`: nothing playing / no device).
     pub quality: Option<QualityBadge>,
+    /// The signal path is kept secret (blind comparison).
+    pub quality_hidden: bool,
     /// The signal-path popover is open.
     pub signal_open: bool,
     /// The desktop lyrics window is shown / locked (click-through).
@@ -57,7 +66,10 @@ pub struct TransportProps<'a> {
 
 /// Small count pill at the top-right corner of an icon button.
 fn count_badge(ui: &Ui, button: Rect, count: usize, pal: &theme::Palette) {
-    let text = if count > 999 { "999+".to_owned() } else { count.to_string() };
+    text_badge(ui, button, if count > 999 { "999+".to_owned() } else { count.to_string() }, pal);
+}
+
+fn text_badge(ui: &Ui, button: Rect, text: String, pal: &theme::Palette) {
     let g = ui.painter().layout_no_wrap(text, FontId::proportional(9.5), pal.accent_text);
     let w = (g.size().x + 8.0).max(15.0);
     let r = Rect::from_center_size(pos2(button.right() - 4.0, button.top() + 7.0), vec2(w, 15.0));
@@ -357,6 +369,7 @@ pub fn transport_bar(ui: &mut Ui, props: &TransportProps<'_>) -> Vec<UiAction> {
                 // Sound-quality indicator: a colored dot for bit-perfect / untouched output.
                 let tip = match props.quality {
                     Some(q) => tr.f("transport.signal_tip", &[&q.label(tr)]),
+                    None if props.quality_hidden => tr.t("signal.hidden_blind").to_owned(),
                     None => tr.t("transport.signal").to_owned(),
                 };
                 let style = IconButtonStyle { active: props.signal_open, ..Default::default() };
@@ -370,10 +383,17 @@ pub fn transport_bar(ui: &mut Ui, props: &TransportProps<'_>) -> Vec<UiAction> {
                     actions.push(UiAction::ToggleSignalPath);
                 }
             }
-            if wide
-                && icon_button(&mut rui, Icon::Eq, 17.0, props.eq_open || props.eq_enabled, tr.t("transport.eq")).clicked()
-            {
-                actions.push(UiAction::ToggleEq);
+            if wide {
+                let tip = if props.eq_comparing { tr.t("transport.eq_comparing") } else { tr.t("transport.eq") };
+                let eb = icon_button(&mut rui, Icon::Eq, 17.0, props.eq_open || props.eq_enabled, tip);
+                eb.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tr.t("eq.title")));
+                if props.eq_comparing {
+                    text_badge(&rui, eb.rect, "A/B".to_owned(), &pal);
+                }
+                if eb.clicked() {
+                    actions.push(UiAction::ToggleEq);
+                }
+                eb.context_menu(|ui| quick_menu(ui, &props.eq_presets, props.eq_comparing, tr, &mut actions));
             }
             let q = props.right_panel == Some(RightPanel::Queue);
             let tip = tr.f("transport.queue_n", &[&props.queue_len]);

@@ -302,10 +302,13 @@ fn mock_shell(ui: &mut Ui, s: &mut ShellState, page: MockPage, right: Option<Rig
                     right_panel: right,
                     eq_open: false,
                     eq_enabled: true,
+                    eq_presets: Default::default(),
+                    eq_comparing: false,
                     queue_len: 12,
                     no_output: false,
                     favorite: Some(false),
                     quality: Some(crate::presentation::ui::views::QualityBadge::Untouched),
+                    quality_hidden: false,
                     signal_open: false,
                     desktop_lyrics: false,
                     desktop_lyrics_locked: false,
@@ -621,10 +624,13 @@ fn transport_widths() {
                         right_panel: Some(RightPanel::Lyrics),
                         eq_open: true,
                         eq_enabled: false,
+                        eq_presets: Default::default(),
+                        eq_comparing: false,
                         queue_len: 12,
                         no_output: false,
                         favorite: Some(false),
                         quality: Some(crate::presentation::ui::views::QualityBadge::Untouched),
+                        quality_hidden: false,
                         signal_open: false,
                         desktop_lyrics: false,
                         desktop_lyrics_locked: false,
@@ -731,7 +737,7 @@ fn components_page(ui: &mut Ui, query: &mut String, tr: Tr) {
             widgets::card(&mut cols[1], |ui| {
                 let mut eq = EqSettings { enabled: true, preamp_db: -3.0, bands_db: [4.5, 3.5, 2.0, -0.5, -1.5, -0.5, 1.5, 3.0, 4.0, 4.5] };
                 let peq = Default::default();
-                for a in eq_panel(ui, &EqPanelProps { settings: eq, peq: &peq, tab: Default::default(), curve: None, max_height: 600.0, importing: false, side: Default::default(), auto: Default::default(), tr }) {
+                for a in eq_panel(ui, &EqPanelProps { settings: eq, peq: &peq, tab: Default::default(), curve: None, max_height: 600.0, presets: Default::default(), importing: false, exporting: false, side: Default::default(), auto: Default::default(), tr }) {
                     if let super::UiAction::SetEq(s) = a {
                         eq = s;
                     }
@@ -758,7 +764,9 @@ fn eq_popover() {
                             tab: Default::default(),
                             curve: None,
                             max_height: 600.0,
+                            presets: Default::default(),
                             importing: false,
+                            exporting: false,
                             side: Default::default(),
                             auto: Default::default(),
                             tr: Tr::JA,

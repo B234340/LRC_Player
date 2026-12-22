@@ -7,7 +7,7 @@ use std::path::Path;
 
 use eframe::egui::{self, vec2, Align2, CentralPanel, Id, Panel};
 use lrc_player_application::dto::{volume_to_linear, RepeatMode as DtoRepeat};
-use lrc_player_application::infrastructure::audio::engine::{EngineState, SignalPath};
+use lrc_player_application::infrastructure::audio::engine::{EngineState, PeqChannelMode, PeqSide, SignalPath};
 use lrc_player_domain::model::PlaybackState;
 
 use crate::presentation::app::{library_index::file_title, lyrics::lyric_lines, playlists, scan, GuiApp, Modal};
@@ -18,7 +18,7 @@ use crate::presentation::ui::{
     shortcuts,
     theme::{self, metrics},
     views::{
-        eq_auto::AutoEqView, eq_graph::OverlayInput, eq_panel, lyrics_view, quality_badge, queue_panel, signal_path_view, EqCurve,
+        eq_auto::AutoEqView, eq_compare::{compare_setup, compare_view}, eq_graph::OverlayInput, eq_panel, eq_presets::device_eq_control, lyrics_view, quality_badge, queue_panel, signal_path_view, EqCurve,
         EqPanelProps, LyricsProps, QueueItem,
         QueueProps, TrackRow,
     },
@@ -133,6 +133,7 @@ impl GuiApp {
         }
 
         // ---- transport bar ----
+        let blind = self.eq_compare_blind();
         let title = self.current_title();
         let artist = self.play_artist.clone().unwrap_or_default();
         let seed = self.play_album.clone().unwrap_or_else(|| title.clone());
@@ -159,10 +160,13 @@ impl GuiApp {
                         right_panel: self.ui.right_panel,
                         eq_open: self.ui.eq_open,
                         eq_enabled: self.eq.enabled,
+                        eq_presets: self.eq_preset_view(),
+                        eq_comparing: self.eq_compare.is_some(),
                         queue_len: self.queue.len(),
                         no_output: self.no_output_device,
                         favorite: (!self.play_path.is_empty()).then(|| self.is_favorite_path(&self.play_path)),
                         quality: self.signal_path().map(quality_badge),
+                        quality_hidden: blind,
                         signal_open: self.ui.signal_open,
                         desktop_lyrics: self.config.desktop_lyrics.enabled,
                         desktop_lyrics_locked: self.config.desktop_lyrics.locked,
@@ -348,16 +352,18 @@ impl GuiApp {
     pub(crate) fn eq_curve(&mut self) -> &EqCurve {
         let rate = self.graph_sample_rate();
         let auto = self.config.auto_headroom;
-        let side = self.peq_edit_side();
+        // During an open comparison the candidate that is heard (a blind one shows no graph).
+        let (eq, peq) = self.eq_compare_audible().unwrap_or((&self.eq, &self.peq));
+        let side = if peq.channel_mode == PeqChannelMode::Separate { self.ui.peq_side } else { PeqSide::Left };
         let a = &self.auto_eq;
         let any_curve = self.config.auto_eq.target_flat || a.target.is_some() || a.source.is_some() || a.source_r.is_some();
         let overlay_rev = any_curve.then_some(a.rev);
-        let fresh = self.ui.eq_curve.as_ref().is_some_and(|c| c.is_for(&self.eq, &self.peq, side, auto, rate, overlay_rev));
+        let fresh = self.ui.eq_curve.as_ref().is_some_and(|c| c.is_for(eq, peq, side, auto, rate, overlay_rev));
         if !fresh {
             let target = self.auto_eq_target();
             let source = self.auto_eq_source(side);
             let overlay = overlay_rev.map(|rev| OverlayInput { source: source.as_ref(), target: target.as_ref(), rev });
-            self.ui.eq_curve = Some(EqCurve::compute(&self.eq, &self.peq, side, auto, rate, overlay));
+            self.ui.eq_curve = Some(EqCurve::compute(eq, peq, side, auto, rate, overlay));
         }
         self.ui.eq_curve.as_ref().expect("set above")
     }
@@ -376,6 +382,7 @@ impl GuiApp {
         let pal = theme::palette_for(ctx, ctx.global_style().visuals.dark_mode);
         let mut actions = Vec::new();
         let mut close = false;
+        let compare = self.eq_compare_status();
         self.eq_curve();
         let screen = ctx.content_rect();
         // Room above the transport bar: margins (8 + 16 top), frame margins (2 × 16), the close row.
@@ -386,6 +393,8 @@ impl GuiApp {
             tab: self.ui.eq_tab,
             curve: self.ui.eq_curve.as_ref(),
             max_height,
+            presets: self.eq_preset_view(),
+            exporting: self.peq_export.is_some(),
             importing: self.ui.autoeq_picker.is_some(),
             side: self.peq_edit_side(),
             auto: AutoEqView {
@@ -395,7 +404,7 @@ impl GuiApp {
                 source: self.auto_eq.source.as_ref().map(|c| c.name.as_str()),
                 source_r: self.auto_eq.source_r.as_ref().map(|c| c.name.as_str()),
                 same_source: self.config.auto_eq.same_source,
-                separate: self.peq.channel_mode == lrc_player_application::infrastructure::audio::engine::PeqChannelMode::Separate,
+                separate: self.peq.channel_mode == PeqChannelMode::Separate,
                 options: self.auto_eq_options(),
                 picking: self.auto_eq.picker.as_ref().map(|p| p.0),
                 running: self.auto_eq.job.is_some(),
@@ -410,7 +419,13 @@ impl GuiApp {
             .show(ctx, |ui| {
                 Self::popover_frame(&pal).show(ui, |ui| {
                     ui.set_width(540.0f32.min(screen.width() - 64.0));
-                    actions.extend(eq_panel(ui, &props));
+                    if let Some(status) = &compare {
+                        actions.extend(eq_panel::padded(ui, |ui| compare_view(ui, status, props.curve, max_height, tr)));
+                    } else if let Some(setup) = &self.ui.eq_compare_setup {
+                        actions.extend(eq_panel::padded(ui, |ui| compare_setup(ui, setup, &props.presets, tr)));
+                    } else {
+                        actions.extend(eq_panel(ui, &props));
+                    }
                     ui.add_space(6.0);
                     // A fixed-height row: a bare right-to-left layout would take (and center
                     // in) all the height left in the area.
@@ -420,6 +435,15 @@ impl GuiApp {
                         ui.add_space(8.0);
                         if button(ui, ButtonKind::Ghost, None, tr.t("dialog.close")).clicked() {
                             close = true;
+                        }
+                        // What the output in use does to the EQ (the editors only).
+                        let device = self.active_output_device.as_deref().filter(|_| compare.is_none() && self.ui.eq_compare_setup.is_none());
+                        if let Some(device) = device {
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add_space(8.0);
+                                let library = self.eq_preset_library();
+                                actions.extend(device_eq_control(ui, device, &library.device_assignment(device), &library.presets, 8.0, tr));
+                            });
                         }
                     });
                 });
@@ -436,6 +460,7 @@ impl GuiApp {
         let mut close = false;
         let mut open_settings = false;
         let signal = self.signal_path().cloned();
+        let blind = self.eq_compare_blind();
         egui::Area::new(Id::new("signal_popover"))
             .order(egui::Order::Foreground)
             .anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -(shell::transport::HEIGHT + 8.0)))
@@ -444,7 +469,11 @@ impl GuiApp {
                     ui.set_width(380.0f32.min(ctx.content_rect().width() - 64.0));
                     ui.label(theme::title(ui, tr.t("signal.title")).color(pal.text));
                     ui.add_space(8.0);
-                    signal_path_view(ui, signal.as_ref(), tr);
+                    if blind {
+                        ui.add(egui::Label::new(theme::muted(ui, tr.t("signal.hidden_blind"))).wrap());
+                    } else {
+                        signal_path_view(ui, signal.as_ref(), tr);
+                    }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if button(ui, ButtonKind::Ghost, Some(Icon::Settings), tr.t("signal.open_settings")).clicked() {
@@ -539,6 +568,7 @@ impl GuiApp {
                         _ => next = Some(Some(Modal::RenamePlaylist { id: pid, name })),
                     }
                 }
+                Modal::Eq(modal) => next = Some(self.eq_modal_ui(ctx, modal, tr, &mut actions).map(Modal::Eq)),
                 Modal::ClearLibrary => {
                     let spec = DialogSpec {
                         id,

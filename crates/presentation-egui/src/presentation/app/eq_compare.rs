@@ -314,6 +314,30 @@ mod tests {
         }
     }
 
+    /// Signal path with the PEQ (and its headroom) on, or untouched.
+    fn eq_signal(on: bool) -> SignalPath {
+        SignalPath {
+            codec: "flac".into(),
+            source_rate: 48_000,
+            source_bits: Some(16),
+            source_channels: 2,
+            resampled: false,
+            resampler: None,
+            channels_mapped: false,
+            output: device("DAC", 48_000),
+            eq: false,
+            parametric_eq: on,
+            crossfeed: None,
+            normalization_db: 0.0,
+            normalization_source: Default::default(),
+            headroom_db: if on { -9.0 } else { 0.0 },
+            volume: 1.0,
+            volume_active: false,
+            limiter_engaged: false,
+            bit_perfect: !on,
+        }
+    }
+
     fn trims(app: &GuiApp) -> [f32; 2] {
         app.eq_compare_status().unwrap().candidates.unwrap().map(|c| c.trim_db)
     }
@@ -416,26 +440,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = egui::Context::default();
         let (mut app, cut, boost) = app_with_presets(&ctx, dir.path());
-        let signal = SignalPath {
-            codec: "flac".into(),
-            source_rate: 48_000,
-            source_bits: Some(16),
-            source_channels: 2,
-            resampled: false,
-            resampler: None,
-            channels_mapped: false,
-            output: device("DAC", 48_000),
-            eq: false,
-            parametric_eq: true,
-            crossfeed: None,
-            normalization_db: 0.0,
-            normalization_source: Default::default(),
-            headroom_db: -9.0,
-            volume: 1.0,
-            volume_active: false,
-            limiter_engaged: false,
-            bit_perfect: false,
-        };
+        let signal = eq_signal(true);
         app.engine_snapshot = Some(playing_on(device("DAC", 48_000), Some(signal)));
         assert!(app.signal_path().is_some());
         app.start_eq_compare(Preset(cut), Preset(boost), true);
@@ -570,5 +575,53 @@ mod tests {
             -lrc_player_application::infrastructure::audio::engine::combined_response_db(&app.eq, &app.peq, PeqSide::Left, 48_000, &[1000.0])[0]
         };
         expect(&app, true, true, headroom(&app));
+    }
+
+    /// Every pixel is the same whichever side is A: popover, transport, signal popover and
+    /// Settings are drawn for both assignments of a blind round and compared.
+    #[test]
+    fn a_blind_round_looks_the_same_for_both_assignments() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let (mut app, cut, _) = app_with_presets(&ctx, dir.path());
+        app.active_output_device = Some("DAC".into());
+        app.switch_eq_for_device();
+        app.dispatch(&ctx, UiAction::StartEqCompare { a: Preset(cut), b: Off, blind: true });
+        let mut time = 0.0;
+        let mut draw = |app: &mut GuiApp, swapped: bool, playing| {
+            let session = app.eq_compare.as_mut().unwrap();
+            (session.swapped, session.playing) = (swapped, playing);
+            // What the engine would report for the side that is heard.
+            let on = session.index(playing) == 0;
+            let signal = eq_signal(on);
+            app.engine_snapshot = Some(playing_on(device("DAC", 48_000), Some(signal)));
+            app.ui.toasts = Default::default();
+            let mut shapes = String::new();
+            for _ in 0..6 {
+                time += 1.0;
+                let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 3000.0)));
+                let out = ctx.run_ui(egui::RawInput { screen_rect, time: Some(time), ..Default::default() }, |ui| app.draw_shell(ui));
+                shapes = format!("{:?}", out.shapes);
+            }
+            shapes
+        };
+        for (eq_open, page) in [(true, crate::presentation::ui::Page::Library), (false, crate::presentation::ui::Page::Settings)] {
+            app.navigate(page);
+            app.ui.eq_open = eq_open;
+            app.ui.signal_open = !eq_open;
+            let mut looks = Vec::new();
+            for playing in [A, B] {
+                let look = draw(&mut app, false, playing);
+                assert!(look == draw(&mut app, true, playing), "{page:?} {playing:?} differs");
+                looks.push(look);
+            }
+            assert_eq!(looks[0] == looks[1], !eq_open, "the popover shows whether A or B is heard");
+        }
+        // The check can fail: an open comparison does show which is which.
+        app.dispatch(&ctx, UiAction::RevealEqCompare);
+        app.navigate(crate::presentation::ui::Page::Library);
+        app.ui.eq_open = true;
+        app.ui.signal_open = false;
+        assert!(draw(&mut app, false, A) != draw(&mut app, true, A));
     }
 }

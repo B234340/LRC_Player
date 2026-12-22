@@ -393,6 +393,7 @@ impl GuiApp {
                 sidebar: SidebarState { collapsed: state.sidebar_collapsed },
                 eq_open: false,
                 eq_tab: Default::default(),
+                eq_compare_setup: None,
                 eq_curve: None,
                 signal_open: false,
                 scroll_to_sound: 0,

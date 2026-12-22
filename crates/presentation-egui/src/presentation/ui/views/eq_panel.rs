@@ -15,6 +15,7 @@ use crate::presentation::ui::{
     views::{
         eq_auto::{auto_eq_section, AutoEqView},
         eq_graph::{hz_text, response_graph, EqCurve},
+        eq_presets::{preset_row, EqPresetView},
         settings::{fit_segmented, with_max_width},
     },
     widgets::{button, slider::wheel_notches, toggle_switch, ButtonKind},
@@ -69,8 +70,12 @@ pub struct EqPanelProps<'a> {
     pub curve: Option<&'a EqCurve>,
     /// Height the panel may use (the filter list scrolls within it).
     pub max_height: f32,
+    /// The user's presets.
+    pub presets: EqPresetView<'a>,
     /// The AutoEq file dialog is open.
     pub importing: bool,
+    /// The export file dialog is open.
+    pub exporting: bool,
     /// PEQ channel shown / edited (`Left` when linked).
     pub side: PeqSide,
     /// The 自動作成 section.
@@ -117,15 +122,21 @@ const GRID_DB: [f32; 5] = [12.0, 6.0, 0.0, -6.0, -12.0];
 /// `SetParametricEq` with the full new settings on every change, `SetEqTab` on a tab switch
 /// and the AutoEq import actions.
 ///
-/// Layout (fits any width): header (title … tabs), graph, then for the graphic tab the
+/// Layout (fits any width): header (title … tabs), the user's presets, graph, then for the graphic tab the
 /// enable / preset / reset row and the slider block (columns compress, below ~340 px it
 /// scrolls horizontally); for the parametric tab the L+R / L・R 別 row (with the L / R
 /// selector and the copy menu; two rows when narrow), the enable / preamp row, the import
 /// buttons (as many rows as needed), the collapsible 自動作成 section, the filter list (rows
 /// stack below ~446 px) and "add filter" … "remove all". With the 自動作成 section collapsed
-/// only the filter list scrolls (inside `max_height`); expanded, the whole tab body scrolls.
+/// only the filter list scrolls (inside `max_height`); expanded, or in a window too low for that,
+/// the whole tab body scrolls.
 pub fn eq_panel(ui: &mut Ui, props: &EqPanelProps<'_>) -> Vec<UiAction> {
-    egui::Frame::new().inner_margin(PANEL_PADDING).show(ui, |ui| eq_panel_contents(ui, props)).inner
+    padded(ui, |ui| eq_panel_contents(ui, props))
+}
+
+/// `add` with the panel's inner padding (also for what replaces the panel in the popover).
+pub fn padded<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::Frame::new().inner_margin(PANEL_PADDING).show(ui, add).inner
 }
 
 fn eq_panel_contents(ui: &mut Ui, props: &EqPanelProps<'_>) -> Vec<UiAction> {
@@ -147,6 +158,8 @@ fn eq_panel_contents(ui: &mut Ui, props: &EqPanelProps<'_>) -> Vec<UiAction> {
             }
         });
     });
+    ui.add_space(6.0);
+    actions.extend(preset_row(ui, &props.presets, tr));
     ui.add_space(8.0);
     let overlay = props.curve.is_some_and(|c| c.overlay.is_some());
     let graph_h = match (props.max_height < 470.0, overlay) {
@@ -301,6 +314,13 @@ fn pasted_profile(ui: &Ui, awaiting: bool) -> Option<String> {
     })
 }
 
+/// Room kept below the filter list for the "add filter" row.
+const PEQ_FOOTER_H: f32 = 56.0;
+/// Lowest filter list (two rows and a hint of the third).
+const PEQ_LIST_MIN_H: f32 = 84.0;
+/// Key of the height of the parametric tab above its filter list.
+const PEQ_ABOVE_LIST: &str = "peq_above_list";
+
 fn parametric_tab(ui: &mut Ui, props: &EqPanelProps<'_>, max_height: f32) -> Vec<UiAction> {
     let mut actions = Vec::new();
     // Clipboard paste (button -> RequestPaste -> Event::Paste, or plain Ctrl+V).
@@ -310,7 +330,11 @@ fn parametric_tab(ui: &mut Ui, props: &EqPanelProps<'_>, max_height: f32) -> Vec
         ui.data_mut(|d| d.remove::<f64>(await_id));
         actions.push(UiAction::ImportAutoEqText(text));
     }
-    if props.auto.expanded {
+    // In a low window the rows above the filters leave no room for a list of its own: then the
+    // whole tab scrolls too. Their height is last pass's.
+    let above: f32 = ui.data(|d| d.get_temp(Id::new(PEQ_ABOVE_LIST))).unwrap_or(0.0);
+    let cramped = max_height - above - PEQ_FOOTER_H < PEQ_LIST_MIN_H;
+    if props.auto.expanded || cramped {
         ui.scope(|ui| {
             // A solid (always shown) scroll bar: the theme's floating bars are invisible until
             // hovered, and here it must be obvious that more follows below.
@@ -359,10 +383,10 @@ fn parametric_body(ui: &mut Ui, props: &EqPanelProps<'_>, list_room: Option<f32>
         changed = true;
     }
     ui.add_space(6.0);
-    // import / paste, packed into as few rows as fit (a wrapping layout does not
+    // import / paste / export, packed into as few rows as fit (a wrapping layout does not
     // wrap the enabled/disabled scopes the buttons need).
     let import_label = if props.importing { tr.t("peq.importing") } else { tr.t("peq.import_file") };
-    let buttons: [(Option<Icon>, &str); 2] = [(Some(Icon::Folder), import_label), (None, tr.t("peq.paste"))];
+    let buttons: [(Option<Icon>, &str); 3] = [(Some(Icon::Folder), import_label), (None, tr.t("peq.paste")), (None, tr.t("peq.export"))];
     let gap = 6.0;
     let avail = ui.available_width();
     let mut rows: Vec<Vec<usize>> = vec![Vec::new()];
@@ -391,6 +415,12 @@ fn parametric_body(ui: &mut Ui, props: &EqPanelProps<'_>, list_room: Option<f32>
                             actions.push(UiAction::ImportAutoEqFile);
                         }
                     }
+                    2 => {
+                        let r = ui.add_enabled_ui(!props.exporting, |ui| button(ui, ButtonKind::Secondary, icon, text)).inner;
+                        if r.on_hover_text(tr.t("peq.export_hint")).clicked() {
+                            actions.push(UiAction::ExportPeqFile);
+                        }
+                    }
                     _ => {
                         if button(ui, ButtonKind::Secondary, icon, text).on_hover_text(tr.t("peq.paste_hint")).clicked() {
                             ui.data_mut(|d| d.insert_temp(await_id, ui.input(|i| i.time)));
@@ -407,7 +437,12 @@ fn parametric_body(ui: &mut Ui, props: &EqPanelProps<'_>, list_room: Option<f32>
 
     ui.add_space(6.0);
     // filter list
-    let footer_h = 56.0;
+    let above = ui.cursor().top() - start;
+    let above_id = Id::new(PEQ_ABOVE_LIST);
+    if ui.data(|d| d.get_temp::<f32>(above_id)).is_none_or(|h| (h - above).abs() > 0.5) {
+        ui.data_mut(|d| d.insert_temp(above_id, above));
+        ui.ctx().request_discard("parametric tab layout");
+    }
     if ch.filters.is_empty() {
         ui.add(egui::Label::new(theme::muted(ui, tr.t("peq.empty"))).wrap());
     } else {
@@ -424,7 +459,7 @@ fn parametric_body(ui: &mut Ui, props: &EqPanelProps<'_>, list_room: Option<f32>
         };
         match list_room {
             Some(room) => {
-                let list_max = (room - (ui.cursor().top() - start) - footer_h).max(84.0);
+                let list_max = (room - above - PEQ_FOOTER_H).max(PEQ_LIST_MIN_H);
                 egui::ScrollArea::vertical()
                     .id_salt("peq_filters")
                     .max_height(list_max)
@@ -840,6 +875,8 @@ mod tests {
             FitSummary { side: Some(PeqSide::Left), before_db: 2.7, after_db: 0.3, filters: 9 },
             FitSummary { side: Some(PeqSide::Right), before_db: 2.9, after_db: 0.4, filters: 9 },
         ];
+        let name = "HD 600 とても長い名前のプリセット with a long name".to_owned();
+        let presets = [lrc_player_application::dto::EqPreset { id: "p".into(), name, setup: Default::default() }];
         for mode in [PeqChannelMode::Linked, PeqChannelMode::Separate] {
             let peq = ParametricEq { enabled: true, filters: vec![new_filter(); 3], channel_mode: mode, ..Default::default() };
             for w in [288.0f32, 380.0, 464.0, 508.0] {
@@ -857,7 +894,9 @@ mod tests {
                                     tab: EqTab::Parametric,
                                     curve: None,
                                     max_height: 500.0,
+                                    presets: EqPresetView { presets: &presets, active: Some("p"), edited: true },
                                     importing: false,
+                                    exporting: false,
                                     side: PeqSide::Right,
                                     auto: AutoEqView {
                                         expanded,

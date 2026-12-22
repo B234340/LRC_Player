@@ -148,6 +148,7 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
                 });
                 ui.add_space(12.0);
             }
+            actions.extend(app.device_eq_rows(ui, tr));
             settings_row(ui, false, tr.t("settings.speed"), Some(tr.t("settings.speed_hint")), |ui| {
                 let mut speed = app.config.playback_speed;
                 let w = combo_width(ui, 140.0);
@@ -515,7 +516,11 @@ fn sound_quality_rows(app: &mut GuiApp, ui: &mut Ui, tr: Tr) {
     ui.add(egui::Label::new(theme::caption(ui, tr.t("settings.signal_path_hint"))).wrap());
     ui.add_space(10.0);
     let signal = app.signal_path().cloned();
-    signal_path_view(ui, signal.as_ref(), tr);
+    if app.eq_compare_blind() {
+        ui.add(egui::Label::new(theme::muted(ui, tr.t("signal.hidden_blind"))).wrap());
+    } else {
+        signal_path_view(ui, signal.as_ref(), tr);
+    }
     ui.add_space(14.0);
 }
 

@@ -1447,3 +1447,149 @@ fn real_app_play_history_and_sleep_timer() {
     with_app(&mut h, |a| a.open_playlist(super::play_history::MOST_PLAYED_ID.to_owned()));
     shoot(&mut h, "most_played_dark");
 }
+
+/// EQ presets, the output device's EQ and the A/B comparison: preset row (none, saved, edited,
+/// long names), menus, dialogs, comparison (setup, open, blind, results), the transport's quick
+/// menu and the device list in Settings; dark / light, Japanese / English, down to the minimum
+/// window and a narrower popover.
+///
+/// `APP_SCREENS_DIR=<dir> cargo test -p lrc_player --lib app::screenshot_tests::eq_presets -- --ignored --test-threads=1`
+#[test]
+#[ignore = "renders PNGs with wgpu; run manually"]
+fn eq_presets_and_compare() {
+    use super::eq_dialogs::EqModal;
+    use crate::presentation::ui::actions::{DeviceEqAssignment, EqCompareSlot, EqCompareSource, EqCompareVote, UiAction};
+    use crate::presentation::ui::views::EqTab;
+    use egui_kittest::kittest::Queryable;
+    let [min_w, min_h] = crate::presentation::ui::shell::MIN_WINDOW_SIZE;
+    let fx = fixture();
+    for (dark, lang, tag) in [(true, Language::Ja, "ja_dark"), (false, Language::Ja, "ja_light"), (true, Language::En, "en_dark"), (false, Language::En, "en_light")] {
+        let mut h = start(&fx, dark, lang);
+        let ctx = h.ctx.clone();
+        let sizes = [(1280.0, 800.0), (min_w, min_h), (400.0, 640.0)];
+        let act = |h: &mut H<'_>, action: UiAction| {
+            with_app(h, |a| {
+                a.dispatch(&ctx, action);
+                a.ui.toasts = Default::default();
+            })
+        };
+        let shoot_sizes = |h: &mut H<'_>, name: &str| {
+            for (w, ht) in sizes {
+                h.set_size(Vec2::new(w, ht));
+                with_app(h, |a| a.ui.sidebar.collapsed = w < 1000.0);
+                shoot(h, &format!("eqp_{name}_{w}x{ht}_{tag}"));
+            }
+            h.set_size(SIZE);
+            h.run_steps(3);
+        };
+        with_app(&mut h, |a| {
+            a.ui.right_panel = None;
+            a.navigate(Page::Library);
+            a.ui.eq_open = true;
+            a.active_output_device = Some("Headphones (USB Audio DAC with a rather long name)".into());
+            a.switch_eq_for_device();
+        });
+        shoot_sizes(&mut h, "none");
+        act(&mut h, UiAction::SaveEqPreset("HD 600".into()));
+        with_app(&mut h, |a| {
+            assert!(a.import_autoeq_text(AUTOEQ_PROFILE));
+            a.ui.toasts = Default::default();
+        });
+        act(&mut h, UiAction::SaveEqPreset("DIY イヤホン（ハーマン 2019 ターゲット・低音控えめ・L/R 別）".into()));
+        shoot_sizes(&mut h, "saved");
+        let (first, second) = {
+            let p = &h.state().as_ref().unwrap().eq_preset_library().presets;
+            (p[0].id.clone(), p[1].id.clone())
+        };
+        act(&mut h, UiAction::SetDeviceEq { device: "スピーカー (Realtek(R) High Definition Audio)".into(), assignment: DeviceEqAssignment::Preset(first.clone()) });
+        act(&mut h, UiAction::SetDeviceEq { device: "Headphones (Bluetooth)".into(), assignment: DeviceEqAssignment::Off });
+        act(&mut h, UiAction::ApplyEqPreset(first.clone()));
+        with_app(&mut h, |a| {
+            let mut eq = a.eq;
+            eq.bands_db[0] = -3.0;
+            a.set_eq(eq);
+        });
+        shoot_sizes(&mut h, "edited");
+        // Open lists: presets, preset actions, the device's EQ (positions at 1280x800; the
+        // English row is laid out a little differently, so only in Japanese).
+        if lang == Language::Ja {
+            for (name, x, y) in [("presets", 840.0, 255.0), ("actions", 1081.0, 255.0), ("device", 1052.0, 684.0)] {
+                click_at(&mut h, egui::pos2(x, y), egui::PointerButton::Primary);
+                shoot(&mut h, &format!("eqp_list_{name}_{tag}"));
+                click_at(&mut h, egui::pos2(300.0, 300.0), egui::PointerButton::Primary);
+            }
+            h.remove_cursor();
+        }
+        with_app(&mut h, |a| a.ui.eq_tab = EqTab::Parametric);
+        shoot_sizes(&mut h, "edited_parametric");
+        with_app(&mut h, |a| a.set_peq_channel_mode(lrc_player_application::infrastructure::audio::engine::PeqChannelMode::Separate));
+        shoot_sizes(&mut h, "edited_separate");
+
+        // The long filter list, L・R 別 (the tallest editor).
+        act(&mut h, UiAction::ApplyEqPreset(second.clone()));
+        with_app(&mut h, |a| a.set_peq_channel_mode(lrc_player_application::infrastructure::audio::engine::PeqChannelMode::Separate));
+        shoot_sizes(&mut h, "filters_separate");
+        act(&mut h, UiAction::ApplyEqPreset(first.clone()));
+        with_app(&mut h, |a| a.set_parametric_eq(lrc_player_application::infrastructure::audio::engine::ParametricEq { enabled: true, preamp_db: -1.0, ..Default::default() }));
+
+        // Quick menu of the transport's EQ button.
+        with_app(&mut h, |a| a.ui.eq_open = false);
+        h.run_steps(2);
+        let eq_button = h.get_by_label(h.state().as_ref().unwrap().tr().t("eq.title")).rect().center();
+        click_at(&mut h, eq_button, egui::PointerButton::Secondary);
+        shoot(&mut h, &format!("eqp_quick_menu_{tag}"));
+        h.key_press(egui::Key::Escape);
+        h.run_steps(2);
+
+        // Dialogs.
+        with_app(&mut h, |a| a.ui.eq_open = true);
+        let dialogs = [
+            ("save", EqModal::SaveAs { name: "HD 600".into(), then: None }),
+            ("rename", EqModal::Rename { id: second.clone(), name: "あ".repeat(61) }),
+            ("delete", EqModal::Delete { id: first.clone(), name: "HD 600".into() }),
+            ("replace", EqModal::Replace { then: Box::new(UiAction::ApplyEqPreset(second.clone())) }),
+            ("revert", EqModal::Replace { then: Box::new(UiAction::RevertEqPreset) }),
+        ];
+        for (name, modal) in dialogs {
+            with_app(&mut h, |a| a.ui.modal = Some(super::Modal::Eq(modal)));
+            shoot(&mut h, &format!("eqp_dialog_{name}_{tag}"));
+        }
+        with_app(&mut h, |a| a.ui.modal = None);
+
+        // Comparison.
+        act(&mut h, UiAction::OpenEqCompareSetup);
+        shoot_sizes(&mut h, "compare_setup");
+        let (a, b) = (EqCompareSource::Preset(second.clone()), EqCompareSource::Current);
+        act(&mut h, UiAction::StartEqCompare { a: a.clone(), b: b.clone(), blind: false });
+        shoot_sizes(&mut h, "compare_open");
+        act(&mut h, UiAction::StartEqCompare { a, b, blind: true });
+        for vote in [EqCompareVote::Prefer(EqCompareSlot::A), EqCompareVote::NoDifference, EqCompareVote::Prefer(EqCompareSlot::B), EqCompareVote::Prefer(EqCompareSlot::A)] {
+            act(&mut h, UiAction::VoteEqCompare(vote));
+        }
+        shoot_sizes(&mut h, "compare_blind");
+        with_app(&mut h, |a| {
+            a.engine_snapshot = Some(snapshot(processed_chain(), &fx.paths[0]));
+            a.ui.eq_open = false;
+            a.ui.signal_open = true;
+        });
+        shoot(&mut h, &format!("eqp_blind_signal_{tag}"));
+        with_app(&mut h, |a| {
+            a.ui.signal_open = false;
+            a.ui.eq_open = true;
+        });
+        act(&mut h, UiAction::RevealEqCompare);
+        shoot_sizes(&mut h, "compare_results");
+        act(&mut h, UiAction::EndEqCompare);
+
+        // Settings.
+        with_app(&mut h, |a| {
+            a.ui.eq_open = false;
+            a.navigate(Page::Settings);
+        });
+        for (w, ht) in [(1000.0, 1700.0), (min_w, 1700.0)] {
+            h.set_size(Vec2::new(w, ht));
+            with_app(&mut h, |a| a.ui.sidebar.collapsed = false);
+            shoot(&mut h, &format!("eqp_settings_{w}x{ht}_{tag}"));
+        }
+    }
+}

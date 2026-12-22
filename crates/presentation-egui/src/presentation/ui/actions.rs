@@ -135,6 +135,14 @@ pub enum EqCompareVote {
     NoDifference,
 }
 
+/// The comparison being prepared in the EQ popover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EqCompareSetup {
+    pub a: EqCompareSource,
+    pub b: EqCompareSource,
+    pub blind: bool,
+}
+
 /// What the UI may show about a running EQ comparison.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EqCompareStatus {
@@ -331,7 +339,18 @@ pub enum UiAction {
     /// What the output device does to the EQ when it comes into use (at once if it is in use).
     SetDeviceEq { device: String, assignment: DeviceEqAssignment },
 
+    /// Ask for a name, then `SaveEqPreset`.
+    AskSaveEqPreset,
+    AskRenameEqPreset(String),
+    AskDeleteEqPreset(String),
+    /// Run this action, after a confirmation if it would lose EQ settings no preset holds.
+    ConfirmEqReplace(Box<UiAction>),
+
     // ----- EQ comparison -----
+    /// Show the choice of A and B in the EQ popover.
+    OpenEqCompareSetup,
+    /// Change that choice / leave it.
+    SetEqCompareSetup(Option<EqCompareSetup>),
     /// Start comparing (a running comparison is replaced).
     StartEqCompare { a: EqCompareSource, b: EqCompareSource, blind: bool },
     /// Listen to A or B.
