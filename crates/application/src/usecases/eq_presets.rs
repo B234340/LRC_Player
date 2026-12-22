@@ -134,9 +134,10 @@ impl EqPresetLibrary {
         self.active().map(|p| p.id.as_str())
     }
 
-    /// The live EQ differs from the active preset (`false` without one).
+    /// The live EQ differs from the active preset (`false` without one). A right channel tuned
+    /// before going back to linked mode counts, although it is not heard.
     pub fn is_edited(&self, live: &EqSetup) -> bool {
-        self.active().is_some_and(|p| !p.setup.same_as(live))
+        self.active().is_some_and(|p| !p.setup.holds(live))
     }
 
     /// Replacing the live EQ would lose settings that no preset holds. An EQ without any
@@ -150,7 +151,7 @@ impl EqPresetLibrary {
                     channel_mode: parametric.channel_mode,
                     ..Default::default()
                 };
-        !blank && !self.presets.iter().any(|p| p.setup.same_as(live))
+        !blank && !self.presets.iter().any(|p| p.setup.holds(live))
     }
 
     /// Saves `live` as a new preset, which becomes the active one. Returns its id; the name
@@ -172,7 +173,7 @@ impl EqPresetLibrary {
         // Devices that were left with this preset unedited get the new version when they
         // return, not the old one as an "edit".
         for r in &mut self.device_eq.remembered {
-            if r.active_preset.as_deref() == Some(id.as_str()) && r.setup.same_as(&old) {
+            if r.active_preset.as_deref() == Some(id.as_str()) && old.holds(&r.setup) {
                 r.setup = live.normalized();
             }
         }
@@ -282,6 +283,23 @@ mod tests {
         let mut off = eq(99.0);
         off.graphic.enabled = false;
         assert!(l.is_edited(&off), "the switches are part of the preset");
+    }
+
+    /// Linked again after tuning the right channel: heard like the preset, but the right
+    /// channel would be gone.
+    #[test]
+    fn a_right_channel_kept_while_linked_is_an_edit() {
+        use crate::config::{PeqChannelModeSetting, PeqChannelSetting};
+        let mut l = EqPresetLibrary::default();
+        l.save_new("P", &eq(1.0)).unwrap();
+        let mut live = eq(1.0);
+        live.parametric.right = PeqChannelSetting { preamp_db: -2.0, filters: eq(4.0).parametric.filters };
+        assert!(l.is_edited(&live) && l.is_unsaved(&live));
+        l.overwrite_active(&live).unwrap();
+        assert!(!l.is_edited(&live) && !l.is_unsaved(&live));
+        assert_eq!(l.revert().unwrap(), live);
+        live.parametric.channel_mode = PeqChannelModeSetting::Separate;
+        assert!(l.is_edited(&live));
     }
 
     #[test]

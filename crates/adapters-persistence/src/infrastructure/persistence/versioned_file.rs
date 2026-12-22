@@ -33,7 +33,7 @@ pub enum VersionedLoad<T> {
 pub struct VersionedFile<T> {
     store: JsonStore,
     version: u32,
-    /// Why saving is refused (set when a file that must not be replaced was found).
+    /// Why saving is refused (set when loading found a file that must not be replaced).
     blocked: Mutex<Option<String>>,
     _marker: PhantomData<fn() -> T>,
 }
@@ -71,7 +71,13 @@ where
 
     pub fn load(&self) -> VersionedLoad<T> {
         let found = self.read();
-        let blocked = match &found {
+        *self.blocked.lock().unwrap_or_else(|p| p.into_inner()) = self.must_be_kept(&found);
+        found
+    }
+
+    /// Why the file `found` must not be replaced, if so.
+    fn must_be_kept(&self, found: &VersionedLoad<T>) -> Option<String> {
+        match found {
             VersionedLoad::Newer { version } => Some(format!(
                 "{} was written by a newer version of the app (format {version})",
                 self.path().display()
@@ -80,9 +86,7 @@ where
                 Some(format!("{} cannot be read or moved aside: {reason}", self.path().display()))
             }
             _ => None,
-        };
-        *self.blocked.lock().unwrap_or_else(|p| p.into_inner()) = blocked;
-        found
+        }
     }
 
     fn read(&self) -> VersionedLoad<T> {
@@ -107,12 +111,11 @@ where
     }
 
     /// Replaces the file atomically. Refused while it holds something that must be kept. The
-    /// file is looked at again first, in case another instance of the app changed it.
+    /// file is looked at again first, in case another instance of the app changed it. What is
+    /// found then refuses this save only: `value` is complete, so once the file can be read
+    /// again (another program held it) the next save may go ahead.
     pub fn save(&self, value: &T) -> Result<()> {
-        if self.save_blocked().is_none() {
-            self.load();
-        }
-        if let Some(reason) = self.save_blocked() {
+        if let Some(reason) = self.save_blocked().or_else(|| self.must_be_kept(&self.read())) {
             bail!("not saved: {reason}");
         }
         self.store.save(value)
@@ -183,6 +186,22 @@ mod tests {
             assert_eq!(std::fs::read(&kept).unwrap(), text);
             assert_eq!(file.load(), VersionedLoad::Loaded(doc(&["fresh"])));
         }
+    }
+
+    #[test]
+    fn a_file_that_is_unreadable_for_a_moment_blocks_only_that_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = open(&dir);
+        assert_eq!(file.load(), VersionedLoad::Missing);
+        file.save(&doc(&["a"])).unwrap();
+        // (a directory stands for a file another program holds: reading it fails)
+        std::fs::remove_file(file.path()).unwrap();
+        std::fs::create_dir(file.path()).unwrap();
+        assert!(file.save(&doc(&["a", "b"])).is_err());
+        assert!(file.save_blocked().is_none());
+        std::fs::remove_dir(file.path()).unwrap();
+        file.save(&doc(&["a", "b"])).unwrap();
+        assert_eq!(open(&dir).load(), VersionedLoad::Loaded(doc(&["a", "b"])));
     }
 
     #[test]

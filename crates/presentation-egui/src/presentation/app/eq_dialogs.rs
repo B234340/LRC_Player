@@ -111,8 +111,10 @@ impl GuiApp {
                 let spec = spec(tr.t("eq_preset.save_title"), 400.0, DialogButton::primary(tr.t("eq_preset.save")), None);
                 match self.preset_name_dialog(ctx, &spec, &mut name, None, tr) {
                     DialogResult::Confirm => {
-                        actions.push(UiAction::SaveEqPreset(name));
-                        actions.extend(then.map(|a| *a));
+                        actions.push(match then {
+                            Some(then) => UiAction::SaveEqPresetThen { name, then },
+                            None => UiAction::SaveEqPreset(name),
+                        });
                         None
                     }
                     DialogResult::Cancel => None,
@@ -222,12 +224,17 @@ impl GuiApp {
             let note = if Some(device) == in_use { "device_eq.in_use" } else { "device_eq.not_in_use" };
             settings_row(ui, i == 0, device, Some(tr.t(note)), |ui| {
                 ui.add_enabled_ui(self.eq_compare.is_none(), |ui| {
-                    let assigned = current != DeviceEqAssignment::Keep;
+                    let mut room = ui.available_width();
                     // Removing the assignment is the same as "do not switch".
-                    if assigned && icon_button(ui, Icon::Close, 13.0, false, tr.t("device_eq.remove")).clicked() {
-                        actions.push(set_device_eq(device, DeviceEqAssignment::Keep));
+                    if current != DeviceEqAssignment::Keep {
+                        let remove = icon_button(ui, Icon::Close, 13.0, false, tr.t("device_eq.remove"));
+                        if remove.clicked() {
+                            actions.push(set_device_eq(device, DeviceEqAssignment::Keep));
+                        }
+                        // The combo shares its line (a stacked row wraps what does not fit).
+                        room -= remove.rect.width() + ui.spacing().item_spacing.x;
                     }
-                    let w = combo_width(ui, 210.0).min(ui.available_width());
+                    let w = combo_width(ui, 210.0).min(room);
                     if let Some(choice) = device_eq_combo(ui, ("settings_device_eq", device), &library.presets, &current, w, tr) {
                         actions.push(set_device_eq(device, choice));
                     }
@@ -299,6 +306,15 @@ mod tests {
         frame(&ctx, &mut app, vec![key(egui::Key::Enter)]);
         assert!(app.ui.modal.is_none());
         assert_eq!(app.eq_preset_library().active().unwrap().name, "m m");
+
+        // Esc closes an open list or menu, not the popover around it; the next one does.
+        egui::Popup::open_id(&ctx, Id::new("some list"));
+        frame(&ctx, &mut app, vec![key(egui::Key::Escape)]);
+        assert!(app.ui.eq_open);
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![key(egui::Key::Escape)]);
+        assert!(!app.ui.eq_open);
+        app.ui.eq_open = true;
 
         // Deleting asks first; Esc keeps the preset (and the popover).
         let id = app.eq_preset_library().presets[0].id.clone();

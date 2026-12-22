@@ -785,6 +785,7 @@ impl GuiApp {
         }
         self.flush_state();
         self.flush_config_if_due(true);
+        self.flush_eq_presets();
         // Dropping the engine fades out and joins its thread.
         self.engine = None;
     }

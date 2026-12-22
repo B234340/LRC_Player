@@ -125,7 +125,9 @@ impl GuiApp {
         let dialog_open = self.ui.modal.is_some() || self.ui.details.is_some();
         if !dialog_open {
             actions.extend(shortcuts::global_shortcuts(&ctx, volume_to_linear(self.volume)));
-            let esc = !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            // (an open list or menu takes Esc for itself)
+            let free = !ctx.egui_wants_keyboard_input() && !egui::Popup::is_any_open(&ctx);
+            let esc = free && ctx.input(|i| i.key_pressed(egui::Key::Escape));
             if esc && (self.ui.eq_open || self.ui.signal_open) {
                 self.ui.eq_open = false;
                 self.ui.signal_open = false;

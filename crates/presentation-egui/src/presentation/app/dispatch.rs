@@ -377,7 +377,14 @@ impl GuiApp {
             UiAction::ExportPeqFile => self.pick_peq_export(ctx),
 
             // ----- EQ presets -----
-            UiAction::SaveEqPreset(name) => self.save_eq_preset(&name),
+            UiAction::SaveEqPreset(name) => {
+                self.save_eq_preset(&name);
+            }
+            UiAction::SaveEqPresetThen { name, then } => {
+                if self.save_eq_preset(&name) {
+                    self.dispatch(ctx, *then);
+                }
+            }
             UiAction::OverwriteEqPreset => self.overwrite_eq_preset(),
             UiAction::RenameEqPreset { id, name } => self.rename_eq_preset(&id, &name),
             UiAction::DuplicateEqPreset(id) => self.duplicate_eq_preset(&id),

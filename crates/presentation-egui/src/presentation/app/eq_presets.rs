@@ -23,7 +23,8 @@ use lrc_player_application::usecases::eq_presets::EqPresetError;
 
 use super::audio_quality::{peq_from_config, peq_to_config};
 use super::playback::{eq_from_dto, eq_to_dto};
-use super::GuiApp;
+use super::eq_dialogs::EqModal;
+use super::{GuiApp, Modal};
 
 /// Why the stored presets are neither loaded nor overwritten.
 enum Blocked {
@@ -37,6 +38,8 @@ pub(crate) struct EqPresetState {
     /// `None` without persistence, or when the data folder cannot be used.
     pub(crate) file: Option<EqPresetsFile>,
     blocked: Option<Blocked>,
+    /// The library has changes that could not be written; tried again on exit.
+    unwritten: bool,
 }
 
 impl EqPresetState {
@@ -61,7 +64,7 @@ impl EqPresetState {
             // (a file moved aside is reported with the other data files)
             VersionedLoad::Missing | VersionedLoad::Unreadable { .. } => Default::default(),
         };
-        Self { library, file: Some(file), blocked }
+        Self { library, file: Some(file), blocked, unwritten: false }
     }
 }
 
@@ -136,17 +139,32 @@ impl GuiApp {
     fn store_eq_presets(&mut self) -> anyhow::Result<()> {
         self.submit_state_now();
         self.flush_config_if_due(true);
-        match &self.eq_presets.file {
+        let result = match &self.eq_presets.file {
             Some(file) => file.save_eq_presets(&self.eq_presets.library),
             None if self.persist => Err(anyhow!("the data folder cannot be used")),
             None => Ok(()),
+        };
+        self.eq_presets.unwritten = result.is_err();
+        result
+    }
+
+    /// Exit: a last attempt at what could not be written before.
+    pub(crate) fn flush_eq_presets(&mut self) {
+        if !self.eq_presets.unwritten {
+            return;
+        }
+        if let Err(err) = self.store_eq_presets() {
+            tracing::warn!("saving the EQ presets failed: {err:#}");
         }
     }
 
-    /// Saves after an operation of the user; `done` is toasted unless saving failed.
-    pub(crate) fn save_eq_presets(&mut self, done: Option<String>) {
+    /// Saves after an operation of the user; `done` is toasted unless saving failed. Returns
+    /// whether it was saved.
+    pub(crate) fn save_eq_presets(&mut self, done: Option<String>) -> bool {
         let tr = self.tr();
-        match (self.store_eq_presets(), done) {
+        let result = self.store_eq_presets();
+        let saved = result.is_ok();
+        match (result, done) {
             (Err(err), _) => {
                 tracing::warn!("saving the EQ presets failed: {err:#}");
                 self.toast_error(tr.f("toast.eq_presets_save_failed", &[&format!("{err:#}")]));
@@ -154,6 +172,7 @@ impl GuiApp {
             (Ok(()), Some(text)) => self.toast_success(text),
             (Ok(()), None) => {}
         }
+        saved
     }
 
     pub(crate) fn toast_eq_preset_error(&mut self, err: EqPresetError) {
@@ -172,27 +191,38 @@ impl GuiApp {
     // ---- presets ----
 
     /// Runs `op` on the library (with the EQ in use), then saves and toasts the text it gives.
-    /// Refused during a comparison.
+    /// Refused during a comparison. If saving fails, the library goes back to what it was (so
+    /// an EQ does not pass for saved), unless `op` changed the EQ in use. Returns whether it
+    /// was done and saved.
     fn edit_eq_presets(
         &mut self,
         op: impl FnOnce(&mut GuiApp, &EqSetup) -> Result<Option<String>, EqPresetError>,
-    ) {
+    ) -> bool {
         if self.refuse_during_eq_compare() {
-            return;
+            return false;
         }
         let live = self.live_eq();
-        match op(self, &live) {
+        let before = (self.eq_presets.library.clone(), self.eq_presets.unwritten);
+        let saved = match op(self, &live) {
             Ok(done) => self.save_eq_presets(done),
-            Err(err) => self.toast_eq_preset_error(err),
+            Err(err) => {
+                self.toast_eq_preset_error(err);
+                return false;
+            }
+        };
+        if !saved && self.live_eq() == live {
+            (self.eq_presets.library, self.eq_presets.unwritten) = before;
         }
+        saved
     }
 
-    /// Saves the EQ in use as a new preset (numbered when the name is taken).
-    pub fn save_eq_preset(&mut self, name: &str) {
+    /// Saves the EQ in use as a new preset (numbered when the name is taken). Returns whether
+    /// it is on disk.
+    pub fn save_eq_preset(&mut self, name: &str) -> bool {
         self.edit_eq_presets(|app, live| {
             let id = app.eq_presets.library.save_new(name, live)?;
             Ok(Some(app.tr().f("toast.eq_preset_saved", &[&app.eq_preset_name(&id)])))
-        });
+        })
     }
 
     /// Stores the EQ in use in the active preset.
@@ -263,16 +293,28 @@ impl GuiApp {
             return;
         }
         // The EQ to remember for the old device is the user's, not a candidate.
+        let compared = self.eq_compare.is_some();
         self.stop_eq_compare("toast.eq_compare_device");
         let live = self.live_eq();
+        let unsaved = self.eq_unsaved();
         let change = self.eq_presets.library.device_changed(Some(&device), &live);
+        let switched = change.switch.is_some();
         if let Some(switch) = change.switch {
             self.apply_device_switch(switch);
         }
+        // An open dialog about the EQ that is gone would now act on another one.
+        if (switched || compared) && matches!(self.ui.modal, Some(Modal::Eq(EqModal::SaveAs { .. } | EqModal::Replace { .. }))) {
+            self.ui.modal = None;
+        }
         if change.save {
-            // Not an operation of the user: no toast. A blocked file was reported at startup.
             if let Err(err) = self.store_eq_presets() {
                 tracing::warn!("saving the EQ of the output devices failed: {err:#}");
+                // Not an operation of the user, so quiet unless settings are at stake: the
+                // old device's EQ is now in memory only.
+                if switched && unsaved {
+                    let text = self.tr().f("toast.device_eq_not_stored", &[&format!("{err:#}")]);
+                    self.toast_error(text);
+                }
             }
         }
     }
@@ -460,6 +502,42 @@ mod tests {
         assert_eq!(stored(dir.path()), *app.eq_preset_library());
     }
 
+    /// While the file cannot be written: an unsaved EQ does not pass for saved, "save and
+    /// switch" does not switch, and an automatic switch that leaves it in memory only says so.
+    /// It is written on exit if that works again.
+    #[test]
+    fn a_failed_save_loses_nothing_silently() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, mut app) = app_in(dir.path());
+        device(&mut app, Some("Speakers"));
+        app.set_parametric_eq(peq(3.0));
+        assert!(app.save_eq_preset("IEM"));
+        let iem = id_of(&app, "IEM");
+        app.set_device_eq("DAC", DeviceEqAssignment::Preset(iem.clone()));
+        app.set_parametric_eq(peq(1.0));
+        let path = dir.path().join("eq_presets.json");
+        std::fs::rename(&path, dir.path().join("away")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        let before = app.eq_preset_library().clone();
+        let then = Box::new(UiAction::ApplyEqPreset(iem));
+        app.dispatch(&ctx, UiAction::SaveEqPresetThen { name: "Edits".into(), then });
+        assert!(last_toast(&app).contains("保存できませんでした"), "{}", last_toast(&app));
+        assert_eq!((app.eq_preset_library(), &app.peq), (&before, &peq(1.0)));
+        assert!(app.eq_unsaved());
+
+        app.ui.modal = Some(Modal::Eq(EqModal::SaveAs { name: "Speakers".into(), then: None }));
+        device(&mut app, Some("DAC"));
+        assert_eq!(app.peq, peq(3.0));
+        assert!(app.ui.modal.is_none(), "the dialog was about the other EQ");
+        assert!(last_toast(&app).contains("記録できませんでした"), "{}", last_toast(&app));
+
+        std::fs::remove_dir(&path).unwrap();
+        app.shutdown();
+        assert_eq!(stored(dir.path()), *app.eq_preset_library());
+        assert_eq!(stored(dir.path()).device_eq.remembered[0].setup.parametric, peq_to_config(&peq(1.0)));
+    }
+
     /// A file of a newer version: a notice, the app works, the file stays, failed saves are said.
     #[test]
     fn a_newer_preset_file_is_not_touched() {
@@ -474,6 +552,7 @@ mod tests {
         assert_eq!(app.ui.toasts.len(), toasts, "bookkeeping fails quietly");
         app.save_eq_preset("X");
         assert!(last_toast(&app).contains("保存できませんでした"), "{}", last_toast(&app));
+        assert!(app.eq_preset_library().presets.is_empty(), "not saved: not in the list either");
         assert_eq!(std::fs::read_to_string(dir.path().join("eq_presets.json")).unwrap(), text);
     }
 }

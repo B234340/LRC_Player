@@ -404,10 +404,12 @@ impl GuiApp {
             return;
         }
         self.config.auto_headroom = on;
-        if let Some(engine) = &self.engine {
+        if self.eq_compare.is_some() {
+            // Together with the candidate's new trim: in between it could be far too loud.
+            self.rematch_eq_compare();
+        } else if let Some(engine) = &self.engine {
             engine.set_auto_headroom(on);
         }
-        self.rematch_eq_compare();
         self.save_config();
     }
 

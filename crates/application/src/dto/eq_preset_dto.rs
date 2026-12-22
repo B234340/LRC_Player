@@ -185,6 +185,22 @@ impl EqSetup {
                     && peq_filters(&pa.right.filters).eq(peq_filters(&pb.right.filters))))
     }
 
+    /// Nothing of `live` is lost when `self` takes its place: [`EqSetup::same_as`], and a right
+    /// channel that `live` keeps for the next switch to separate mode is in `self` too (or is
+    /// what that switch would start from anyway). Does not allocate: used every frame.
+    pub fn holds(&self, live: &EqSetup) -> bool {
+        let same_set = |a: (f32, &[PeqFilterSetting]), b: (f32, &[PeqFilterSetting])| {
+            peq_db(a.0) == peq_db(b.0) && peq_filters(a.1).eq(peq_filters(b.1))
+        };
+        let (saved, p) = (&self.parametric, &live.parametric);
+        let right = (p.right.preamp_db, &p.right.filters[..]);
+        self.same_as(live)
+            && (p.channel_mode == PeqChannelModeSetting::Separate
+                || same_set(right, (0.0, &[]))
+                || same_set(right, (p.preamp_db, &p.filters))
+                || same_set(right, (saved.right.preamp_db, &saved.right.filters)))
+    }
+
     /// The same values with both EQs switched off.
     pub fn switched_off(&self) -> EqSetup {
         let mut off = self.normalized();
@@ -253,6 +269,11 @@ mod tests {
         let mut other = base.clone();
         other.parametric.right = PeqChannelSetting::default();
         assert!(other.same_as(&base));
+        // ... to the ear. But it is lost with a setup that does not have it.
+        assert!(!other.holds(&base), "a tuned right channel");
+        assert!(base.holds(&base) && base.holds(&other), "the same one, none");
+        base.parametric.right = PeqChannelSetting { preamp_db: 0.0, filters: base.parametric.filters.clone() };
+        assert!(other.holds(&base), "a copy of the shared set");
     }
 
     #[test]

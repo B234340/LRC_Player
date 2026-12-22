@@ -167,7 +167,7 @@ impl GuiApp {
     fn send_eq_candidate(&self) {
         if let (Some(engine), Some(session)) = (&self.engine, &self.eq_compare) {
             let c = session.audible();
-            engine.set_eq_chain(c.eq, c.peq.clone(), c.trim_db);
+            engine.set_eq_chain_and_headroom(c.eq, c.peq.clone(), c.trim_db, session.matched_for.1);
         }
     }
 
@@ -575,6 +575,13 @@ mod tests {
             -lrc_player_application::infrastructure::audio::engine::combined_response_db(&app.eq, &app.peq, PeqSide::Left, 48_000, &[1000.0])[0]
         };
         expect(&app, true, true, headroom(&app));
+        // Auto headroom switched off while comparing: with the candidate's new trim at once,
+        // and still off afterwards.
+        app.start_eq_compare(Current, Off, false);
+        app.set_auto_headroom(false);
+        expect(&app, true, true, trims(&app)[0]);
+        app.end_eq_compare();
+        expect(&app, true, true, 0.0);
     }
 
     /// Every pixel is the same whichever side is A: popover, transport, signal popover and
