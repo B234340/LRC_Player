@@ -158,7 +158,7 @@ impl Redactor {
         for (i, (name, _)) in self.devices.iter().enumerate() {
             let mark = format!("{MARK_START}{i}{MARK_END}");
             // (as `{name:?}` writes it, and as it is)
-            text = text.replace(&format!("{name:?}"), &mark).replace(name.as_str(), &mark);
+            text = replace_words(&text.replace(&format!("{name:?}"), &mark), name, &mark);
         }
         text
     }
@@ -182,6 +182,24 @@ fn at_word_edges(text: &[char], start: usize, len: usize) -> bool {
     let joined = |a: Option<&char>, b: Option<&char>| a.is_some_and(char::is_ascii_alphanumeric) && b.is_some_and(char::is_ascii_alphanumeric);
     let before = start.checked_sub(1).and_then(|i| text.get(i));
     !joined(before, text.get(start)) && !joined(text.get(start + len - 1), text.get(start + len))
+}
+
+/// Replaces `name` where it is not a part of a longer word ("default" in "defaults").
+fn replace_words(text: &str, name: &str, by: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let joined = |a: Option<char>, b: Option<char>| a.is_some_and(|c| c.is_ascii_alphanumeric()) && b.is_some_and(|c| c.is_ascii_alphanumeric());
+    for (at, found) in text.match_indices(name) {
+        let end = at + found.len();
+        if joined(text[..at].chars().next_back(), name.chars().next()) || joined(name.chars().next_back(), text[end..].chars().next()) {
+            continue;
+        }
+        out.push_str(&text[copied..at]);
+        out.push_str(by);
+        copied = end;
+    }
+    out.push_str(&text[copied..]);
+    out
 }
 
 /// Without control characters and the characters used as marks.
@@ -282,13 +300,25 @@ fn hide_urls(text: &str) -> String {
     hide_from(text, start, URL)
 }
 
+/// Panic messages of the standard library with code in backticks.
+const STD_PHRASES: &[&str] = &[
+    "called `Option::unwrap()` on a `None` value",
+    "called `Result::unwrap()` on an `Err` value",
+    "called `Result::unwrap_err()` on an `Ok` value",
+    "assertion `left == right` failed",
+    "assertion `left != right` failed",
+];
+
 /// Hides what is in quotes, from the first quote to the last: names with quotes in them cannot
 /// be told from two names.
 fn hide_quoted(text: &str) -> String {
     let replacement = |inside: &str| if find_path(inside).is_some() { PATH } else { TEXT };
     let mut text = text.to_string();
-    if let Some(open) = text.find('"') {
-        match text.rfind('"').filter(|&close| close > open) {
+    // Backticks: the standard library puts the text around them that a slice was out of.
+    for quote in ['`', '"'] {
+        let from = if quote == '`' { STD_PHRASES.iter().filter_map(|p| Some(text.find(p)? + p.len())).max().unwrap_or(0) } else { 0 };
+        let Some(open) = text[from..].find(quote).map(|i| i + from) else { continue };
+        match text.rfind(quote).filter(|&close| close > open) {
             Some(close) => {
                 let hidden = replacement(&text[open + 1..close]);
                 text.replace_range(open..=close, hidden);
@@ -385,12 +415,20 @@ fn find_path(text: &str) -> Option<usize> {
     })
 }
 
-/// Position after a word or key that is followed by a name (not by a device name).
+/// Position after a word or key that is followed by a name. A device name there may stay, but
+/// not what comes after it.
 fn find_named(text: &str) -> Option<usize> {
     let lower = text.to_ascii_lowercase();
-    let is_name = |at: usize| {
-        let rest = text[at..].trim_start();
-        !rest.is_empty() && !rest.starts_with(MARK_START)
+    let name_at = |at: usize| {
+        let mut rest = text[at..].trim_start();
+        while let Some(end) = rest.find(MARK_END).filter(|_| rest.starts_with(MARK_START)) {
+            let after = &rest[end + MARK_END.len_utf8()..];
+            if harmless_end(after) == after {
+                return None;
+            }
+            rest = after.trim_start();
+        }
+        (!rest.is_empty()).then(|| text.len() - rest.len())
     };
     let words = NAMING_WORDS.iter().flat_map(|w| lower.match_indices(w).map(|(at, w)| at + w.len()));
     let keys = NAMING_KEYS.iter().flat_map(|key| {
@@ -403,8 +441,7 @@ fn find_named(text: &str) -> Option<usize> {
             (separated && !own && !lower[..at].ends_with(word)).then_some(end + 1)
         })
     });
-    let at = words.chain(keys).filter(|&at| is_name(at)).min()?;
-    Some(at + text[at..].len() - text[at..].trim_start().len())
+    words.chain(keys).filter_map(name_at).min()
 }
 
 /// Something that looks like (a part of) a name although nothing announces it: a file name, a
@@ -619,6 +656,49 @@ mod tests {
         // An unknown device is not told from a name.
         assert_eq!(message("device \"Other\" is gone"), "device <text> is gone");
         assert_eq!(message("\u{E000}0\u{E001} x"), " 0  x", "marks in the log are not taken for ours");
+    }
+
+    #[test]
+    fn only_the_device_name_itself_stays() {
+        let r = Redactor::new(&KnownNames { devices: names(&["Headphones", "default"]), ..Default::default() });
+        let message = |m: &str| r.log(&format!("2026-12-22T10:00:00.1Z  WARN lrc_player::x: {m}")).split_once("x: ").unwrap().1.trim_end().to_string();
+        assert_eq!(message("album art: 1200 px cover from ITunes for Headphones / Secret Album"), "album art: 1200 px cover from ITunes for Headphones <text>");
+        assert_eq!(message("album art lookup failed for default Song / Secret"), "album art lookup failed for default <text>");
+        assert_eq!(message("title=Headphones Song"), "title=Headphones <text>");
+        assert_eq!(message("opening failed for Headphones: timed out"), "opening failed for Headphones: timed out");
+        assert_eq!(message("no stream for default"), "no stream for default");
+        assert_eq!(message("lookup failed for defaults"), "lookup failed for <text>", "a part of a word is no device");
+    }
+
+    #[test]
+    fn text_quoted_by_a_panic_goes() {
+        // The real messages of the installed standard library.
+        fn panic_text(f: impl FnOnce() + std::panic::UnwindSafe) -> String {
+            let payload = std::panic::catch_unwind(f).unwrap_err();
+            payload.downcast_ref::<String>().cloned().unwrap_or_else(|| payload.downcast_ref::<&str>().unwrap().to_string())
+        }
+        let long = format!("{}é", "Never gonna give you up ".repeat(20));
+        let inside = long.len() - 1;
+        let ascii = "Never gonna give you up".to_string();
+        let quoted = "Never `gonna` give \"you\" up".to_string();
+        let lines = "Never gonna\ngive you up".to_string();
+        let messages = [
+            panic_text(move || _ = std::hint::black_box(&ascii[40..]).len()),
+            panic_text(move || _ = std::hint::black_box(&long[inside..]).len()),
+            panic_text(move || _ = std::hint::black_box(&quoted[40..]).len()),
+            panic_text(move || _ = std::hint::black_box(&lines[40..]).len()),
+            "byte index 40 is out of bounds of `Never gonna".to_string(),
+        ];
+        for m in messages {
+            assert!(m.contains("Never"), "{m}");
+            let out = redactor().log(&format!("panic in thread 'main' at b.rs:1: {m}"));
+            assert!(out.starts_with("panic in thread 'main' at b.rs:1: ") && out.contains("<text>"), "{out}");
+            assert!(!["Never", "gonna", "give", "you", "up"].iter().any(|w| out.contains(w)), "{m} -> {out}");
+        }
+        for m in ["called `Option::unwrap()` on a `None` value", "assertion `left == right` failed"] {
+            assert_eq!(message(m), m);
+        }
+        assert_eq!(message("called `Result::unwrap()` on an `Err` value: `My Song`"), "called `Result::unwrap()` on an `Err` value: <text>");
     }
 
     #[test]
