@@ -3,7 +3,7 @@
 //! behind) with a clock. Drawn by the app itself (`app/ambient.rs`) and by the screen saver.
 //!
 //! Against burn-in the text is a warm, softened white, everything is dimmed (`brightness`) and
-//! drifts slowly ([`burn_in_shift`]), the parts change sides with every track, and the
+//! drifts slowly ([`drift`]), the parts change sides with every track, and the
 //! background can be black. The pointer and the controls show only for a moment after the mouse
 //! moved.
 //!
@@ -176,22 +176,36 @@ const FADE_OUT_S: f64 = 0.5;
 const FADE_IN_S: f64 = 1.0;
 /// How long the controls stay after the pointer moved.
 const CONTROLS_S: f64 = 3.0;
-/// Farthest the picture moves from its place, in units of the layout.
-const SHIFT_MAX: Vec2 = Vec2::new(96.0, 56.0);
+/// Speed of the drift to the side and up or down, in units of the layout per minute: 300 along
+/// the way.
+const DRIFT_SPEED: (f64, f64) = (250.0, 165.8);
+/// Nearest the picture comes to the edges of the screen.
+const EDGE: f32 = 4.0;
 /// Time between two frames of the drift: each is a fraction of a pixel on, so no step is seen.
-pub const DRIFT_FRAME: std::time::Duration = std::time::Duration::from_millis(50);
+pub const DRIFT_FRAME: std::time::Duration = std::time::Duration::from_millis(33);
 
 const TEXT: Color32 = theme::WARM_WHITE;
 // (translucent: they sit on the blurred cover)
 const MUTED: Color32 = Color32::from_rgba_premultiplied(153, 143, 127, 170);
 const FAINT: Color32 = Color32::from_rgba_premultiplied(45, 42, 37, 50);
 
-/// Offset of the whole picture at a time, each axis within `-1..=1`. A slow drift (at most
-/// 0.9 per minute, from one side to the other in about 3.5 minutes). The two periods have no common multiple, so the picture
-/// does not keep returning to the same places.
-pub fn burn_in_shift(minutes: f64) -> Vec2 {
-    let m = minutes.rem_euclid(1_000_000.0);
-    vec2((m * 0.90).sin() as f32, (m * 0.67 + 1.0).sin() as f32)
+/// Where the picture is within the `free` space of the screen (`0..=free` on each axis): it goes
+/// at a constant speed and turns back at the edges.
+fn drift(minutes: f64, free: Vec2) -> Vec2 {
+    let axis = |speed: f64, free: f32| {
+        let free = f64::from(free);
+        if free < 1.0 {
+            return free.max(0.0) as f32 / 2.0;
+        }
+        let way = (minutes * speed).rem_euclid(free * 2.0);
+        way.min(free * 2.0 - way) as f32
+    };
+    vec2(axis(DRIFT_SPEED.0, free.x), axis(DRIFT_SPEED.1, free.y))
+}
+
+/// Moves a picture with these bounds from its place in the layout to where it is now.
+fn drift_from(bounds: Rect, size: Vec2, minutes: f64) -> Vec2 {
+    Vec2::splat(EDGE) + drift(minutes, size - Vec2::splat(2.0 * EDGE) - bounds.size()) - bounds.min.to_vec2()
 }
 
 /// While the display is shown nothing is rounded to whole pixels, or the drift would go in
@@ -237,11 +251,17 @@ fn unit(full: Rect) -> f32 {
     (full.width() / width).min(full.height() / 800.0).clamp(0.4, 4.0)
 }
 
-/// Margins (more than [`SHIFT_MAX`]), in units of the layout like everything here.
-const MARGIN: Vec2 = Vec2::new(104.0, 62.0);
+/// Margin that gives the parts their size, the same on all sides, in units of the layout like everything here. The
+/// picture as a whole moves through it, up to [`EDGE`].
+const MARGIN: f32 = 120.0;
+/// Its largest share of the height of an upright screen: one that is hardly upright has little
+/// room for cover and lyrics below each other.
+const MARGIN_SHARE: f32 = 0.087;
 const COL_GAP: f32 = 56.0;
-/// Widest lyrics column; beyond it the columns are centered as a group.
-const COLUMN_MAX: f32 = 760.0;
+/// Widest lyrics column beside the cover, and largest lyrics below it: the rest of the screen is
+/// room to move.
+const COLUMN_MAX: f32 = 500.0;
+const STACK_LYRICS_MAX: Vec2 = Vec2::new(580.0, 360.0);
 /// Title, artist, album and progress under the cover, and the space above them.
 const INFO_H: f32 = 142.0;
 const INFO_GAP: f32 = 20.0;
@@ -249,6 +269,8 @@ const INFO_GAP: f32 = 20.0;
 const CLOCK_H: f32 = 144.0;
 /// The same in the upright layout, date below.
 const CLOCK_STACK_H: f32 = 206.0;
+/// Room for the clock with nothing else on the screen.
+const CLOCK_ALONE: Vec2 = Vec2::new(520.0, 300.0);
 /// Height the lyrics keep below the cover on screens that are hardly upright.
 const LYRICS_MIN: f32 = 180.0;
 /// Left padding of the lines in the lyrics view, so the clock starts where they do.
@@ -266,6 +288,16 @@ struct Places {
 }
 
 impl Places {
+    /// Everything that is drawn.
+    fn bounds(&self) -> Rect {
+        [self.clock, self.lyrics].into_iter().flatten().fold(self.art.union(self.info), Rect::union)
+    }
+
+    fn translate(self, by: Vec2) -> Self {
+        let m = |r: Rect| r.translate(by);
+        Self { art: m(self.art), info: m(self.info), clock: self.clock.map(m), lyrics: self.lyrics.map(m), wide: self.wide }
+    }
+
     /// The other arrangement: left and right exchanged; on an upright screen cover and lyrics
     /// below the clock, which stays at the top.
     fn exchanged(self, size: Vec2) -> Self {
@@ -273,7 +305,7 @@ impl Places {
             let m = |r: Rect| Rect::from_min_max(pos2(size.x - r.right(), r.top()), pos2(size.x - r.left(), r.bottom()));
             return Self { art: m(self.art), info: m(self.info), clock: self.clock.map(m), lyrics: self.lyrics.map(m), wide: true };
         }
-        let (top, bottom) = (self.clock.map_or(MARGIN.y, |c| c.bottom()), size.y - MARGIN.y);
+        let (top, bottom) = (self.clock.map_or(self.bounds().top(), |c| c.bottom()), self.bounds().bottom());
         let m = |r: Rect| r.translate(vec2(0.0, top + bottom - r.bottom() - r.top()));
         // (title and progress stay below the cover)
         let block = self.art.union(self.info);
@@ -283,7 +315,8 @@ impl Places {
 }
 
 fn places(size: Vec2, clock: bool, lyrics: bool) -> Places {
-    let inner = Rect::from_min_size(egui::Pos2::ZERO, size).shrink2(MARGIN);
+    let margin = if size.x < size.y { MARGIN.min(size.y * MARGIN_SHARE) } else { MARGIN };
+    let inner = Rect::from_min_size(egui::Pos2::ZERO, size).shrink(margin);
     let block = |top: f32, center: f32, art: f32| {
         let art = Rect::from_min_size(pos2(center - art / 2.0, top), Vec2::splat(art));
         let w = art.width().max(320.0).min(inner.width());
@@ -312,11 +345,13 @@ fn places(size: Vec2, clock: bool, lyrics: bool) -> Places {
     let art = art.min(inner.width() * 0.98).max(80.0);
     let start = if lyrics { top } else { top + ((room - art - below) / 2.0).max(0.0) };
     let (art, info) = block(start, inner.center().x, art);
+    let column = Rect::from_center_size(inner.center(), vec2(inner.width().min(STACK_LYRICS_MAX.x), inner.height()));
+    let lyrics_top = info.bottom() + INFO_GAP;
     Places {
         art,
         info,
-        clock: clock.then(|| Rect::from_min_max(inner.min, pos2(inner.right(), top))),
-        lyrics: lyrics.then(|| Rect::from_min_max(pos2(inner.left(), info.bottom() + INFO_GAP), inner.max)),
+        clock: clock.then(|| Rect::from_min_max(column.min, pos2(column.right(), top))),
+        lyrics: lyrics.then(|| Rect::from_min_max(pos2(column.left(), lyrics_top), pos2(column.right(), column.bottom().min(lyrics_top + STACK_LYRICS_MAX.y)))),
         wide: false,
     }
 }
@@ -347,9 +382,7 @@ pub fn ambient_view(ui: &mut Ui, props: &AmbientProps<'_>, state: &mut AmbientVi
     }
 
     let u = unit(full);
-    let shift = burn_in_shift(props.minutes) * SHIFT_MAX * u;
-    let area = full.translate(shift);
-    let mut content = ui.new_child(UiBuilder::new().max_rect(area));
+    let mut content = ui.new_child(UiBuilder::new().max_rect(full));
     content.set_clip_rect(full);
     content.set_opacity(if props.brightness.is_finite() { props.brightness.clamp(0.1, 1.0) } else { 1.0 });
 
@@ -398,7 +431,7 @@ pub fn ambient_view(ui: &mut Ui, props: &AmbientProps<'_>, state: &mut AmbientVi
         }
 
         content.multiply_opacity(smooth(shown));
-        let mut draw = |s: &Scene<'_>, view: &mut LyricsViewState| scene(&mut content, s, props, view, full.size(), area, u);
+        let mut draw = |s: &Scene<'_>, view: &mut LyricsViewState| scene(&mut content, s, props, view, full, u);
         let art = match &mut c.old {
             Some(old) => {
                 let mut view = std::mem::take(&mut old.view);
@@ -427,13 +460,15 @@ pub fn ambient_view(ui: &mut Ui, props: &AmbientProps<'_>, state: &mut AmbientVi
         state.change = Change::default();
         state.backdrops.clear();
         if let Some(t) = props.clock {
-            big_clock(&content, t, props.tr.lang, area.center(), 170.0 * u);
+            let size = full.size() / u;
+            let bounds = Rect::from_center_size((size / 2.0).to_pos2(), CLOCK_ALONE);
+            big_clock(&content, t, props.tr.lang, full.center() + drift_from(bounds, size, props.minutes) * u, 170.0 * u);
         }
     }
 
     if let Some(notice) = props.notice {
         let font = text::font_id(notice, 18.0 * u.max(0.7), true);
-        content.painter().text(area.right_top() + vec2(-48.0, 40.0) * u, Align2::RIGHT_TOP, notice, font, TEXT);
+        content.painter().text(full.right_top() + vec2(-48.0, 40.0) * u, Align2::RIGHT_TOP, notice, font, TEXT);
     }
 
     // ---- controls (not dimmed: they are there for a moment) ----
@@ -475,12 +510,15 @@ fn backdrop(ui: &mut Ui, props: &AmbientProps<'_>, layers: &mut Vec<Backdrop>, f
 }
 
 /// Draws a track with the clock; returns the side of the cover.
-fn scene(ui: &mut Ui, s: &Scene<'_>, props: &AmbientProps<'_>, view: &mut LyricsViewState, size: Vec2, area: Rect, u: f32) -> f32 {
-    let place = |r: Rect| Rect::from_min_max(area.min + r.min.to_vec2() * u, area.min + r.max.to_vec2() * u);
-    let mut p = places(size / u, props.clock.is_some(), s.lyrics.is_some());
+fn scene(ui: &mut Ui, s: &Scene<'_>, props: &AmbientProps<'_>, view: &mut LyricsViewState, full: Rect, u: f32) -> f32 {
+    let size = full.size() / u;
+    let place = |r: Rect| Rect::from_min_max(full.min + r.min.to_vec2() * u, full.min + r.max.to_vec2() * u);
+    let mut p = places(size, props.clock.is_some(), s.lyrics.is_some());
     if s.track_no % 2 == 1 {
-        p = p.exchanged(size / u);
+        p = p.exchanged(size);
     }
+    // (all parts together)
+    p = p.translate(drift_from(p.bounds(), size, props.minutes));
     let art = place(p.art);
     paint_shadow(ui.painter(), art, (14.0 * u) as u8, (36.0 * u).min(120.0) as u8, 140);
     paint_artwork(ui, art, s.artwork.map(Tex::from), (14.0 * u) as u8, s.seed);
@@ -589,23 +627,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_picture_keeps_moving_and_stays_near_its_place() {
-        for m in 0..5_000 {
-            let m = f64::from(m);
-            let a = burn_in_shift(m);
-            assert!(a.x.abs() <= 1.0 && a.y.abs() <= 1.0);
-            let moved = (1..=10).map(|n| (burn_in_shift(m + f64::from(n)) - a).length()).fold(0.0, f32::max);
-            assert!(moved > 0.3, "from minute {m} it stays in place");
+    fn the_picture_moves_at_one_speed_through_all_of_its_room() {
+        let free = vec2(344.0, 116.0);
+        let start = 29_000_000.0;
+        let mut seen = Rect::NOTHING;
+        let frame = DRIFT_FRAME.as_secs_f64() / 60.0;
+        for n in 0..2_400 {
+            let m = start + f64::from(n) * 0.05;
+            let a = drift(m, free);
+            seen.extend_with(a.to_pos2());
             // From frame to frame it is a fraction of a pixel, on a 4K screen too (unit 2.7).
-            let step = (burn_in_shift(m + DRIFT_FRAME.as_secs_f64() / 60.0) - a) * SHIFT_MAX * 2.7;
-            assert!(step.x.abs() < 0.25 && step.y.abs() < 0.25, "a jump at minute {m}");
+            let step = (drift(m + frame, free) - a) * 2.7;
+            assert!(step.x.abs() < 0.4 && step.y.abs() < 0.4, "a jump at minute {m}");
         }
-        // Over an evening every quarter of the range is used.
-        for quarter in 0..4 {
-            let (lo, hi) = (-1.0 + quarter as f32 * 0.5, -0.5 + quarter as f32 * 0.5);
-            let at = |m: i32| burn_in_shift(f64::from(m));
-            assert!((0..240).any(|m| (lo..=hi).contains(&at(m).x)) && (0..240).any(|m| (lo..=hi).contains(&at(m).y)));
-        }
+        assert!(Rect::from_min_size(egui::Pos2::ZERO, free).expand(0.01).contains_rect(seen));
+        assert!(seen.width() > free.x - 6.0 && seen.height() > free.y - 6.0, "{seen:?}");
+        // Between two turns: 300 in a minute.
+        let way = (0..20).map(|n| (drift(start + f64::from(n + 1) * 0.05, vec2(1e6, 1e6)) - drift(start + f64::from(n) * 0.05, vec2(1e6, 1e6))).length()).sum::<f32>();
+        assert!((way - 300.0).abs() < 1.0, "{way}");
+        // No room: it stays in the middle.
+        assert_eq!(drift(start, vec2(-10.0, 0.0)), Vec2::ZERO);
     }
 
     #[test]
@@ -613,7 +654,7 @@ mod tests {
         for size in [[1280.0, 800.0], [1920.0, 1080.0], [3440.0, 1440.0], [1024.0, 768.0], [800.0, 1280.0], [1080.0, 1920.0], [1000.0, 1010.0], [640.0, 480.0]] {
             let full = Rect::from_min_size(egui::Pos2::ZERO, size.into());
             let size = full.size() / unit(full);
-            let screen = Rect::from_min_size(egui::Pos2::ZERO, size).shrink2(SHIFT_MAX);
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
             for (clock, lyrics) in [(true, true), (true, false), (false, true), (false, false)] {
                 for p in [places(size, clock, lyrics), places(size, clock, lyrics).exchanged(size)] {
                     assert_eq!((p.clock.is_some(), p.lyrics.is_some()), (clock, lyrics));
@@ -621,6 +662,12 @@ mod tests {
                     for (i, a) in parts.iter().enumerate() {
                         assert!(a.is_positive() && screen.expand(0.5).contains_rect(*a), "{size:?} {p:?}");
                         assert!(parts[i + 1..].iter().all(|b| !a.shrink(0.5).intersects(*b)), "{size:?} {p:?}");
+                    }
+                    // Wherever it drifts, all of it stays on the screen.
+                    for m in 0..200 {
+                        let b = p.bounds();
+                        let b = b.translate(drift_from(b, size, f64::from(m) * 0.37));
+                        assert!(screen.shrink(EDGE - 0.1).contains_rect(b), "{size:?} {b:?}");
                     }
                     assert!(p.lyrics.is_none_or(|l| l.height() > 170.0 && l.width() > 380.0), "{size:?} {p:?}");
                 }
