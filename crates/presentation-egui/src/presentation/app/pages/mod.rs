@@ -156,6 +156,14 @@ pub(crate) fn loading(ui: &mut Ui, text: &str) {
 
 impl GuiApp {
     pub(crate) fn page_ui(&mut self, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
+        if self.ui.lyric_editor.is_some() {
+            let mut actions = Vec::new();
+            shell::page_frame(&theme::palette(ui)).show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                actions = self.lyric_editor_ui(ui, tr);
+            });
+            return actions;
+        }
         if self.ui.page == Page::NowPlaying {
             return now_playing::show(self, ui, tr);
         }

@@ -170,6 +170,7 @@ impl GuiApp {
                 && !self.play_path.is_empty()
                 && self.lyrics_discovered_for == self.play_path
                 && self.lyrics_candidates.is_empty()
+                && !self.lyrics_in_editor()
                 && !self.ui.fetch_tried.contains(&self.play_path);
             if auto {
                 self.start_lyrics_fetch(ctx, false);

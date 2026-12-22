@@ -229,6 +229,7 @@ impl GuiApp {
                 continue;
             }
             if let Some(info) = result.info {
+                self.ui.tag_lyrics = info.lyrics.filter(|t| !t.trim().is_empty()).map(|t| (self.play_path.clone(), t.into()));
                 if self.play_duration_ms.is_none() {
                     self.play_duration_ms = info.duration_ms;
                 }

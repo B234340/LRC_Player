@@ -24,6 +24,16 @@ pub fn format_duration_opt(ms: Option<u64>) -> String {
     }
 }
 
+/// Time of a lyric line as in an `.lrc`: `mm:ss.xx`, with a third digit only when needed.
+pub fn format_lyric_time(ms: u64) -> String {
+    let (minutes, seconds, millis) = (ms / 60_000, ms / 1000 % 60, ms % 1000);
+    if millis % 10 == 0 {
+        format!("{minutes:02}:{seconds:02}.{:02}", millis / 10)
+    } else {
+        format!("{minutes:02}:{seconds:02}.{millis:03}")
+    }
+}
+
 /// Lyric offset like `+0.30 s` / `−1.50 s` / `±0.00 s`.
 pub fn format_offset(ms: i64) -> String {
     let sign = match ms.signum() {

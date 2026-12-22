@@ -234,7 +234,7 @@ impl GuiApp {
             self.pending_error_skip = false;
             self.consecutive_errors += 1;
             let len = self.queue.len();
-            if let Some(index) = self.navigator.next_manual(self.current_queue_index, len) {
+            if let Some(index) = self.navigator.next_manual(self.current_queue_index, len).filter(|_| !self.editor_holds_playback()) {
                 if Some(index) != self.current_queue_index {
                     let tr = self.tr();
                     self.toast_warning(tr.t("toast.playback_skip").to_string());
@@ -274,7 +274,7 @@ impl GuiApp {
                 // Nothing was queued for gapless playback; follow the rules once more in case
                 // the queue changed right at the boundary, otherwise stop at the end.
                 let len = self.queue.len();
-                let next = self.navigator.next_auto(self.current_queue_index, len);
+                let next = self.navigator.next_auto(self.current_queue_index, len).filter(|_| !self.editor_holds_playback());
                 if self.sleep_at_end_of_track() {
                     self.finish_sleep_at_end_of_track(next.filter(|_| self.current_queue_index.is_some()));
                     return;
@@ -359,7 +359,7 @@ impl GuiApp {
             .as_ref()
             .is_none_or(|s| s.state != EngineState::Stopped);
         let len = self.queue.len();
-        let next = if active && self.current_queue_index.is_some() && !self.sleep_at_end_of_track() {
+        let next = if active && self.current_queue_index.is_some() && !self.sleep_at_end_of_track() && !self.editor_holds_playback() {
             self.navigator
                 .next_auto(self.current_queue_index, len)
                 .and_then(|i| self.queue.get(i).map(|p| (i, p.clone())))

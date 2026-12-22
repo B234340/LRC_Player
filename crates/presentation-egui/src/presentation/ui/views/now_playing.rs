@@ -9,7 +9,7 @@ use eframe::egui::{
 
 use super::lyrics_view::{lyrics_view, LyricsProps, LyricsViewState};
 use crate::presentation::ui::{
-    actions::UiAction,
+    actions::{LyricEditorAction, UiAction},
     i18n::Tr,
     icons::{paint_icon, Icon},
     theme,
@@ -35,6 +35,9 @@ pub struct NowPlayingProps<'a> {
     pub favorite: Option<bool>,
     /// "Search lyrics online" under the no-lyrics message: `Some(searching)`, `None` = hidden.
     pub lyrics_search: Option<bool>,
+    /// The timing editor offered there: with the track's untimed lyrics (`Some(true)`) or with
+    /// text to paste (`Some(false)`).
+    pub lyrics_edit: Option<bool>,
     pub tr: Tr,
 }
 
@@ -422,43 +425,60 @@ fn lyrics_column(
         }
         _ => {
             let painter = ui.painter_at(rect);
-            let c = rect.center();
-            let ir = Rect::from_center_size(c - vec2(0.0, 36.0), Vec2::splat(30.0));
-            paint_icon(&painter, ir, Icon::Lyrics, Color32::from_white_alpha(120));
-            let g = painter.layout_no_wrap(tr.t("now.no_lyrics").to_owned(), theme::bold_font(ui.ctx(), 16.0), Color32::from_white_alpha(220));
-            painter.galley(pos2(c.x - g.size().x / 2.0, c.y - 8.0), g, Color32::WHITE);
+            let untimed = props.lyrics_edit == Some(true);
+            let (title, hint) = if untimed { ("now.untimed_lyrics", "now.untimed_lyrics_hint") } else { ("now.no_lyrics", "now.no_lyrics_hint") };
+            let mut pills = Vec::new();
+            if let Some(searching) = props.lyrics_search {
+                let label = if searching { "lyrics.searching_online" } else { "lyrics.search_online" };
+                pills.push((Icon::Search, tr.t(label), !searching, UiAction::FetchLyricsOnline));
+            }
+            if props.lyrics_edit.is_some() {
+                let label = if untimed { "lyric_edit.open_untimed" } else { "lyric_edit.open_paste" };
+                pills.push((Icon::Edit, tr.t(label), true, UiAction::LyricEditor(LyricEditorAction::Open)));
+                if untimed {
+                    pills.reverse();
+                }
+            }
+            let side_by_side = rect.width() >= 460.0 && pills.len() == 2;
             let hint = painter.layout(
-                tr.t("now.no_lyrics_hint").to_owned(),
+                tr.t(hint).to_owned(),
                 FontId::proportional(12.5),
                 Color32::from_white_alpha(140),
                 rect.width().min(360.0),
             );
-            let hint_h = hint.size().y;
+            // Centered, but moved up when the buttons would not fit below.
+            let buttons_y = 18.0 + hint.size().y + 28.0;
+            let bottom = buttons_y + 20.0 + if side_by_side { 0.0 } else { 40.0 * pills.len().saturating_sub(1) as f32 };
+            let c = rect.center();
+            let c = pos2(c.x, c.y.min(rect.bottom() - bottom));
+            let ir = Rect::from_center_size(c - vec2(0.0, 36.0), Vec2::splat(30.0));
+            paint_icon(&painter, ir, Icon::Lyrics, Color32::from_white_alpha(120));
+            let g = painter.layout_no_wrap(tr.t(title).to_owned(), theme::bold_font(ui.ctx(), 16.0), Color32::from_white_alpha(220));
+            painter.galley(pos2(c.x - g.size().x / 2.0, c.y - 8.0), g, Color32::WHITE);
             painter.galley(pos2(c.x - hint.size().x / 2.0, c.y + 18.0), hint, Color32::WHITE);
-            if let Some(searching) = props.lyrics_search {
-                let label = if searching { tr.t("lyrics.searching_online") } else { tr.t("lyrics.search_online") };
-                let r = Rect::from_center_size(pos2(c.x, c.y + 18.0 + hint_h + 28.0), vec2(220.0, 32.0));
-                let resp = ui
-                    .interact(r, ui.id().with("lyrics_search_online"), Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                let fill = if searching {
-                    Color32::from_white_alpha(18)
-                } else if resp.hovered() {
-                    Color32::from_white_alpha(46)
-                } else {
-                    Color32::from_white_alpha(30)
-                };
-                painter.rect_filled(r, 16.0, fill);
-                let g = painter.layout_no_wrap(label.to_owned(), FontId::proportional(13.0), Color32::from_white_alpha(if searching { 150 } else { 235 }));
-                let ir = Rect::from_center_size(pos2(r.left() + 22.0, r.center().y), Vec2::splat(14.0));
-                paint_icon(&painter, ir, Icon::Search, Color32::from_white_alpha(200));
-                painter.galley(pos2(r.center().x - g.size().x / 2.0 + 9.0, r.center().y - g.size().y / 2.0), g, Color32::WHITE);
-                if resp.clicked() && !searching {
-                    actions.push(UiAction::FetchLyricsOnline);
+            let y = c.y + buttons_y;
+            for (i, (icon, label, enabled, action)) in pills.into_iter().enumerate() {
+                let center = if side_by_side { pos2(c.x + if i == 0 { -116.0 } else { 116.0 }, y) } else { pos2(c.x, y + 40.0 * i as f32) };
+                let r = Rect::from_center_size(center, vec2(220.0, 32.0));
+                if pill(ui, &painter, r, icon, label, enabled) {
+                    actions.push(action);
                 }
             }
         }
     }
+}
+
+/// Translucent button over the backdrop; returns whether it was clicked.
+fn pill(ui: &Ui, painter: &egui::Painter, r: Rect, icon: Icon, label: &str, enabled: bool) -> bool {
+    let resp = ui.interact(r, ui.id().with(("lyrics_pill", label)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    let fill = Color32::from_white_alpha(if !enabled { 18 } else if resp.hovered() { 46 } else { 30 });
+    painter.rect_filled(r, 16.0, fill);
+    let g = painter.layout_no_wrap(label.to_owned(), FontId::proportional(13.0), Color32::from_white_alpha(if enabled { 235 } else { 150 }));
+    let ir = Rect::from_center_size(pos2(r.left() + 22.0, r.center().y), Vec2::splat(14.0));
+    paint_icon(painter, ir, icon, Color32::from_white_alpha(200));
+    painter.galley(pos2(r.center().x - g.size().x / 2.0 + 9.0, r.center().y - g.size().y / 2.0), g, Color32::WHITE);
+    resp.clicked() && enabled
 }
 
 /// Large artwork view over the whole window: dimmed backdrop, the cover fitted to the

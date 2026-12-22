@@ -7,6 +7,7 @@ pub mod eq_compare;
 pub mod eq_graph;
 pub mod eq_panel;
 pub mod eq_presets;
+pub mod lyric_editor;
 pub mod lyrics_view;
 pub mod now_playing;
 pub mod queue_panel;

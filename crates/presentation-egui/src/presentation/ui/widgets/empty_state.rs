@@ -11,11 +11,17 @@ use crate::presentation::ui::{
 /// Draws the empty state in the available space. Returns `true` when the action button
 /// was clicked.
 pub fn empty_state(ui: &mut Ui, icon: Icon, title: &str, hint: &str, action: Option<(Icon, &str)>) -> bool {
+    empty_state_with(ui, icon, title, hint, action.as_slice()).is_some()
+}
+
+/// [`empty_state`] with several buttons below each other, the first one emphasized. Returns the
+/// index of the clicked one.
+pub fn empty_state_with(ui: &mut Ui, icon: Icon, title: &str, hint: &str, actions: &[(Icon, &str)]) -> Option<usize> {
     let pal = theme::palette(ui);
     let avail = ui.available_size();
-    let content_h = 64.0 + 16.0 + 26.0 + 40.0 + if action.is_some() { 48.0 } else { 0.0 };
+    let content_h = 64.0 + 16.0 + 26.0 + 40.0 + 48.0 * actions.len() as f32;
     let top = ((avail.y - content_h) * 0.42).max(8.0);
-    let mut clicked = false;
+    let mut clicked = None;
     ui.allocate_ui_with_layout(vec2(avail.x, avail.y.max(content_h)), Layout::top_down(Align::Center), |ui| {
         ui.add_space(top);
         let (r, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
@@ -25,9 +31,12 @@ pub fn empty_state(ui: &mut Ui, icon: Icon, title: &str, hint: &str, action: Opt
         ui.label(theme::title(ui, title).color(pal.text));
         ui.add_space(2.0);
         ui.add(egui::Label::new(RichText::new(hint).color(pal.text_muted)).wrap());
-        if let Some((icon, label)) = action {
-            ui.add_space(14.0);
-            clicked = button(ui, ButtonKind::Primary, Some(icon), label).clicked();
+        for (i, (icon, label)) in actions.iter().enumerate() {
+            ui.add_space(if i == 0 { 14.0 } else { 6.0 });
+            let kind = if i == 0 { ButtonKind::Primary } else { ButtonKind::Secondary };
+            if button(ui, kind, Some(*icon), label).clicked() {
+                clicked = Some(i);
+            }
         }
     });
     clicked

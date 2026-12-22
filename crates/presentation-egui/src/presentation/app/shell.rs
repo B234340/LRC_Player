@@ -14,16 +14,17 @@ use crate::presentation::app::{library_index::file_title, lyrics::lyric_lines, p
 use crate::presentation::ui::{
     format::format_duration_opt,
     i18n::Tr,
+    actions::LyricEditorAction,
     shell::{self, sidebar, transport_bar, PlaylistEntry, SidebarProps, TransportProps},
     shortcuts,
     theme::{self, metrics},
     views::{
-        eq_auto::AutoEqView, eq_compare::{compare_setup, compare_view}, eq_graph::OverlayInput, eq_panel, eq_presets::device_eq_control, lyrics_view, quality_badge, queue_panel, signal_path_view, EqCurve,
+        eq_auto::AutoEqView, eq_compare::{compare_setup, compare_view}, eq_graph::OverlayInput, eq_panel, eq_presets::device_eq_control, lyric_editor, lyrics_view, quality_badge, queue_panel, signal_path_view, EqCurve,
         EqPanelProps, LyricsProps, QueueItem,
         QueueProps, TrackRow,
     },
     format::format_count,
-    widgets::{button, dialog, dialog_error, dialog_text, dialog_text_field, empty_state, ButtonKind, DialogButton, DialogResult, DialogSpec, Tex},
+    widgets::{button, dialog, dialog_error, dialog_text, dialog_text_field, empty_state_with, ButtonKind, DialogButton, DialogResult, DialogSpec, Tex},
     Icon, Page, RepeatMode, RightPanel, UiAction,
 };
 
@@ -124,6 +125,9 @@ impl GuiApp {
         // ---- keyboard ----
         let dialog_open = self.ui.modal.is_some() || self.ui.details.is_some();
         if !dialog_open {
+            if self.ui.lyric_editor.is_some() {
+                actions.extend(shortcuts::lyric_editor_shortcuts(&ctx));
+            }
             actions.extend(shortcuts::global_shortcuts(&ctx, volume_to_linear(self.volume)));
             // (an open list or menu takes Esc for itself)
             let free = !ctx.egui_wants_keyboard_input() && !egui::Popup::is_any_open(&ctx);
@@ -213,7 +217,9 @@ impl GuiApp {
         }
 
         // ---- right panel ----
-        if let Some(panel) = self.ui.right_panel {
+        // (not beside the lyric timing editor when that would get too narrow)
+        let editor_fits = ui.available_width() - metrics::RIGHT_PANEL_WIDTH >= lyric_editor::MIN_WIDTH + 56.0;
+        if let Some(panel) = self.ui.right_panel.filter(|_| self.ui.lyric_editor.is_none() || editor_fits) {
             if panel == RightPanel::Queue {
                 self.refresh_queue_rows();
             }
@@ -229,7 +235,7 @@ impl GuiApp {
         }
 
         // ---- page ----
-        let central = if self.ui.page == Page::NowPlaying {
+        let central = if self.ui.page == Page::NowPlaying && self.ui.lyric_editor.is_none() {
             egui::Frame::new().fill(pal.bg).inner_margin(egui::Margin { left: 0, right: 8, top: 8, bottom: 8 })
         } else {
             shell::central_frame(&pal)
@@ -243,7 +249,7 @@ impl GuiApp {
             actions.extend(self.eq_popover(&ctx, tr));
         }
         if self.ui.signal_open {
-            self.signal_popover(&ctx, tr);
+            actions.extend(self.signal_popover(&ctx, tr));
         }
         actions.extend(self.dialogs_ui(&ctx, tr));
         actions.extend(self.ui.toasts.show(&ctx, shell::transport::HEIGHT + 8.0, &tr));
@@ -296,18 +302,33 @@ impl GuiApp {
         ui.label(theme::title(ui, tr.t("lyrics.title")).color(pal.text));
         ui.add_space(6.0);
         let Some(timeline) = self.loaded_timeline.as_ref().filter(|t| !t.is_empty()) else {
-            let hint = if self.play_path.is_empty() { tr.t("now.no_track") } else { tr.t("now.no_lyrics_hint") };
+            let offer = self.lyric_edit_offer();
+            let (title, hint) = if self.play_path.is_empty() {
+                ("now.no_lyrics", "now.no_track")
+            } else if offer == Some(true) {
+                ("now.untimed_lyrics", "now.untimed_lyrics_hint")
+            } else {
+                ("now.no_lyrics", "now.no_lyrics_hint")
+            };
+            let mut choices = Vec::new();
             // Only once the lyrics lookup for this track is done: while it runs, the panel
             // must not offer an online search for a track that may have a local `.lrc`.
             let looked_up = self.lyrics_discovered_for == self.play_path;
-            let search = (!self.play_path.is_empty() && looked_up && self.lyrics_candidates.is_empty()).then(|| {
-                if self.lyrics_fetch_running() { tr.t("lyrics.searching_online") } else { tr.t("lyrics.search_online") }
-            });
-            let clicked = empty_state(ui, Icon::Lyrics, tr.t("now.no_lyrics"), hint, search.map(|l| (Icon::Search, l)));
-            if clicked && !self.lyrics_fetch_running() {
-                return vec![UiAction::FetchLyricsOnline];
+            if !self.play_path.is_empty() && looked_up && self.lyrics_candidates.is_empty() {
+                let label = if self.lyrics_fetch_running() { tr.t("lyrics.searching_online") } else { tr.t("lyrics.search_online") };
+                choices.push(((Icon::Search, label), UiAction::FetchLyricsOnline));
             }
-            return Vec::new();
+            if let Some(untimed) = offer {
+                let label = tr.t(if untimed { "lyric_edit.open_untimed" } else { "lyric_edit.open_paste" });
+                choices.push(((Icon::Edit, label), UiAction::LyricEditor(LyricEditorAction::Open)));
+            }
+            if offer == Some(true) {
+                choices.reverse();
+            }
+            let buttons: Vec<_> = choices.iter().map(|c| c.0).collect();
+            let clicked = empty_state_with(ui, Icon::Lyrics, tr.t(title), tr.t(hint), &buttons);
+            let action = clicked.map(|i| choices.swap_remove(i).1);
+            return action.filter(|a| *a != UiAction::FetchLyricsOnline || !self.lyrics_fetch_running()).into_iter().collect();
         };
         let lines = lyric_lines(timeline, self.config.karaoke);
         let pos = timeline.position_at(self.play_position_ms);
@@ -325,6 +346,7 @@ impl GuiApp {
             line_shift: self.lyrics_shift.lines,
             char_shift: self.lyrics_shift.chars,
             can_char_shift: self.loaded_timeline.as_ref().is_some_and(|t| t.karaoke_char_count() > 1),
+            can_edit_timing: self.selected_lyrics_index.is_some(),
             can_generate_timing: !self.config.align_command.trim().is_empty() && self.selected_lyrics_index.is_some(),
             generating_timing: self.lyric_alignment_running(),
             desktop_lyrics: self.config.desktop_lyrics.enabled,
@@ -457,7 +479,7 @@ impl GuiApp {
     }
 
     /// Signal-path popover (transport quality indicator).
-    fn signal_popover(&mut self, ctx: &egui::Context, tr: Tr) {
+    fn signal_popover(&mut self, ctx: &egui::Context, tr: Tr) -> Option<UiAction> {
         let pal = theme::palette_for(ctx, ctx.global_style().visuals.dark_mode);
         let mut close = false;
         let mut open_settings = false;
@@ -492,10 +514,10 @@ impl GuiApp {
         if close || open_settings {
             self.ui.signal_open = false;
         }
-        if open_settings {
-            self.navigate(Page::Settings);
+        open_settings.then(|| {
             self.ui.scroll_to_sound = 3;
-        }
+            UiAction::Navigate(Page::Settings)
+        })
     }
 
     fn dialogs_ui(&mut self, ctx: &egui::Context, tr: Tr) -> Vec<UiAction> {
@@ -571,6 +593,7 @@ impl GuiApp {
                     }
                 }
                 Modal::Eq(modal) => next = Some(self.eq_modal_ui(ctx, modal, tr, &mut actions).map(Modal::Eq)),
+                Modal::LyricEditor(modal) => self.lyric_editor_modal_ui(ctx, modal, tr),
                 Modal::ClearLibrary => {
                     let spec = DialogSpec {
                         id,

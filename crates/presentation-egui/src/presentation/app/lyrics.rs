@@ -117,6 +117,9 @@ impl GuiApp {
             self.toast_warning(tr.t("toast.lrc_no_track").to_string());
             return;
         }
+        if self.refuse_during_lyric_edit() {
+            return;
+        }
         let mut ranked = Lyrics::rank_candidates([lrc.to_path_buf()]);
         let Some(candidate) = ranked.pop() else { return };
         if candidate.timeline.as_ref().is_none_or(LyricsTimeline::is_empty) {

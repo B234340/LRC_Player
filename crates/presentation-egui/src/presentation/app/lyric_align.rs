@@ -23,6 +23,10 @@ pub(crate) struct AlignJob {
 }
 
 impl AlignJob {
+    pub(crate) fn lrc(&self) -> &Path {
+        &self.lrc
+    }
+
     pub(crate) fn is_for(&self, track: &str) -> bool {
         self.track == track
     }

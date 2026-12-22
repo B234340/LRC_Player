@@ -1,10 +1,10 @@
 //! Global keyboard shortcuts as data (one table drives both the handler and the list shown
 //! in Settings).
 
-use eframe::egui::{Context, Key, KeyboardShortcut, Modifiers};
+use eframe::egui::{Context, Event, Key, KeyboardShortcut, Modifiers};
 
 use super::{
-    actions::{Page, RightPanel, UiAction},
+    actions::{LyricEditorAction, Page, RightPanel, UiAction},
     widgets::{gain_to_ui, ui_to_gain, VOLUME_STEP},
 };
 
@@ -26,6 +26,21 @@ pub const SHORTCUT_LIST: &[(&str, &str)] = &[
     ("Ctrl + U", "shortcut.queue"),
     ("Alt + ←", "shortcut.back"),
     ("Esc", "shortcut.escape"),
+];
+
+/// Keys of the lyric timing editor, shown at its bottom ([`lyric_editor_shortcuts`]).
+pub const LYRIC_EDITOR_SHORTCUTS: &[(&str, &str)] = &[
+    ("Space", "lyric_edit.key_tap"),
+    ("↑ / ↓", "lyric_edit.key_select"),
+    ("← / →", "lyric_edit.key_nudge"),
+    ("Shift + ← / →", "lyric_edit.key_nudge_large"),
+    ("Enter", "lyric_edit.play_line"),
+    ("Backspace", "lyric_edit.redo_previous"),
+    ("Delete", "lyric_edit.clear_time"),
+    ("F2", "lyric_edit.edit_text"),
+    ("P", "shortcut.play_pause"),
+    ("Ctrl + Z / Y", "lyric_edit.key_undo_redo"),
+    ("Ctrl + S", "lyric_edit.save"),
 ];
 
 /// A key combination as shown to the user: Ctrl / Alt are the ⌘ / ⌥ keys on macOS (the
@@ -100,6 +115,54 @@ pub fn global_shortcuts(ctx: &Context, volume_gain: f32) -> Vec<UiAction> {
     out
 }
 
+/// Consume the keys that have a meaning of their own in the lyric timing editor. Call before
+/// [`global_shortcuts`]. While a text field has the focus only saving is taken.
+pub fn lyric_editor_shortcuts(ctx: &Context) -> Vec<UiAction> {
+    let mut out = Vec::new();
+    let typing = ctx.text_edit_focused();
+    // Enter presses a button that was reached with Tab.
+    let widget_focused = ctx.memory(|m| m.focused().is_some());
+    ctx.input_mut(|i| {
+        i.events.retain(|event| {
+            let Event::Key { key, pressed: true, repeat, modifiers, .. } = event else { return true };
+            let (cmd, shift) = (modifiers.command, modifiers.shift);
+            let action = match key {
+                Key::S if cmd && !shift && !modifiers.alt => LyricEditorAction::Save,
+                _ if typing || modifiers.alt => return true,
+                Key::Z if cmd => if shift { LyricEditorAction::Redo } else { LyricEditorAction::Undo },
+                Key::Y if cmd => LyricEditorAction::Redo,
+                _ if cmd || modifiers.ctrl => return true,
+                Key::Space => LyricEditorAction::Tap,
+                Key::ArrowUp => LyricEditorAction::MoveSelection(-1),
+                Key::ArrowDown => LyricEditorAction::MoveSelection(1),
+                Key::ArrowLeft => LyricEditorAction::Nudge(if shift { -100 } else { -10 }),
+                Key::ArrowRight => LyricEditorAction::Nudge(if shift { 100 } else { 10 }),
+                Key::Enter if !widget_focused => LyricEditorAction::PlayLine,
+                Key::Backspace => LyricEditorAction::RedoPrevious,
+                Key::Delete => LyricEditorAction::ClearTime,
+                Key::F2 => LyricEditorAction::StartEdit,
+                Key::P => {
+                    if !repeat {
+                        out.push(UiAction::PlayPause);
+                    }
+                    return false;
+                }
+                _ => return true,
+            };
+            // A held key moves on through lines and times, but stamps or saves only once.
+            let repeats = matches!(
+                action,
+                LyricEditorAction::MoveSelection(_) | LyricEditorAction::Nudge(_) | LyricEditorAction::Undo | LyricEditorAction::Redo
+            );
+            if repeats || !repeat {
+                out.push(UiAction::LyricEditor(action));
+            }
+            false
+        });
+    });
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,7 +173,7 @@ mod tests {
         assert_eq!(platform_keys_for("Enter / Delete / Ctrl + A", true), "Enter / Delete / ⌘ + A");
         assert_eq!(platform_keys_for("Ctrl + Alt + L", false), "Ctrl + Alt + L");
     }
-    use eframe::egui::{Event, RawInput};
+    use eframe::egui::RawInput;
 
     fn press(key: Key, modifiers: Modifiers) -> Event {
         Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }

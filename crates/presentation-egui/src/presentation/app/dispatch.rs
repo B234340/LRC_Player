@@ -176,6 +176,9 @@ impl GuiApp {
     }
 
     pub(crate) fn dispatch(&mut self, ctx: &egui::Context, action: UiAction) {
+        if self.leave_lyric_editor_for(ctx, &action) {
+            return;
+        }
         let tr = self.tr();
         match action {
             // ----- transport -----
@@ -338,6 +341,16 @@ impl GuiApp {
                     self.play();
                 }
             }
+            UiAction::LyricOffsetDelta(_)
+            | UiAction::LyricOffsetReset
+            | UiAction::SaveLyricOffset
+            | UiAction::LyricShiftLines(_)
+            | UiAction::LyricShiftChars(_)
+            | UiAction::LyricShiftReset
+            | UiAction::GenerateLyricTiming
+            | UiAction::FetchLyricsOnline
+                if self.refuse_during_lyric_edit() => {}
+            UiAction::LyricEditor(action) => self.lyric_editor_action(ctx, action),
             UiAction::LyricOffsetDelta(delta) => self.set_lyrics_offset(self.lyrics_offset_ms + delta),
             UiAction::LyricOffsetReset => self.set_lyrics_offset(0),
             UiAction::SaveLyricOffset => self.save_lyrics_offset_to_selected_file(),

@@ -50,6 +50,7 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
         line_shift: app.lyrics_shift.lines,
         char_shift: app.lyrics_shift.chars,
         can_char_shift: app.loaded_timeline.as_ref().is_some_and(|t| t.karaoke_char_count() > 1),
+        can_edit_timing: app.selected_lyrics_index.is_some(),
         can_generate_timing: !app.config.align_command.trim().is_empty() && app.selected_lyrics_index.is_some(),
         generating_timing: app.lyric_alignment_running(),
         desktop_lyrics: app.config.desktop_lyrics.enabled,
@@ -74,6 +75,7 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
         lyrics,
         favorite: has_track.then(|| app.is_favorite_path(&app.play_path)),
         lyrics_search: (has_track && app.lyrics_candidates.is_empty()).then(|| app.lyrics_fetch_running()),
+        lyrics_edit: app.lyric_edit_offer(),
         tr,
     };
     let actions = now_playing(&mut child, &props, &mut app.ui.now);

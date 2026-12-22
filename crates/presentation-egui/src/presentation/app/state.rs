@@ -418,6 +418,8 @@ impl GuiApp {
                 folder_picker: None,
                 fonts_rx,
                 drop_rx: None,
+                lyric_editor: None,
+                tag_lyrics: None,
                 align_job: None,
                 align_check: None,
                 fetch_job: None,

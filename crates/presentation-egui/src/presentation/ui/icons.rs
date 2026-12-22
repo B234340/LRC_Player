@@ -63,6 +63,7 @@ pub enum Icon {
     TextSmaller,
     TextLarger,
     Undo,
+    Redo,
     ArrowDownToLine,
     /// Pencil (rename / edit).
     Edit,
@@ -484,6 +485,12 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Undo => {
             polyline(painter, arc(g.p(12.5, 13.0), g.s(6.5), -PI * 0.95, PI * 0.55, 24), st);
             polyline(painter, g.pts(&[(5.5, 6.5), (6.0, 12.0), (11.0, 10.5)]), st);
+        }
+        // `Undo` mirrored.
+        Icon::Redo => {
+            let mirrored: Vec<_> = arc(g.p(12.5, 13.0), g.s(6.5), -PI * 0.95, PI * 0.55, 24).into_iter().map(|p| pos2(2.0 * g.p(12.0, 0.0).x - p.x, p.y)).collect();
+            polyline(painter, mirrored, st);
+            polyline(painter, g.pts(&[(18.5, 6.5), (18.0, 12.0), (13.0, 10.5)]), st);
         }
         Icon::ArrowDownToLine => {
             seg(painter, g.p(12.0, 4.0), g.p(12.0, 15.0), st);

@@ -13,7 +13,7 @@ use eframe::egui::{
 };
 
 use crate::presentation::ui::{
-    actions::UiAction,
+    actions::{LyricEditorAction, UiAction},
     format::format_offset,
     i18n::Tr,
     icons::{icon_button_ex, paint_icon, Icon, IconButtonStyle},
@@ -56,6 +56,8 @@ pub struct LyricsProps<'a> {
     pub char_shift: i32,
     /// The lyrics have per-character (karaoke) timing, so a character shift is possible.
     pub can_char_shift: bool,
+    /// The lines of these lyrics can be edited (timing editor).
+    pub can_edit_timing: bool,
     /// The external timing command is configured and an `.lrc` is selected.
     pub can_generate_timing: bool,
     /// The external timing command is running for this track.
@@ -399,6 +401,14 @@ fn shift_popover(ui: &mut Ui, props: &LyricsProps<'_>, actions: &mut Vec<UiActio
         ui.label(theme::caption(ui, tr.t("lyrics.shift_chars_unavailable")));
     }
     ui.separator();
+    let edit = ui.add_enabled(
+        props.can_edit_timing && !props.generating_timing,
+        egui::Button::new(tr.t("lyric_edit.open")).min_size(vec2(ui.available_width(), 28.0)),
+    );
+    if edit.clicked() {
+        actions.push(UiAction::LyricEditor(LyricEditorAction::Open));
+        ui.close();
+    }
     // Real per-character timing from the audio (external tool, see settings).
     let label = if props.generating_timing { tr.t("lyrics.generating_timing") } else { tr.t("lyrics.generate_timing") };
     let gen = ui.add_enabled(

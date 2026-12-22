@@ -43,6 +43,8 @@ mod library_watch;
 mod loudness;
 mod lyric_align;
 mod lyric_batch;
+mod lyric_editor;
+mod lyric_editor_dialogs;
 mod lyric_fetch;
 mod lyrics;
 mod media_controls;
@@ -104,6 +106,8 @@ const REPAINT_TIME_BASED: Duration = Duration::from_millis(33);
 const REPAINT_IDLE_PLAYING: Duration = Duration::from_millis(250);
 /// Wake-up while minimized and playing (logic only: media overlay position, state saving).
 const REPAINT_BACKGROUND_PLAYING: Duration = Duration::from_secs(1);
+/// Time display and marked line of the lyric timing editor.
+const REPAINT_LYRIC_EDITOR: Duration = Duration::from_millis(100);
 /// Main-window tick while playing with the lyrics (Now Playing, lyrics panel) or the spectrum
 /// visible: [`REPAINT_TIME_BASED`] while a karaoke line fills or the spectrum moves, otherwise
 /// just after the next line starts (the same rule as the desktop lyrics overlay), but at least
@@ -134,6 +138,8 @@ pub(crate) enum Modal {
     ClearPlayHistory,
     /// EQ presets (`app/eq_dialogs.rs`).
     Eq(eq_dialogs::EqModal),
+    /// Lyric timing editor (`app/lyric_editor_dialogs.rs`).
+    LyricEditor(lyric_editor_dialogs::LyricEditorModal),
 }
 
 /// A place in the app (page + detail view), for "Back".
@@ -212,6 +218,10 @@ pub(crate) struct UiShell {
     pub(crate) lyric_batch: lyric_batch::LyricBatch,
     /// Bulk album-art download for albums with small artwork (see `app/cover_batch.rs`).
     pub(crate) cover_batch: cover_batch::CoverBatch,
+    /// Open lyric timing editor; it takes the place of the page (see `app/lyric_editor.rs`).
+    pub(crate) lyric_editor: Option<lyric_editor::LyricEditor>,
+    /// Lyrics in the tags of a track (path, text), timed or not.
+    pub(crate) tag_lyrics: Option<(String, std::sync::Arc<str>)>,
     /// Running external lyric-timing job (see `app/lyric_align.rs`).
     pub(crate) align_job: Option<lyric_align::AlignJob>,
     /// Settings "Check" for the timing command.
@@ -463,9 +473,10 @@ impl GuiApp {
             PlaybackState::Playing => {
                 // The signal path (Settings → 音質, transport popover) and the transport time
                 // are refreshed by the ~4 fps tick; nothing extra is scheduled for them.
-                let time_based_visible = self.ui.page == Page::NowPlaying
+                let time_based_visible = (self.ui.page == Page::NowPlaying && self.ui.lyric_editor.is_none())
                     || self.ui.right_panel == Some(RightPanel::Lyrics);
                 let tick = if time_based_visible { self.time_based_tick() } else { REPAINT_IDLE_PLAYING };
+                let tick = if self.ui.lyric_editor.is_some() { tick.min(REPAINT_LYRIC_EDITOR) } else { tick };
                 if tick == REPAINT_TIME_BASED {
                     // Animating: frames on the refresh-aligned clock shared with the desktop
                     // lyrics (see `frame_pacer`).
@@ -561,6 +572,7 @@ impl App for GuiApp {
         self.poll_cover_batch();
         self.media.ensure_attached(frame, ctx);
         self.poll_media_controls();
+        self.guard_quit_during_lyric_edit(ctx);
         window_scale::install(frame);
         self.track_window_geometry(ctx);
         // `ui` runs `after_frame` once it has drawn. Here it runs only when `ui` will be

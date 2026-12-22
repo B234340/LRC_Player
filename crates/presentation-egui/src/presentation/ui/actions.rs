@@ -11,6 +11,7 @@ pub use lrc_player_application::infrastructure::audio::engine::{
     AutoEqOptions, EqSettings, ParametricEq, PeqChannelMode, PeqSide,
 };
 pub use crate::presentation::ui::views::eq_auto::CurveSlot;
+pub use crate::presentation::ui::views::lyric_editor::LyricEditorAction;
 
 /// Top-level pages reachable from the sidebar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -286,6 +287,8 @@ pub enum UiAction {
     GenerateLyricTiming,
     /// Look the playing track's lyrics up online (LRCLIB).
     FetchLyricsOnline,
+    /// The lyric timing editor (`app/lyric_editor.rs`).
+    LyricEditor(LyricEditorAction),
     /// New lyric font size (points of the *active* line).
     SetLyricFontSize(f32),
     /// Show / hide the desktop lyrics window.
