@@ -16,11 +16,11 @@ use crate::presentation::local_time::LocalTime;
 use crate::presentation::ui::{
     shortcuts,
     text::TextLang,
-    views::ambient::{ambient_view, AmbientAction, AmbientLyrics, AmbientProps, AmbientViewState},
+    views::ambient::{ambient_view, set_smooth_drift, AmbientAction, AmbientLyrics, AmbientProps, AmbientViewState, DRIFT_FRAME},
     UiAction,
 };
 
-/// The progress bar and the slow drift of the picture move at least this often.
+/// The progress bar moves at least this often, also after the sleep timer (no smooth drift then).
 const PROGRESS_TICK: Duration = Duration::from_secs(1);
 /// The window size is not saved for this long after leaving: it may still be the full screen's.
 const RESTORE_TIME: Duration = Duration::from_secs(1);
@@ -105,6 +105,7 @@ impl GuiApp {
         let fullscreen = ctx.input(|i| i.viewport().fullscreen).unwrap_or(false);
         let a = &mut self.ui.ambient;
         a.active = true;
+        set_smooth_drift(ctx, true);
         a.asleep = false;
         a.view = AmbientViewState::default();
         a.keep_fullscreen = fullscreen;
@@ -118,6 +119,7 @@ impl GuiApp {
     fn leave_ambient(&mut self, ctx: &egui::Context) {
         let a = &mut self.ui.ambient;
         a.active = false;
+        set_smooth_drift(ctx, false);
         // (frees the covers it keeps)
         a.view = AmbientViewState::default();
         a.left_at = Some(Instant::now());
@@ -236,7 +238,7 @@ impl GuiApp {
     /// When the mode needs its next frame: `None` = at the karaoke frame rate.
     pub(crate) fn ambient_tick(&self) -> Option<Duration> {
         let minute = LocalTime::now().map_or(Duration::from_secs(60), LocalTime::to_next_minute);
-        let tick = minute.min(PROGRESS_TICK);
+        let tick = minute.min(if self.ui.ambient.asleep { PROGRESS_TICK } else { DRIFT_FRAME });
         if self.playback_state != PlaybackState::Playing {
             return Some(tick);
         }

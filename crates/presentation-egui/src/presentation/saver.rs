@@ -20,7 +20,7 @@ use crate::presentation::ui::{
     text::TextLang,
     theme,
     views::{
-        ambient::{ambient_view, AmbientLyrics, AmbientProps, AmbientViewState},
+        ambient::{ambient_view, set_smooth_drift, AmbientLyrics, AmbientProps, AmbientViewState, DRIFT_FRAME},
         make_backdrop,
     },
     Accent, Lang, ThemeMode, Tr,
@@ -102,6 +102,7 @@ impl SaverApp {
         // (read only: the player owns the file, also when it cannot be parsed)
         let config: Config = std::fs::read(data.join("config.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         theme::apply(ctx, ThemeMode::Dark, Accent::from_key(&config.accent).unwrap_or_default());
+        set_smooth_drift(ctx, true);
         Self {
             data,
             config,
@@ -257,8 +258,8 @@ impl SaverApp {
         let delay = if now.playing && settings.show_lyrics && next.filling {
             KARAOKE_FRAME
         } else {
-            let line = next.to_next_line.filter(|_| now.playing).map_or(POLL, |ms| Duration::from_millis(ms + 5));
-            POLL.min(line)
+            let line = next.to_next_line.filter(|_| now.playing).map_or(DRIFT_FRAME, |ms| Duration::from_millis(ms + 5));
+            DRIFT_FRAME.min(line)
         };
         ctx.request_repaint_after(delay);
         true

@@ -177,19 +177,31 @@ const FADE_IN_S: f64 = 1.0;
 /// How long the controls stay after the pointer moved.
 const CONTROLS_S: f64 = 3.0;
 /// Farthest the picture moves from its place, in units of the layout.
-const SHIFT_MAX: Vec2 = Vec2::new(64.0, 40.0);
+const SHIFT_MAX: Vec2 = Vec2::new(96.0, 56.0);
+/// Time between two frames of the drift: each is a fraction of a pixel on, so no step is seen.
+pub const DRIFT_FRAME: std::time::Duration = std::time::Duration::from_millis(50);
 
 const TEXT: Color32 = theme::WARM_WHITE;
 // (translucent: they sit on the blurred cover)
 const MUTED: Color32 = Color32::from_rgba_premultiplied(153, 143, 127, 170);
 const FAINT: Color32 = Color32::from_rgba_premultiplied(45, 42, 37, 50);
 
-/// Offset of the whole picture at a time, each axis within `-1..=1`. It drifts too slowly to be
-/// noticed (at most 0.3 per minute). The two periods have no common multiple, so the picture
+/// Offset of the whole picture at a time, each axis within `-1..=1`. A slow drift (at most
+/// 0.9 per minute, from one side to the other in about 3.5 minutes). The two periods have no common multiple, so the picture
 /// does not keep returning to the same places.
 pub fn burn_in_shift(minutes: f64) -> Vec2 {
     let m = minutes.rem_euclid(1_000_000.0);
-    vec2((m * 0.30).sin() as f32, (m * 0.23 + 1.0).sin() as f32)
+    vec2((m * 0.90).sin() as f32, (m * 0.67 + 1.0).sin() as f32)
+}
+
+/// While the display is shown nothing is rounded to whole pixels, or the drift would go in
+/// steps. Everywhere else text and edges stay on the pixels, which is sharper.
+pub fn set_smooth_drift(ctx: &egui::Context, on: bool) {
+    ctx.tessellation_options_mut(|o| {
+        o.round_text_to_pixels = !on;
+        o.round_rects_to_pixels = !on;
+        o.round_line_segments_to_pixels = !on;
+    });
 }
 
 /// "12月23日（水）" / "Wednesday, December 23".
@@ -226,7 +238,7 @@ fn unit(full: Rect) -> f32 {
 }
 
 /// Margins (more than [`SHIFT_MAX`]), in units of the layout like everything here.
-const MARGIN: Vec2 = Vec2::new(72.0, 46.0);
+const MARGIN: Vec2 = Vec2::new(104.0, 62.0);
 const COL_GAP: f32 = 56.0;
 /// Widest lyrics column; beyond it the columns are centered as a group.
 const COLUMN_MAX: f32 = 760.0;
@@ -297,7 +309,7 @@ fn places(size: Vec2, clock: bool, lyrics: bool) -> Places {
     let room = inner.bottom() - top;
     // The cover with its title takes a little less than half of the screen (cover 400 at 800×1280).
     let art = if lyrics { (size.y * 0.43 - below).min(room - below - INFO_GAP - LYRICS_MIN) } else { room - below };
-    let art = art.min(inner.width() * 0.9).max(80.0);
+    let art = art.min(inner.width() * 0.98).max(80.0);
     let start = if lyrics { top } else { top + ((room - art - below) / 2.0).max(0.0) };
     let (art, info) = block(start, inner.center().x, art);
     Places {
@@ -335,9 +347,7 @@ pub fn ambient_view(ui: &mut Ui, props: &AmbientProps<'_>, state: &mut AmbientVi
     }
 
     let u = unit(full);
-    // In whole pixels: everything moves together, and text stays sharp.
-    let ppp = ui.ctx().pixels_per_point();
-    let shift = (burn_in_shift(props.minutes) * SHIFT_MAX * u * ppp).round() / ppp;
+    let shift = burn_in_shift(props.minutes) * SHIFT_MAX * u;
     let area = full.translate(shift);
     let mut content = ui.new_child(UiBuilder::new().max_rect(area));
     content.set_clip_rect(full);
@@ -412,7 +422,7 @@ pub fn ambient_view(ui: &mut Ui, props: &AmbientProps<'_>, state: &mut AmbientVi
             }
             None => draw(&scene_now, &mut state.lyrics),
         };
-        state.wanted_art_px = art * ppp;
+        state.wanted_art_px = art * ui.ctx().pixels_per_point();
     } else {
         state.change = Change::default();
         state.backdrops.clear();
@@ -586,9 +596,9 @@ mod tests {
             assert!(a.x.abs() <= 1.0 && a.y.abs() <= 1.0);
             let moved = (1..=10).map(|n| (burn_in_shift(m + f64::from(n)) - a).length()).fold(0.0, f32::max);
             assert!(moved > 0.3, "from minute {m} it stays in place");
-            // A second later it is less than a pixel on, on a 4K screen too (unit 2.7).
-            let step = (burn_in_shift(m + 1.0 / 60.0) - a) * SHIFT_MAX * 2.7;
-            assert!(step.x.abs() < 1.0 && step.y.abs() < 1.0, "a jump at minute {m}");
+            // From frame to frame it is a fraction of a pixel, on a 4K screen too (unit 2.7).
+            let step = (burn_in_shift(m + DRIFT_FRAME.as_secs_f64() / 60.0) - a) * SHIFT_MAX * 2.7;
+            assert!(step.x.abs() < 0.25 && step.y.abs() < 0.25, "a jump at minute {m}");
         }
         // Over an evening every quarter of the range is used.
         for quarter in 0..4 {

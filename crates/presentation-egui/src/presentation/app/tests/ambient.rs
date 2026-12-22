@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use super::super::Modal;
 use super::shell_input::T;
-use crate::presentation::ui::{Page, SleepTimerChoice};
+use crate::presentation::ui::{views::ambient::DRIFT_FRAME, Page, SleepTimerChoice};
 
 /// One frame at a window size; returns the commands sent to the window.
 fn frame(t: &mut T, size: [f32; 2], fullscreen: bool, events: Vec<Event>) -> Vec<ViewportCommand> {
@@ -138,7 +138,12 @@ fn the_display_may_turn_off_after_the_sleep_timer_or_when_set_so() {
 fn frame_rate() {
     let mut t = shown();
     t.app.playback_state = PlaybackState::Paused;
-    assert!(t.app.ambient_tick().is_some_and(|d| d > Duration::ZERO && d <= Duration::from_secs(1)), "the clock and the drift go on");
+    assert!(t.app.ambient_tick().is_some_and(|d| d > Duration::ZERO && d <= DRIFT_FRAME), "the drift goes on");
+    t.app.ui.ambient.fall_asleep();
+    assert!(t.app.ambient_tick().is_some_and(|d| d <= Duration::from_secs(1)));
+    // Off the pixel grid only while it is shown.
+    let rounded = |t: &T| t.ctx.tessellation_options(|o| o.round_text_to_pixels && o.round_rects_to_pixels);
+    assert!(!rounded(&t));
     t.app.playback_state = PlaybackState::Playing;
     assert!(t.app.ambient_tick().is_some_and(|d| d <= Duration::from_secs(1)));
     t.app.loaded_timeline = Some(LyricsTimeline::parse("[00:01.00]<00:01.00>one <00:03.00>two\n[00:05.00]plain\n[00:05.40]next\n"));
@@ -149,6 +154,8 @@ fn frame_rate() {
     t.app.play_position_ms = 2_000;
     t.app.config.ambient.show_lyrics = false;
     assert!(t.app.ambient_tick().is_some(), "no line on screen");
+    frame(&mut t, SCREEN, true, key(Key::F11, Modifiers::NONE));
+    assert!(!t.app.ui.ambient.is_active() && rounded(&t));
 }
 
 /// Every new track changes the sides, a pause or the same track again does not.
