@@ -1,6 +1,7 @@
 //! Page bodies for the central area. Each page reads `GuiApp` state, draws `ui` views and
 //! returns [`UiAction`]s (page-local actions such as playlist reordering are applied here).
 
+mod album_filter;
 mod albums;
 mod artists;
 mod folders;
@@ -27,6 +28,7 @@ use crate::presentation::ui::{
     Page, UiAction,
 };
 
+pub(crate) use album_filter::AlbumFilter;
 pub(crate) use artists::ArtistFilter;
 
 /// What the rescan button was clicked for.

@@ -21,7 +21,7 @@ impl T {
         Self::with_state(StateDto::default())
     }
 
-    fn with_state(state: StateDto) -> Self {
+    pub(super) fn with_state(state: StateDto) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let ctx = egui::Context::default();
         let app = GuiApp::with_options(
@@ -114,7 +114,7 @@ fn shortcuts_work_after_a_click_on_a_row() {
 #[test]
 fn typing_in_the_search_field_triggers_no_shortcut() {
     let mut t = T::new();
-    t.app.navigate(Page::Albums);
+    t.app.navigate(Page::Folders); // (a page without a search field)
     t.key(Key::F, Modifiers::COMMAND);
     t.frame(vec![]);
     assert!(t.app.ui.page == Page::Library && t.ctx.text_edit_focused());
@@ -128,7 +128,7 @@ fn typing_in_the_search_field_triggers_no_shortcut() {
     assert_eq!((t.app.ui.page, t.app.ui.right_panel, t.app.config.desktop_lyrics.enabled), (Page::Library, None, false));
     assert!(t.ctx.text_edit_focused());
     t.mouse(egui::pos2(640.0, 60.0), PointerButton::Extra1);
-    assert_eq!(t.app.ui.page, Page::Albums);
+    assert_eq!(t.app.ui.page, Page::Folders);
 }
 
 /// Wheel and arrow keys start from the stored volume, muted or not: up unmutes, down stays

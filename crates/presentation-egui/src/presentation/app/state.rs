@@ -416,6 +416,8 @@ impl GuiApp {
                 album_card_size: state.album_card_size.filter(|s| s.is_finite()).unwrap_or(ALBUM_CARD_DEFAULT).clamp(ALBUM_CARD_MIN, ALBUM_CARD_MAX),
                 detail_table: Default::default(),
                 detail_query: String::new(),
+                album_sort: state.album_sort,
+                album_query: String::new(),
                 artist_query: String::new(),
                 focus_search: false,
                 now: NowPlayingState::default(),
@@ -445,6 +447,7 @@ impl GuiApp {
                 desktop_lyrics: super::desktop_lyrics::DesktopLyrics::new(state.desktop_lyrics_window),
                 detail_rows: Default::default(),
                 artist_filter: Default::default(),
+                album_filter: Default::default(),
             },
             media: MediaControlsBridge::new(opts.media_controls),
             config: cfg,
@@ -518,6 +521,7 @@ impl GuiApp {
             window: self.ui.window,
             library_columns: self.ui.library_columns.iter().filter_map(|c| column_key(*c)).map(str::to_string).collect(),
             album_card_size: Some(self.ui.album_card_size),
+            album_sort: self.ui.album_sort,
             desktop_lyrics_window: self.ui.desktop_lyrics.window_for_save(),
         }
     }

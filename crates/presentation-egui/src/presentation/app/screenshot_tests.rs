@@ -1603,6 +1603,7 @@ mod library_empty;
 mod new_playlist;
 mod lyric_editor;
 mod sound_tools;
+mod albums;
 mod diagnostics;
 mod playlist_files;
 mod ux_shell;

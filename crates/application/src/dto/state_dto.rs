@@ -51,6 +51,18 @@ pub enum RepeatMode {
     One,
 }
 
+/// Order of the album grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlbumSort {
+    #[default]
+    Title,
+    /// By the artist on the card (the album artist when there is one), then title.
+    Artist,
+    /// Newest first, then title.
+    Year,
+}
+
 impl RepeatMode {
     /// Off -> All -> One -> Off.
     pub fn cycle(self) -> Self {
@@ -217,6 +229,8 @@ pub struct StateDto {
     /// Album grid card width in logical px (`None` = default).
     #[serde(default)]
     pub album_card_size: Option<f32>,
+    #[serde(default)]
+    pub album_sort: AlbumSort,
     /// Desktop lyrics window geometry (logical px; `maximized` unused).
     #[serde(default)]
     pub desktop_lyrics_window: Option<WindowStateDto>,
@@ -257,6 +271,7 @@ impl Default for StateDto {
             window: None,
             library_columns: Vec::new(),
             album_card_size: None,
+            album_sort: AlbumSort::default(),
             desktop_lyrics_window: None,
         }
     }

@@ -92,7 +92,7 @@ use lrc_player_application::usecases::queue_navigation::QueueNavigator;
 use lrc_player_domain::model::PlaybackState;
 
 pub use lrc_player_application::config::ArtistViewMode;
-pub use lrc_player_application::dto::RepeatMode;
+pub use lrc_player_application::dto::{AlbumSort, RepeatMode};
 pub use diagnostics::LogFiles;
 pub use playback::PlaybackView;
 pub use state::{initial_window, AppOptions};
@@ -211,6 +211,9 @@ pub(crate) struct UiShell {
     pub(crate) history: Vec<NavLocation>,
     /// Album grid card width (px, persisted).
     pub(crate) album_card_size: f32,
+    /// Order of the album grid (persisted) and its search.
+    pub(crate) album_sort: AlbumSort,
+    pub(crate) album_query: String,
     /// Table of the album / artist / playlist detail page (reset on navigation).
     pub(crate) detail_table: TrackTableState,
     pub(crate) detail_query: String,
@@ -260,6 +263,7 @@ pub(crate) struct UiShell {
     /// Rows of the current detail page (album / artist / playlist), rebuilt on change.
     pub(crate) detail_rows: pages::DetailRows,
     pub(crate) artist_filter: pages::ArtistFilter,
+    pub(crate) album_filter: pages::AlbumFilter,
 }
 
 pub struct GuiApp {

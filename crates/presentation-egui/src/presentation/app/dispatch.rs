@@ -235,8 +235,12 @@ impl GuiApp {
                 }
             }
             UiAction::FocusSearch => {
-                let has_search = (self.ui.page == Page::Library)
-                    || (self.ui.page == Page::Artists && self.ui.artist_detail.is_none());
+                let has_search = match self.ui.page {
+                    Page::Library => true,
+                    Page::Albums => self.ui.album_detail.is_none(),
+                    Page::Artists => self.ui.artist_detail.is_none(),
+                    _ => false,
+                };
                 if !has_search {
                     self.navigate(Page::Library);
                 }

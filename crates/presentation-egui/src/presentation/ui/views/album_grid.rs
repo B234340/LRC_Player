@@ -30,6 +30,10 @@ pub struct AlbumItem {
 pub struct AlbumGridProps<'a> {
     pub id_salt: &'a str,
     pub albums: &'a [AlbumItem],
+    /// The albums to show and their order, as indices into `albums` (`None` = all, as given).
+    pub view: Option<&'a [usize]>,
+    /// Scroll back to the first card (another search or order).
+    pub to_top: bool,
     /// Key of the album currently playing (gets an accent badge).
     pub now_playing: Option<&'a str>,
     /// Preferred card width (the Albums header slider); cards stretch up to ~1.3x of it to
@@ -80,21 +84,31 @@ pub fn album_grid(
         empty_state(ui, Icon::Album, tr.t("albums.empty"), tr.t("library.empty_hint"), None);
         return actions;
     }
+    let count = props.view.map_or(props.albums.len(), <[usize]>::len);
+    if count == 0 {
+        empty_state(ui, Icon::Search, tr.t("albums.no_results"), tr.t("table.no_results_hint"), None);
+        return actions;
+    }
     let width = ui.available_width() - 12.0;
     let (cols, card) = grid_metrics(width, props.card_size);
     let row_h = card + TEXT_H + GAP;
-    let rows = props.albums.len().div_ceil(cols);
+    let rows = count.div_ceil(cols);
     let grid_id = Id::new(("album_grid", props.id_salt));
 
-    ScrollArea::vertical()
-        .id_salt(grid_id)
-        .auto_shrink([false, false])
+    let mut area = ScrollArea::vertical().id_salt(grid_id).auto_shrink([false, false]);
+    if props.to_top {
+        area = area.vertical_scroll_offset(0.0);
+    }
+    area
         .show_rows(ui, row_h, rows, |ui, range| {
             for r in range {
                 let (row_rect, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
                 for c in 0..cols {
                     let i = r * cols + c;
-                    let Some(album) = props.albums.get(i) else { break };
+                    if i >= count {
+                        break;
+                    }
+                    let Some(album) = props.albums.get(props.view.map_or(i, |v| v[i])) else { break };
                     let rect = Rect::from_min_size(row_rect.min + vec2(c as f32 * (card + GAP), 0.0), vec2(card, card + TEXT_H));
                     let resp = ui
                         .interact(rect, grid_id.with(i), Sense::click())
@@ -213,7 +227,7 @@ mod tests {
             let albums = albums.clone();
             let mut h = Harness::builder().with_size(vec2(420.0, 420.0)).build_ui_state(
                 move |ui, actions: &mut Vec<UiAction>| {
-                    let props = AlbumGridProps { id_salt: "t", albums: &albums, now_playing: None, card_size: ALBUM_CARD_DEFAULT, tr: Tr::JA };
+                    let props = AlbumGridProps { id_salt: "t", albums: &albums, view: None, to_top: false, now_playing: None, card_size: ALBUM_CARD_DEFAULT, tr: Tr::JA };
                     actions.extend(album_grid(ui, &props, &mut |_| None));
                 },
                 Vec::new(),
@@ -248,7 +262,7 @@ mod tests {
             let albums = albums.clone();
             let mut h = Harness::builder().with_size(vec2(420.0, 420.0)).build_ui_state(
                 move |ui, actions: &mut Vec<UiAction>| {
-                    let props = AlbumGridProps { id_salt: "t", albums: &albums, now_playing: None, card_size: ALBUM_CARD_DEFAULT, tr: Tr::JA };
+                    let props = AlbumGridProps { id_salt: "t", albums: &albums, view: None, to_top: false, now_playing: None, card_size: ALBUM_CARD_DEFAULT, tr: Tr::JA };
                     actions.extend(album_grid(ui, &props, &mut |_| None));
                 },
                 Vec::new(),
