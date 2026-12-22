@@ -11,7 +11,9 @@ fn ambient_display() {
     for (lang, tag) in [(Language::Ja, "ja"), (Language::En, "en")] {
         let mut h = start(&fx, true, lang);
         let ctx = h.ctx.clone();
-        for (w, ht) in [(1920.0, 1080.0), (1280.0, 800.0), (800.0, 1280.0), (3440.0, 1440.0)] {
+        // (English: only the long date matters)
+        let sizes = [(1280.0, 800.0), (800.0, 1280.0), (3440.0, 1440.0)];
+        for (w, ht) in sizes.into_iter().take(if lang == Language::Ja { 3 } else { 2 }) {
             h.set_size(Vec2::new(w, ht));
             with_app(&mut h, |a| {
                 stage(a, &fx);
@@ -23,6 +25,16 @@ fn ambient_display() {
                 a.play_position_ms = 24_100;
             });
             shoot(&mut h, &format!("ambient_lyrics_{w}x{ht}_{tag}"));
+            // The other arrangement, shown at once.
+            with_app(&mut h, |a| {
+                a.ui.ambient.view = Default::default();
+                a.ui.ambient.set_track_no(1);
+            });
+            shoot(&mut h, &format!("ambient_exchanged_{w}x{ht}_{tag}"));
+            with_app(&mut h, |a| {
+                a.ui.ambient.view = Default::default();
+                a.ui.ambient.set_track_no(0);
+            });
             for scale in [0.6, 2.0] {
                 with_app(&mut h, |a| a.config.ambient.lyrics_scale = scale);
                 shoot(&mut h, &format!("ambient_size{scale}_{w}x{ht}_{tag}"));

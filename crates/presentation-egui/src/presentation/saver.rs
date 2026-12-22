@@ -23,7 +23,6 @@ use crate::presentation::ui::{
         ambient::{ambient_view, AmbientLyrics, AmbientProps, AmbientViewState},
         make_backdrop,
     },
-    widgets::Tex,
     Accent, Lang, ThemeMode, Tr,
 };
 
@@ -222,8 +221,8 @@ impl SaverApp {
             title: &now.title,
             artist: &now.artist,
             album: &now.album,
-            artwork: self.cover.as_ref().map(|c| Tex::from(&c.0)),
-            backdrop: self.cover.as_ref().map(|c| Tex::from(&c.1)),
+            artwork: self.cover.as_ref().map(|c| &c.0),
+            backdrop: self.cover.as_ref().map(|c| &c.1),
             black: !settings.show_backdrop,
             seed: if now.album.is_empty() { &now.title } else { &now.album },
             lyrics: lines.as_ref().map(|lines| AmbientLyrics {

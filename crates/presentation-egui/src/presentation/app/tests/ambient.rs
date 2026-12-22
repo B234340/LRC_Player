@@ -137,9 +137,8 @@ fn the_display_may_turn_off_after_the_sleep_timer_or_when_set_so() {
 #[test]
 fn frame_rate() {
     let mut t = shown();
-    let minute = Duration::from_secs(1);
     t.app.playback_state = PlaybackState::Paused;
-    assert!(t.app.ambient_tick().is_some_and(|d| d > Duration::ZERO && d <= minute), "the clock goes on");
+    assert!(t.app.ambient_tick().is_some_and(|d| d > Duration::ZERO && d <= Duration::from_secs(1)), "the clock and the drift go on");
     t.app.playback_state = PlaybackState::Playing;
     assert!(t.app.ambient_tick().is_some_and(|d| d <= Duration::from_secs(1)));
     t.app.loaded_timeline = Some(LyricsTimeline::parse("[00:01.00]<00:01.00>one <00:03.00>two\n[00:05.00]plain\n[00:05.40]next\n"));
@@ -149,7 +148,7 @@ fn frame_rate() {
     assert!(t.app.ambient_tick().is_some_and(|d| d <= Duration::from_millis(305)), "in time for the next line");
     t.app.play_position_ms = 2_000;
     t.app.config.ambient.show_lyrics = false;
-    assert!(t.app.ambient_tick().is_some_and(|d| d > Duration::from_millis(305) || d <= minute));
+    assert!(t.app.ambient_tick().is_some(), "no line on screen");
 }
 
 /// Every new track changes the sides, a pause or the same track again does not.

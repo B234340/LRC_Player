@@ -17,7 +17,6 @@ use crate::presentation::ui::{
     shortcuts,
     text::TextLang,
     views::ambient::{ambient_view, AmbientAction, AmbientLyrics, AmbientProps, AmbientViewState},
-    widgets::Tex,
     UiAction,
 };
 
@@ -67,6 +66,11 @@ impl Ambient {
         self.active || self.left_at.is_some_and(|t| t.elapsed() < RESTORE_TIME)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_track_no(&mut self, no: u64) {
+        self.track.1 = no;
+    }
+
     /// The sleep timer paused the music.
     pub(crate) fn fall_asleep(&mut self) {
         self.asleep = true;
@@ -114,6 +118,8 @@ impl GuiApp {
     fn leave_ambient(&mut self, ctx: &egui::Context) {
         let a = &mut self.ui.ambient;
         a.active = false;
+        // (frees the covers it keeps)
+        a.view = AmbientViewState::default();
         a.left_at = Some(Instant::now());
         if !a.keep_fullscreen {
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
@@ -179,8 +185,8 @@ impl GuiApp {
             title: &title,
             artist: &artist,
             album: &album,
-            artwork: hires.as_ref().or(self.play_artwork_handle.as_ref()).map(Tex::from),
-            backdrop: self.play_backdrop_handle.as_ref().map(Tex::from),
+            artwork: hires.as_ref().or(self.play_artwork_handle.as_ref()),
+            backdrop: self.play_backdrop_handle.as_ref(),
             black: !settings.show_backdrop,
             seed: &seed,
             lyrics: lines.as_ref().map(|lines| AmbientLyrics { lines, revision: self.lyrics_revision, position, scale: settings.lyrics_scale }),

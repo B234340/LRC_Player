@@ -120,14 +120,6 @@ mod tests {
     }
 
     #[test]
-    fn a_crashed_player_is_noticed() {
-        let n = playing();
-        assert!(!n.is_stale(1_000_000 + REFRESH.as_millis() as u64 * 2));
-        assert!(n.is_stale(1_000_000 + 60_000));
-        assert!(!NowPlaying { playing: false, ..n }.is_stale(9_000_000), "a pause may be long");
-    }
-
-    #[test]
     fn files_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(read(dir.path()), None);

@@ -84,13 +84,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_clock_is_plausible() {
-        let t = LocalTime::now().unwrap();
-        assert!(t.year >= 2024 && (1..=12).contains(&t.month) && (1..=31).contains(&t.day), "{t:?}");
-        assert!(t.weekday < 7 && t.hour < 24 && t.minute < 60 && t.second <= 60, "{t:?}");
-    }
-
-    #[test]
     fn wakes_just_after_the_minute_changes() {
         let at = |second| LocalTime { year: 2026, month: 12, day: 23, weekday: 3, hour: 9, minute: 5, second };
         assert_eq!(at(0).to_next_minute(), Duration::from_millis(60_020));

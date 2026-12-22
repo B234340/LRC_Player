@@ -2,14 +2,14 @@
 //! Playing page (cover, title and progress on the left, the lyrics beside it, the blurred cover
 //! behind) with a clock. Drawn by the app itself (`app/ambient.rs`) and by the screen saver.
 //!
-//! Against burn-in the text is a warm, softened white, everything is dimmed (`brightness`) and drifts slowly
-//! ([`burn_in_shift`]), cover and lyrics change sides with every track, and the background can
-//! be black. The pointer and the controls show only for
-//! a moment after the mouse moved.
+//! Against burn-in the text is a warm, softened white, everything is dimmed (`brightness`) and
+//! drifts slowly ([`burn_in_shift`]), the parts change sides with every track, and the
+//! background can be black. The pointer and the controls show only for a moment after the mouse
+//! moved.
 //!
 //! The view is pure: it fills `ui.max_rect()` and returns [`AmbientAction`]s.
 
-use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CursorIcon, FontId, Rect, Sense, Ui, UiBuilder, Vec2};
+use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CursorIcon, FontId, Rect, Sense, TextureHandle, Ui, UiBuilder, Vec2};
 
 use crate::presentation::local_time::LocalTime;
 use crate::presentation::ui::{
@@ -31,14 +31,14 @@ pub struct AmbientProps<'a> {
     /// Time in minutes from any start (moves the picture).
     pub minutes: f64,
     pub has_track: bool,
-    /// Goes up with every track: cover and lyrics change sides.
+    /// Goes up with every track: the parts change sides.
     pub track_no: u64,
     pub title: &'a str,
     pub artist: &'a str,
     pub album: &'a str,
-    pub artwork: Option<Tex>,
+    pub artwork: Option<&'a TextureHandle>,
     /// Blurred cover (`make_backdrop`) behind everything.
-    pub backdrop: Option<Tex>,
+    pub backdrop: Option<&'a TextureHandle>,
     /// Black instead of the blurred cover.
     pub black: bool,
     /// Placeholder artwork seed (album name).
@@ -75,16 +75,92 @@ pub enum AmbientAction {
     Next,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct AmbientViewState {
     pointer: Option<egui::Pos2>,
     /// The controls stay until then (egui time).
     controls_until: Option<f64>,
     lyrics: LyricsViewState,
-    /// The track on screen, and since when (egui time).
-    track: Option<(u64, f64)>,
+    change: Change,
+    backdrops: Vec<Backdrop>,
     /// Side of the cover in the last frame (physical pixels).
     pub wanted_art_px: f32,
+}
+
+/// The change from one track to the next: the old picture fades out, then the new one in. By
+/// then its cover and lyrics are usually loaded.
+#[derive(Default)]
+struct Change {
+    /// Track and "has lyrics" (which moves the parts too) of the new picture.
+    key: Option<(u64, bool)>,
+    /// egui time.
+    since: f64,
+    /// The picture that fades out.
+    old: Option<Kept>,
+    /// The picture of the last frame.
+    last: Option<Kept>,
+}
+
+/// A picture with everything it needs, for when its track is gone.
+#[derive(Default)]
+struct Kept {
+    track_no: u64,
+    title: String,
+    artist: String,
+    album: String,
+    seed: String,
+    artwork: Option<TextureHandle>,
+    position_ms: u64,
+    duration_ms: u64,
+    playing: bool,
+    has_lyrics: bool,
+    revision: u64,
+    /// Text, start and karaoke of the lines.
+    lines: Vec<(String, u64, bool)>,
+    position: Option<LyricPosition>,
+    scale: f32,
+    view: LyricsViewState,
+}
+
+impl Kept {
+    fn update(&mut self, s: &Scene<'_>) {
+        for (kept, new) in [(&mut self.title, s.title), (&mut self.artist, s.artist), (&mut self.album, s.album), (&mut self.seed, s.seed)] {
+            if kept != new {
+                new.clone_into(kept);
+            }
+        }
+        self.artwork = s.artwork.cloned();
+        (self.track_no, self.position_ms, self.duration_ms, self.playing) = (s.track_no, s.position_ms, s.duration_ms, s.playing);
+        self.has_lyrics = s.lyrics.is_some();
+        let Some(l) = s.lyrics else { return };
+        if self.revision != l.revision || self.lines.len() != l.lines.len() {
+            self.revision = l.revision;
+            self.lines = l.lines.iter().map(|l| (l.text.to_owned(), l.start_ms, l.karaoke)).collect();
+        }
+        (self.position, self.scale) = (l.position, l.scale);
+    }
+}
+
+/// What is drawn of a track.
+#[derive(Clone, Copy)]
+struct Scene<'a> {
+    track_no: u64,
+    title: &'a str,
+    artist: &'a str,
+    album: &'a str,
+    seed: &'a str,
+    artwork: Option<&'a TextureHandle>,
+    lyrics: Option<AmbientLyrics<'a>>,
+    position_ms: u64,
+    duration_ms: u64,
+    playing: bool,
+}
+
+/// One of the blurred covers on top of each other; the last one fades in.
+struct Backdrop {
+    texture: Option<TextureHandle>,
+    seed: String,
+    since: f64,
 }
 
 impl AmbientViewState {
@@ -95,12 +171,13 @@ impl AmbientViewState {
     }
 }
 
-/// Fade-in of the next track on the other side.
-const TRACK_FADE_S: f64 = 0.8;
+/// Fade-out of the old track, and fade-in of the next one on the other side after it.
+const FADE_OUT_S: f64 = 1.6;
+const FADE_IN_S: f64 = 2.6;
 /// How long the controls stay after the pointer moved.
 const CONTROLS_S: f64 = 3.0;
 /// Farthest the picture moves from its place, in units of the layout.
-const SHIFT_MAX: Vec2 = Vec2::new(26.0, 18.0);
+const SHIFT_MAX: Vec2 = Vec2::new(64.0, 40.0);
 
 const TEXT: Color32 = theme::WARM_WHITE;
 // (translucent: they sit on the blurred cover)
@@ -108,11 +185,11 @@ const MUTED: Color32 = Color32::from_rgba_premultiplied(153, 143, 127, 170);
 const FAINT: Color32 = Color32::from_rgba_premultiplied(45, 42, 37, 50);
 
 /// Offset of the whole picture at a time, each axis within `-1..=1`. It drifts too slowly to be
-/// noticed (at most 0.61 per minute). The two periods have no common multiple, so the picture
+/// noticed (at most 0.3 per minute). The two periods have no common multiple, so the picture
 /// does not keep returning to the same places.
 pub fn burn_in_shift(minutes: f64) -> Vec2 {
     let m = minutes.rem_euclid(1_000_000.0);
-    vec2((m * 0.61).sin() as f32, (m * 0.47 + 1.0).sin() as f32)
+    vec2((m * 0.30).sin() as f32, (m * 0.23 + 1.0).sin() as f32)
 }
 
 /// "12月23日（水）" / "Wednesday, December 23".
@@ -128,6 +205,20 @@ pub fn date_text(t: LocalTime, lang: Lang) -> String {
     }
 }
 
+/// Whether the old picture is still shown, and how much of the picture shown (`0..=1`).
+fn fade(elapsed: f64) -> (bool, f64) {
+    if elapsed < FADE_OUT_S {
+        (true, (1.0 - elapsed / FADE_OUT_S).clamp(0.0, 1.0))
+    } else {
+        (false, ((elapsed - FADE_OUT_S) / FADE_IN_S).clamp(0.0, 1.0))
+    }
+}
+
+/// Eases both ends of a fade.
+fn smooth(t: f64) -> f32 {
+    (t * t * (3.0 - 2.0 * t)) as f32
+}
+
 /// Size unit for a screen: 1 at 1280×800 (upright: 860 wide), so a large screen gets large text.
 fn unit(full: Rect) -> f32 {
     let width = if full.width() < full.height() { 860.0 } else { 1280.0 };
@@ -135,7 +226,7 @@ fn unit(full: Rect) -> f32 {
 }
 
 /// Margins (more than [`SHIFT_MAX`]), in units of the layout like everything here.
-const MARGIN: Vec2 = Vec2::new(64.0, 40.0);
+const MARGIN: Vec2 = Vec2::new(72.0, 46.0);
 const COL_GAP: f32 = 56.0;
 /// Widest lyrics column; beyond it the columns are centered as a group.
 const COLUMN_MAX: f32 = 760.0;
@@ -161,10 +252,19 @@ struct Places {
 }
 
 impl Places {
-    /// Left and right exchanged.
-    fn mirrored(self, width: f32) -> Self {
-        let m = |r: Rect| Rect::from_min_max(pos2(width - r.right(), r.top()), pos2(width - r.left(), r.bottom()));
-        Self { art: m(self.art), info: m(self.info), clock: self.clock.map(m), lyrics: self.lyrics.map(m), wide: self.wide }
+    /// The other arrangement: left and right exchanged; on an upright screen cover and lyrics
+    /// below the clock, which stays at the top.
+    fn exchanged(self, size: Vec2) -> Self {
+        if self.wide {
+            let m = |r: Rect| Rect::from_min_max(pos2(size.x - r.right(), r.top()), pos2(size.x - r.left(), r.bottom()));
+            return Self { art: m(self.art), info: m(self.info), clock: self.clock.map(m), lyrics: self.lyrics.map(m), wide: true };
+        }
+        let (top, bottom) = (self.clock.map_or(MARGIN.y, |c| c.bottom()), size.y - MARGIN.y);
+        let m = |r: Rect| r.translate(vec2(0.0, top + bottom - r.bottom() - r.top()));
+        // (title and progress stay below the cover)
+        let block = self.art.union(self.info);
+        let by = m(block).min - block.min;
+        Self { art: self.art.translate(by), info: self.info.translate(by), clock: self.clock, lyrics: self.lyrics.map(m), wide: false }
     }
 }
 
@@ -239,46 +339,82 @@ pub fn ambient_view(ui: &mut Ui, props: &AmbientProps<'_>, state: &mut AmbientVi
     content.set_clip_rect(full);
     content.set_opacity(if props.brightness.is_finite() { props.brightness.clamp(0.1, 1.0) } else { 1.0 });
 
-    let place = |r: Rect| Rect::from_min_max(area.min + r.min.to_vec2() * u, area.min + r.max.to_vec2() * u);
     if props.has_track {
-        if !props.black {
-            // (not moved: it has no edges that could burn in)
-            let mut behind = ui.new_child(UiBuilder::new().max_rect(full));
-            behind.set_opacity(content.opacity());
-            paint_backdrop(&behind, full, props.backdrop, props.seed, 0);
-        }
-        let lyrics = props.lyrics.filter(|l| !l.lines.is_empty());
-        let mut p = places(full.size() / u, props.clock.is_some(), lyrics.is_some());
-        if props.track_no % 2 == 1 {
-            p = p.mirrored(full.width() / u);
-        }
-        let since = match state.track {
-            Some((no, since)) if no == props.track_no => since,
-            Some(_) => now,
-            // (no fade when it opens)
-            None => now - TRACK_FADE_S,
+        let scene_now = Scene {
+            track_no: props.track_no,
+            title: props.title,
+            artist: props.artist,
+            album: props.album,
+            seed: props.seed,
+            artwork: props.artwork,
+            lyrics: props.lyrics.filter(|l| !l.lines.is_empty()),
+            position_ms: props.position_ms,
+            duration_ms: props.duration_ms,
+            playing: props.playing,
         };
-        state.track = Some((props.track_no, since));
-        let fade = ((now - since) / TRACK_FADE_S).clamp(0.0, 1.0) as f32;
-        if fade < 1.0 {
-            content.multiply_opacity(fade);
+        // ---- change of the track ----
+        let c = &mut state.change;
+        let key = (scene_now.track_no, scene_now.lyrics.is_some());
+        if c.key != Some(key) {
+            let (out, shown) = fade(now - c.since);
+            if c.key.is_none() {
+                // (no fade when it opens)
+                c.since = now - FADE_OUT_S - FADE_IN_S;
+            } else if !out {
+                // Goes on from what is visible now. While fading out only the next one changes.
+                c.old = c.last.take().map(|old| Kept { view: std::mem::take(&mut state.lyrics), ..old });
+                c.since = now - FADE_OUT_S * (1.0 - shown);
+            }
+            c.key = Some(key);
+        }
+        c.last.get_or_insert_default().update(&scene_now);
+        let (out, shown) = fade(now - c.since);
+        if !out {
+            c.old = None;
+        }
+        if out || shown < 1.0 {
             ui.ctx().request_repaint();
         }
-        let art = place(p.art);
-        state.wanted_art_px = art.width() * ui.ctx().pixels_per_point();
-        paint_shadow(content.painter(), art, (14.0 * u) as u8, (36.0 * u).min(120.0) as u8, 140);
-        paint_artwork(&content, art, props.artwork, (14.0 * u) as u8, props.seed);
-        track_info(&content, props, place(p.info), u);
-        if let Some((t, r)) = props.clock.zip(p.clock) {
-            clock(&content, t, props.tr.lang, place(r), u, p.wide, lyrics.is_some());
+
+        // ---- background (not moved: it has no edges that could burn in) ----
+        if props.black {
+            state.backdrops.clear();
+        } else {
+            backdrop(ui, props, &mut state.backdrops, full, content.opacity(), now, out);
         }
-        if let Some((l, r)) = lyrics.zip(p.lyrics) {
-            let mut column = content.new_child(UiBuilder::new().max_rect(place(r)));
-            let align = if p.wide { Align::Min } else { Align::Center };
-            lyrics_view(&mut column, &LyricsProps::display_only(l.lines, l.revision, l.position, 34.0 * u * l.scale, align, props.tr), &mut state.lyrics);
+
+        content.multiply_opacity(smooth(shown));
+        let mut draw = |s: &Scene<'_>, view: &mut LyricsViewState| scene(&mut content, s, props, view, full.size(), area, u);
+        let art = match &mut c.old {
+            Some(old) => {
+                let mut view = std::mem::take(&mut old.view);
+                let lines: Vec<LyricLine<'_>> = old.lines.iter().map(|(text, start_ms, karaoke)| LyricLine { text, start_ms: *start_ms, karaoke: *karaoke }).collect();
+                let lyrics = AmbientLyrics { lines: &lines, revision: old.revision, position: old.position, scale: old.scale };
+                let s = Scene {
+                    track_no: old.track_no,
+                    title: &old.title,
+                    artist: &old.artist,
+                    album: &old.album,
+                    seed: &old.seed,
+                    artwork: old.artwork.as_ref(),
+                    lyrics: old.has_lyrics.then_some(lyrics),
+                    position_ms: old.position_ms,
+                    duration_ms: old.duration_ms,
+                    playing: old.playing,
+                };
+                let art = draw(&s, &mut view);
+                old.view = view;
+                art
+            }
+            None => draw(&scene_now, &mut state.lyrics),
+        };
+        state.wanted_art_px = art * ppp;
+    } else {
+        state.change = Change::default();
+        state.backdrops.clear();
+        if let Some(t) = props.clock {
+            big_clock(&content, t, props.tr.lang, area.center(), 170.0 * u);
         }
-    } else if let Some(t) = props.clock {
-        big_clock(&content, t, props.tr.lang, area.center(), 170.0 * u);
     }
 
     if let Some(notice) = props.notice {
@@ -292,6 +428,58 @@ pub fn ambient_view(ui: &mut Ui, props: &AmbientProps<'_>, state: &mut AmbientVi
         controls(ui, props, full, t, &mut actions);
     }
     actions
+}
+
+/// The blurred cover; a new one fades in over the old one once the old picture is gone (`out`).
+fn backdrop(ui: &mut Ui, props: &AmbientProps<'_>, layers: &mut Vec<Backdrop>, full: Rect, opacity: f32, now: f64, out: bool) {
+    let same = |b: &Backdrop| b.texture.as_ref().map(TextureHandle::id) == props.backdrop.map(TextureHandle::id) && (b.texture.is_some() || b.seed == props.seed);
+    if layers.is_empty() || (!out && !layers.last().is_some_and(same)) {
+        let since = if layers.is_empty() { now - FADE_IN_S } else { now };
+        layers.push(Backdrop { texture: props.backdrop.cloned(), seed: props.seed.to_owned(), since });
+    }
+    let shown = |b: &Backdrop| ((now - b.since) / FADE_IN_S).clamp(0.0, 1.0);
+    // Nothing is seen of what is below a complete one.
+    if let Some(i) = layers.iter().rposition(|b| shown(b) >= 1.0) {
+        layers.drain(..i);
+    }
+    for (i, b) in layers.iter().enumerate() {
+        let mut behind = ui.new_child(UiBuilder::new().max_rect(full));
+        if i == 0 {
+            behind.set_opacity(opacity);
+            paint_backdrop(&behind, full, b.texture.as_ref().map(Tex::from), &b.seed, 0);
+        } else {
+            // Black first, dimmed by the same share: with it the brightness goes straight over.
+            let t = smooth(shown(b));
+            behind.painter().rect_filled(full, 0.0, theme::with_alpha(Color32::BLACK, t * (1.0 - opacity)));
+            behind.set_opacity(opacity * t);
+            paint_backdrop(&behind, full, b.texture.as_ref().map(Tex::from), &b.seed, 0);
+        }
+    }
+    if layers.len() > 1 {
+        ui.ctx().request_repaint();
+    }
+}
+
+/// Draws a track with the clock; returns the side of the cover.
+fn scene(ui: &mut Ui, s: &Scene<'_>, props: &AmbientProps<'_>, view: &mut LyricsViewState, size: Vec2, area: Rect, u: f32) -> f32 {
+    let place = |r: Rect| Rect::from_min_max(area.min + r.min.to_vec2() * u, area.min + r.max.to_vec2() * u);
+    let mut p = places(size / u, props.clock.is_some(), s.lyrics.is_some());
+    if s.track_no % 2 == 1 {
+        p = p.exchanged(size / u);
+    }
+    let art = place(p.art);
+    paint_shadow(ui.painter(), art, (14.0 * u) as u8, (36.0 * u).min(120.0) as u8, 140);
+    paint_artwork(ui, art, s.artwork.map(Tex::from), (14.0 * u) as u8, s.seed);
+    track_info(ui, s, place(p.info), u);
+    if let Some((t, r)) = props.clock.zip(p.clock) {
+        clock(ui, t, props.tr.lang, place(r), u, p.wide, s.lyrics.is_some());
+    }
+    if let Some((l, r)) = s.lyrics.zip(p.lyrics) {
+        let mut column = ui.new_child(UiBuilder::new().max_rect(place(r)));
+        let align = if p.wide { Align::Min } else { Align::Center };
+        lyrics_view(&mut column, &LyricsProps::display_only(l.lines, l.revision, l.position, 34.0 * u * l.scale, align, props.tr), view);
+    }
+    art.width()
 }
 
 fn time_text(t: LocalTime) -> String {
@@ -325,7 +513,7 @@ fn clock(ui: &Ui, t: LocalTime, lang: Lang, rect: Rect, u: f32, wide: bool, lyri
 }
 
 /// Title, artist, album and progress, centered under the cover.
-fn track_info(ui: &Ui, props: &AmbientProps<'_>, rect: Rect, u: f32) {
+fn track_info(ui: &Ui, props: &Scene<'_>, rect: Rect, u: f32) {
     let mut y = rect.top();
     for (s, size, bold, color) in [(props.title, 25.0, true, TEXT), (props.artist, 17.0, false, TEXT), (props.album, 14.0, false, MUTED)] {
         if s.is_empty() {
@@ -392,7 +580,7 @@ mod tests {
             let m = f64::from(m);
             let a = burn_in_shift(m);
             assert!(a.x.abs() <= 1.0 && a.y.abs() <= 1.0);
-            let moved = (1..=3).map(|n| (burn_in_shift(m + f64::from(n)) - a).length()).fold(0.0, f32::max);
+            let moved = (1..=10).map(|n| (burn_in_shift(m + f64::from(n)) - a).length()).fold(0.0, f32::max);
             assert!(moved > 0.3, "from minute {m} it stays in place");
             // A second later it is less than a pixel on, on a 4K screen too (unit 2.7).
             let step = (burn_in_shift(m + 1.0 / 60.0) - a) * SHIFT_MAX * 2.7;
@@ -413,7 +601,7 @@ mod tests {
             let size = full.size() / unit(full);
             let screen = Rect::from_min_size(egui::Pos2::ZERO, size).shrink2(SHIFT_MAX);
             for (clock, lyrics) in [(true, true), (true, false), (false, true), (false, false)] {
-                for p in [places(size, clock, lyrics), places(size, clock, lyrics).mirrored(size.x)] {
+                for p in [places(size, clock, lyrics), places(size, clock, lyrics).exchanged(size)] {
                     assert_eq!((p.clock.is_some(), p.lyrics.is_some()), (clock, lyrics));
                     let parts: Vec<Rect> = [Some(p.art), Some(p.info), p.clock, p.lyrics].into_iter().flatten().collect();
                     for (i, a) in parts.iter().enumerate() {
@@ -427,14 +615,82 @@ mod tests {
     }
 
     #[test]
-    fn mirrored_parts_change_sides() {
+    fn parts_change_sides() {
         let size = vec2(1280.0, 800.0);
         let p = places(size, true, true);
-        let m = p.mirrored(size.x);
+        let m = p.exchanged(size);
         assert!(p.art.right() < p.lyrics.unwrap().left() && m.art.left() > m.lyrics.unwrap().right());
         assert!((m.art.size() - p.art.size()).length() < 0.01 && m.art.top() == p.art.top());
-        let (a, b) = (m.mirrored(size.x).art, p.art);
-        assert!((a.min - b.min).length() < 0.01);
+        // Upright: the clock stays at the top, then the lyrics, the title still under the cover.
+        let size = vec2(860.0, 1376.0);
+        let (p, m) = (places(size, true, true), places(size, true, true).exchanged(size));
+        assert!(p.clock.unwrap().bottom() <= p.art.top() && p.info.bottom() < p.lyrics.unwrap().top());
+        assert!(m.clock == p.clock && m.clock.unwrap().bottom() <= m.lyrics.unwrap().top() + 0.5);
+        assert!(m.lyrics.unwrap().bottom() < m.art.top() && m.art.bottom() < m.info.top());
+    }
+
+    /// The old track fades out completely before the next one appears, without a jump, also
+    /// when tracks are skipped quickly.
+    #[test]
+    fn tracks_fade_out_and_in() {
+        let ctx = egui::Context::default();
+        let mut state = AmbientViewState::default();
+        let mut frame = |time: f64, track_no: u64, title: &str| {
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0))), time: Some(time), ..Default::default() };
+            let props = AmbientProps {
+                clock: None,
+                minutes: 0.0,
+                has_track: true,
+                track_no,
+                title,
+                artist: "",
+                album: "",
+                artwork: None,
+                backdrop: None,
+                black: false,
+                seed: title,
+                lyrics: None,
+                playing: true,
+                position_ms: 0,
+                duration_ms: 0,
+                brightness: 1.0,
+                interactive: false,
+                notice: None,
+                tr: Tr::EN,
+            };
+            let out = ctx.run_ui(raw, |ui| {
+                ambient_view(ui, &props, &mut state);
+            });
+            // The one title drawn, and how opaque.
+            let titles: Vec<(String, f32)> = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_owned(), f32::from(t.fallback_color.a()) / 255.0)),
+                    _ => None,
+                })
+                .collect();
+            assert!(titles.len() <= 1, "{titles:?}");
+            (titles.first().cloned().unwrap_or_default(), state.backdrops.len())
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 0.02;
+        assert_eq!(frame(10.0, 0, "a").0, ("a".into(), 1.0), "no fade when it opens");
+        let ((title, v), layers) = frame(20.0, 1, "b");
+        assert!(title == "a" && near(v, 1.0) && layers == 1, "{title} {v}");
+        let (title, v) = frame(20.0 + FADE_OUT_S / 2.0, 1, "b").0;
+        assert!(title == "a" && near(v, 0.5), "{title} {v}");
+        // Skipped on while the old one goes.
+        let t = 20.0 + FADE_OUT_S;
+        assert_eq!(frame(t - 0.01, 2, "c").0 .0, "a");
+        let ((title, v), layers) = frame(t + FADE_IN_S / 2.0, 2, "c");
+        assert!(title == "c" && near(v, 0.5) && layers == 2, "{title} {v} {layers}");
+        // And in the middle of the fade-in: from there back out.
+        let t = t + FADE_IN_S / 2.0;
+        let (title, v) = frame(t, 3, "d").0;
+        assert!(title == "c" && near(v, 0.5), "{title} {v}");
+        assert_eq!(frame(t + FADE_OUT_S / 2.0 + 0.01, 3, "d").0 .0, "d");
+        frame(t + 20.0, 3, "d");
+        assert_eq!(frame(t + 40.0, 3, "d"), (("d".into(), 1.0), 1));
     }
 
     #[test]
