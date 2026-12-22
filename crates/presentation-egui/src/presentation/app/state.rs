@@ -420,6 +420,8 @@ impl GuiApp {
                 folder_picker: None,
                 fonts_rx,
                 drop_rx: None,
+                playlist_import: None,
+                playlist_export: None,
                 lyric_editor: None,
                 tag_lyrics: None,
                 align_job: None,

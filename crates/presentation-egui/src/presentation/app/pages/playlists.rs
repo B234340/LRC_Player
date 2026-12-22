@@ -1,5 +1,5 @@
-//! Playlists: list (create / rename / delete with confirmation) and the playlist page
-//! (drag to reorder, Delete / context menu to remove, drop tracks onto the sidebar entry).
+//! Playlists: list (create / import / rename / delete with confirmation) and the playlist page
+//! (export, drag to reorder, Delete / context menu to remove, drop tracks onto the sidebar entry).
 
 use std::path::Path;
 
@@ -13,11 +13,13 @@ use crate::presentation::ui::{
     icons::{icon_button, paint_icon, Icon},
     theme,
     views::{track_table, Column, IndexMode, TrackDragPayload, TableLinks, TrackTableProps},
-    widgets::{button, empty_state, section_header, ButtonKind},
+    widgets::{button, empty_state, section_header, stepped_spinner_default, ButtonKind},
     Page, UiAction,
 };
 
 const ROW_H: f32 = 60.0;
+/// Below this width the buttons of the list go under its title.
+const STACKED_HEADER_W: f32 = 420.0;
 
 fn playlist_tile(ui: &mut Ui, size: f32, favorite: bool, seed: &str) {
     playlist_tile_icon(ui, size, if favorite { Icon::HeartFilled } else { Icon::Playlist }, seed);
@@ -93,9 +95,31 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
     let mut actions = Vec::new();
     let sub = format!("{} {}", app.playlists.len(), tr.t("playlist.count"));
     let mut create = false;
-    section_header(ui, tr.t("nav.playlists"), Some(&sub), |ui| {
+    let stacked = ui.available_width() < STACKED_HEADER_W;
+    let mut buttons = |ui: &mut Ui| {
         create = button(ui, ButtonKind::Primary, Some(Icon::Plus), tr.t("playlist.new")).clicked();
-    });
+        let idle = app.ui.playlist_import.is_none();
+        let import = ui.add_enabled(idle, |ui: &mut Ui| button(ui, ButtonKind::Secondary, Some(Icon::Folder), tr.t("playlist.import")));
+        if import.on_hover_text(tr.t("playlist.import_hint")).clicked() {
+            actions.push(UiAction::ImportPlaylists);
+        }
+    };
+    if stacked {
+        section_header(ui, tr.t("nav.playlists"), Some(&sub), |_| {});
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(buttons);
+    } else {
+        section_header(ui, tr.t("nav.playlists"), Some(&sub), &mut buttons);
+    }
+    if app.playlist_import_reading() {
+        ui.horizontal(|ui| {
+            stepped_spinner_default(ui, 14.0);
+            ui.label(theme::muted(ui, tr.t("playlist.importing")));
+            if button(ui, ButtonKind::Ghost, Some(Icon::Close), tr.t("dialog.cancel")).clicked() {
+                actions.push(UiAction::CancelPlaylistImport);
+            }
+        });
+    }
     if create {
         let name = app.suggest_playlist_name(tr.t("playlist.default_name"));
         app.ui.modal = Some(Modal::CreatePlaylist { name, tracks: Vec::new() });
@@ -211,14 +235,21 @@ fn detail(app: &mut GuiApp, ui: &mut Ui, tr: Tr, id: &str) -> Vec<UiAction> {
         None,
         &meta,
         |ui| {
-            ui.add_enabled_ui(has_tracks, |ui| {
-                if button(ui, ButtonKind::Primary, Some(Icon::Play), tr.t("menu.play")).clicked() {
-                    actions.push(UiAction::PlayTracks { paths: list.tracks.iter().map(Into::into).collect(), start: 0 });
-                }
-                if button(ui, ButtonKind::Secondary, Some(Icon::Queue), tr.t("menu.add_to_queue")).clicked() {
-                    actions.push(UiAction::Enqueue(list.tracks.iter().map(Into::into).collect()));
-                }
+            // (`add_enabled` rather than `add_enabled_ui`: a nested ui does not wrap)
+            let play = ui.add_enabled(has_tracks, |ui: &mut Ui| button(ui, ButtonKind::Primary, Some(Icon::Play), tr.t("menu.play")));
+            if play.clicked() {
+                actions.push(UiAction::PlayTracks { paths: list.tracks.iter().map(Into::into).collect(), start: 0 });
+            }
+            let queue = ui.add_enabled(has_tracks, |ui: &mut Ui| button(ui, ButtonKind::Secondary, Some(Icon::Queue), tr.t("menu.add_to_queue")));
+            if queue.clicked() {
+                actions.push(UiAction::Enqueue(list.tracks.iter().map(Into::into).collect()));
+            }
+            let export = ui.add_enabled(has_tracks && app.ui.playlist_export.is_none(), |ui: &mut Ui| {
+                button(ui, ButtonKind::Secondary, Some(Icon::Save), tr.t("playlist.export"))
             });
+            if export.on_hover_text(tr.t("playlist.export_hint")).clicked() {
+                actions.push(UiAction::ExportPlaylist(id.to_string()));
+            }
             if !favorite {
                 if button(ui, ButtonKind::Secondary, Some(Icon::Edit), tr.t("playlist.rename")).clicked() {
                     app.ui.modal = Some(Modal::RenamePlaylist { id: id.to_string(), name: list.name.clone() });

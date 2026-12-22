@@ -1,5 +1,6 @@
 //! Files dropped onto the window: audio files and folders are played (when idle) or queued
-//! (while something is loaded); a `.lrc` attaches to the current track. Folders are expanded
+//! (while something is loaded); a `.lrc` attaches to the current track; a playlist file is
+//! imported (`app/playlist_files.rs`). Folders are expanded
 //! on a worker thread so a large drop never stalls the UI.
 
 use std::path::{Path, PathBuf};
@@ -7,7 +8,7 @@ use std::path::{Path, PathBuf};
 use eframe::egui;
 use lrc_player_domain::model::PlaybackState;
 
-use crate::presentation::app::GuiApp;
+use crate::presentation::app::{playlist_files::is_playlist_file, GuiApp};
 
 /// Extensions the decoder handles (the library scanner and watcher use the same list). Opus
 /// and WebM are left out: no Opus decoder is compiled in.
@@ -59,6 +60,10 @@ impl GuiApp {
         let (lrcs, rest): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| is_lrc(p));
         if let Some(lrc) = lrcs.first() {
             self.attach_lrc(lrc);
+        }
+        let (lists, rest): (Vec<PathBuf>, Vec<PathBuf>) = rest.into_iter().partition(|p| is_playlist_file(p));
+        if !lists.is_empty() {
+            self.start_playlist_import(ctx, lists);
         }
         if rest.is_empty() {
             return;

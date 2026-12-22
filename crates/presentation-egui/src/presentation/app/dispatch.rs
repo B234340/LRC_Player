@@ -316,6 +316,17 @@ impl GuiApp {
             // Page-local (handled by the page that owns the table).
             UiAction::ReorderRows { .. } | UiAction::RemoveRows(_) => {}
 
+            // ----- playlist files -----
+            UiAction::ImportPlaylists => self.pick_playlist_import(ctx),
+            UiAction::CancelPlaylistImport => self.cancel_playlist_import(),
+            UiAction::ShowPlaylistImport(summary) => {
+                // (a toast can be clicked while another dialog waits for an answer)
+                if self.ui.modal.is_none() {
+                    self.ui.modal = Some(Modal::PlaylistImport(summary));
+                }
+            }
+            UiAction::ExportPlaylist(id) => self.pick_playlist_export(ctx, &id),
+
             // ----- queue -----
             UiAction::QueuePlayIndex(i) => self.play_queue_index(i),
             UiAction::QueueReorder { from, to } => self.queue_reorder(from, to),

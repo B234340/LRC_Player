@@ -145,13 +145,20 @@ impl GuiApp {
         self.playlists.iter().position(|p| p.id == id)
     }
 
-    /// Creates a playlist; returns its id.
-    pub(crate) fn create_playlist(&mut self, name: &str, tracks: Vec<String>) -> Result<String, NameError> {
+    /// Creates a playlist and saves; returns its id.
+    pub(crate) fn add_playlist(&mut self, name: &str, tracks: Vec<String>) -> Result<String, NameError> {
         let name = validate_name(&self.playlists, name, None)?;
         let id = new_id(&self.playlists);
-        let count = tracks.len();
-        self.playlists.push(PlaylistDto { id: id.clone(), name: name.clone(), tracks });
+        self.playlists.push(PlaylistDto { id: id.clone(), name, tracks });
         self.save_playlists();
+        Ok(id)
+    }
+
+    /// [`Self::add_playlist`] with a toast.
+    pub(crate) fn create_playlist(&mut self, name: &str, tracks: Vec<String>) -> Result<String, NameError> {
+        let count = tracks.len();
+        let name = name.trim();
+        let id = self.add_playlist(name, tracks)?;
         let tr = self.tr();
         let msg = if count > 0 {
             tr.f("toast.playlist_created_n", &[&name, &count])

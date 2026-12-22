@@ -27,9 +27,9 @@ impl PeqExport {
 }
 
 /// `name` as a file name on every OS.
-fn file_name(name: &str) -> String {
+pub(super) fn file_name(name: &str, extension: &str) -> String {
     let safe: String = name.chars().map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c }).collect();
-    format!("{}.txt", safe.trim().trim_end_matches('.'))
+    format!("{}.{extension}", safe.trim().trim_end_matches('.'))
 }
 
 impl GuiApp {
@@ -56,7 +56,7 @@ impl GuiApp {
         let without_graphic = self.eq.enabled;
         let title = tr.t("peq.export_title");
         let filter_name = tr.t("peq.file_filter");
-        let name = file_name(self.eq_preset_library().active().map_or("ParametricEQ", |p| p.name.as_str()));
+        let name = file_name(self.eq_preset_library().active().map_or("ParametricEQ", |p| p.name.as_str()), "txt");
         let (tx, rx) = crossbeam_channel::bounded(1);
         let wake = ctx.clone();
         let spawned = std::thread::Builder::new().name("peq-export".into()).spawn(move || {
@@ -174,8 +174,8 @@ mod tests {
 
     #[test]
     fn preset_names_become_file_names() {
-        assert_eq!(file_name("HD 600"), "HD 600.txt");
-        assert_eq!(file_name("L/R: \"夜\"?"), "L_R_ _夜__.txt");
-        assert_eq!(file_name("v1."), "v1.txt");
+        assert_eq!(file_name("HD 600", "txt"), "HD 600.txt");
+        assert_eq!(file_name("L/R: \"夜\"?", "m3u8"), "L_R_ _夜__.m3u8");
+        assert_eq!(file_name("v1.", "txt"), "v1.txt");
     }
 }

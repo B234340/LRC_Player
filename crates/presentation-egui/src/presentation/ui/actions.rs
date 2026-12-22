@@ -186,6 +186,27 @@ impl EqCompareResults {
     }
 }
 
+/// What became of an imported playlist file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaylistImportSummary {
+    /// Name of the new playlist, or of the file when there was nothing to add.
+    pub name: String,
+    pub playlist_id: Option<String>,
+    pub added: usize,
+    /// Entries whose file was not found, as written in the playlist.
+    pub missing: Vec<String>,
+    pub streams: usize,
+    pub unsupported: usize,
+    pub duplicates: usize,
+}
+
+impl PlaylistImportSummary {
+    /// Entries that did not get into the playlist.
+    pub fn left_out(&self) -> usize {
+        self.missing.len() + self.streams + self.unsupported + self.duplicates
+    }
+}
+
 /// Every user intent the `ui` components can emit.
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiAction {
@@ -260,6 +281,16 @@ pub enum UiAction {
     RemoveRows(Vec<usize>),
     /// Show / hide an optional track-table column (header context menu).
     SetColumnVisible { column: crate::presentation::ui::views::Column, visible: bool },
+
+    // ----- playlist files -----
+    /// Choose M3U / M3U8 files to import (native dialog).
+    ImportPlaylists,
+    /// Stop reading them.
+    CancelPlaylistImport,
+    /// Show what an import left out.
+    ShowPlaylistImport(std::sync::Arc<PlaylistImportSummary>),
+    /// Save a playlist as an M3U8 / M3U file (native dialog).
+    ExportPlaylist(String),
 
     // ----- queue -----
     QueuePlayIndex(usize),

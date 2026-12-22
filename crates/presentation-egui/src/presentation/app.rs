@@ -53,6 +53,7 @@ mod native_dialog;
 mod pages;
 mod play_history;
 mod playback;
+mod playlist_files;
 mod playlists;
 mod queue_ops;
 mod scan;
@@ -137,6 +138,8 @@ pub(crate) enum Modal {
     CreatePlaylist { name: String, tracks: Vec<String> },
     RenamePlaylist { id: String, name: String },
     DeletePlaylist { id: String, name: String },
+    /// What a playlist import left out (`app/playlist_files.rs`).
+    PlaylistImport(std::sync::Arc<crate::presentation::ui::actions::PlaylistImportSummary>),
     /// Remove every track from the library database.
     ClearLibrary,
     /// Forget the play counts / recently played list.
@@ -213,6 +216,9 @@ pub(crate) struct UiShell {
     pub(crate) fonts_rx: Option<Receiver<egui::FontDefinitions>>,
     /// Pending folder expansion of dropped files (play now?, result channel).
     pub(crate) drop_rx: Option<(bool, Receiver<Vec<String>>)>,
+    /// Playlist files being chosen or read, and a running export (see `app/playlist_files.rs`).
+    pub(crate) playlist_import: Option<playlist_files::PlaylistImportJob>,
+    pub(crate) playlist_export: Option<Receiver<Option<playlist_files::PlaylistExport>>>,
     /// Running online lyrics lookup (see `app/lyric_fetch.rs`).
     pub(crate) fetch_job: Option<lyric_fetch::FetchJob>,
     /// Tracks already looked up automatically this session.
@@ -474,6 +480,8 @@ impl GuiApp {
             || self.auto_eq.job.is_some()
             || self.peq_export.is_some()
             || self.report_job.is_some()
+            || self.ui.playlist_import.is_some()
+            || self.ui.playlist_export.is_some()
         {
             // Results also wake the UI; this is only a safety net.
             ctx.request_repaint_after(Duration::from_millis(500));
@@ -579,6 +587,7 @@ impl App for GuiApp {
         self.poll_lyrics_fetch(ctx);
         self.poll_lyric_batch();
         self.poll_dropped();
+        self.poll_playlist_files(ctx);
         self.artwork.poll(ctx);
         self.ensure_play_artwork();
         self.poll_cover_fetch(ctx);
