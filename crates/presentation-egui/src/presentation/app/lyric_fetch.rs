@@ -49,22 +49,35 @@ fn data_file_name(audio: &Path) -> String {
     format!("{stem}.{:08x}.lrc", h.finish() as u32)
 }
 
-/// Writes `lrc` next to `audio` (never replacing an existing file), else into `fallback_dir`.
+/// Writes `lrc` next to `audio`, else into `fallback_dir`; an existing file is never replaced.
 /// Returns the path and whether it is outside the audio folder (must be attached).
 pub(crate) fn save_lrc(audio: &Path, lrc: &str, fallback_dir: Option<&Path>) -> Result<(PathBuf, bool), String> {
     let beside = audio.with_extension("lrc");
     let write_new = |p: &Path| -> std::io::Result<()> {
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(p)?;
-        f.write_all(lrc.as_bytes())
+        let written = f.write_all(lrc.as_bytes());
+        if written.is_err() {
+            // (disk full) No half of the lyrics may be found later.
+            drop(f);
+            let _ = std::fs::remove_file(p);
+        }
+        written
     };
     if write_new(&beside).is_ok() {
         return Ok((beside, false));
     }
     let dir = fallback_dir.ok_or_else(|| format!("cannot write {}", beside.display()))?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let path = dir.join(data_file_name(audio));
-    std::fs::write(&path, lrc).map_err(|e| format!("{}: {e}", path.display()))?;
+    let first = dir.join(data_file_name(audio));
+    let mut path = first.clone();
+    for n in 2.. {
+        match write_new(&path) {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => path = first.with_extension(format!("{n}.lrc")),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
     Ok((path, true))
 }
 
@@ -229,6 +242,11 @@ mod tests {
         assert!(attached2 && path2.starts_with(&fallback));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[00:01.00]a\n");
         assert!(path2.file_name().unwrap().to_string_lossy().starts_with("song."));
+        // Nor is an earlier copy there.
+        let (path3, _) = save_lrc(&audio, "[00:03.00]c\n", Some(&fallback)).unwrap();
+        assert_ne!(path3, path2);
+        assert_eq!(std::fs::read_to_string(&path2).unwrap(), "[00:02.00]b\n");
+        assert_eq!(std::fs::read_to_string(&path3).unwrap(), "[00:03.00]c\n");
         // No fallback: an error.
         assert!(save_lrc(&audio, "x", None).is_err());
     }
