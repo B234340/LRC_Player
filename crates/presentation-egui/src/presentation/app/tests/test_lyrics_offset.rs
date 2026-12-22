@@ -114,3 +114,34 @@ fn embedded_lyrics_are_saved_as_a_new_lrc_without_touching_the_audio() {
     let _ = app.export_embedded_lyrics();
     assert_eq!(std::fs::read_to_string(&lrc).unwrap(), "[00:00.50]A\n[00:02.50]B\n");
 }
+
+/// The tooltips of − / ＋ and of the number say what the press does to the lyrics.
+#[test]
+fn offset_tooltips_say_what_the_buttons_do() {
+    use crate::presentation::app::tests::test_app;
+    use crate::presentation::ui::views::lyrics_view::{offset_step_tip, offset_text};
+    use crate::presentation::ui::{Tr, UiAction};
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = eframe::egui::Context::default();
+    let mut app = test_app(&ctx, dir.path(), false);
+    let lrc = dir.path().join("song.lrc");
+    std::fs::write(&lrc, "[00:01.00]one\n[00:02.00]two\n[00:03.00]three\n").unwrap();
+    app.play_path = dir.path().join("song.flac").to_string_lossy().into_owned();
+    app.set_lyrics_candidates(lrc_player_application::infrastructure::lyrics::Lyrics::rank_candidates([lrc]));
+    let line_at_2s = |app: &crate::presentation::app::GuiApp| app.loaded_timeline.as_ref().unwrap().line_index_at(2_000).unwrap();
+    assert_eq!(line_at_2s(&app), 1);
+    for step in [1_000, -100] {
+        app.dispatch(&ctx, UiAction::LyricOffsetReset);
+        app.dispatch(&ctx, UiAction::LyricOffsetDelta(step));
+        let earlier = line_at_2s(&app) > 1;
+        assert_ne!(earlier, line_at_2s(&app) < 1, "the press moves the lyrics");
+        let (ja, en) = if earlier { ("早", "earlier") } else { ("遅", "later") };
+        for (tr, word) in [(Tr::JA, ja), (Tr::EN, en)] {
+            for text in [offset_step_tip(step, tr).to_owned(), offset_text(app.lyrics_offset_ms, tr)] {
+                assert!(text.contains(word), "{step}: {text}");
+            }
+        }
+    }
+    assert_eq!(offset_text(300, Tr::JA), "歌詞を 0.30 秒早く表示しています");
+    assert_eq!(offset_text(-1_250, Tr::EN), "Lyrics are shown 1.25 s later");
+}

@@ -443,6 +443,23 @@ fn shift_popover(ui: &mut Ui, props: &LyricsProps<'_>, actions: &mut Vec<UiActio
     });
 }
 
+/// What the current offset does, in words ("0.30 s earlier"): a positive one is added to the
+/// playback position, so the lyrics come earlier.
+pub(crate) fn offset_text(offset_ms: i64, tr: Tr) -> String {
+    let abs = offset_ms.unsigned_abs();
+    let seconds = format!("{}.{:02}", abs / 1000, (abs % 1000) / 10);
+    match offset_ms.signum() {
+        1 => tr.f("lyrics.offset_earlier", &[&seconds]),
+        -1 => tr.f("lyrics.offset_later", &[&seconds]),
+        _ => tr.t("lyrics.offset_none").to_owned(),
+    }
+}
+
+/// Tooltip of the button that changes the offset by `step` (− or ＋).
+pub(crate) fn offset_step_tip(step: i64, tr: Tr) -> &'static str {
+    tr.t(if step < 0 { "lyrics.offset_minus" } else { "lyrics.offset_plus" })
+}
+
 fn controls(ui: &mut Ui, props: &LyricsProps<'_>, bar: Rect, actions: &mut Vec<UiAction>) {
     let pal = theme::palette(ui);
     let tr = props.tr;
@@ -457,7 +474,7 @@ fn controls(ui: &mut Ui, props: &LyricsProps<'_>, bar: Rect, actions: &mut Vec<U
     let mut cui = ui.new_child(UiBuilder::new().max_rect(bar).layout(egui::Layout::left_to_right(Align::Center)));
     cui.spacing_mut().item_spacing.x = 2.0;
     // offset group
-    if icon_button_ex(&mut cui, Icon::Minus, 13.0, style, tr.t("lyrics.offset_minus")).clicked() {
+    if icon_button_ex(&mut cui, Icon::Minus, 13.0, style, offset_step_tip(-step, tr)).clicked() {
         actions.push(UiAction::LyricOffsetDelta(-step));
     }
     let label = format_offset(props.offset_ms);
@@ -465,8 +482,8 @@ fn controls(ui: &mut Ui, props: &LyricsProps<'_>, bar: Rect, actions: &mut Vec<U
     let (r, resp) = cui.allocate_exact_size(vec2(g.size().x.max(58.0) + 8.0, 26.0), Sense::hover());
     let text_c = if props.offset_ms != 0 { if props.on_backdrop { Color32::WHITE } else { pal.accent_fg } } else { fg };
     cui.painter().galley(r.center() - g.size() / 2.0, g, text_c);
-    resp.on_hover_text(format!("{} — {}", tr.t("lyrics.offset"), tr.t("lyrics.shift_hint")));
-    if icon_button_ex(&mut cui, Icon::Plus, 13.0, style, tr.t("lyrics.offset_plus")).clicked() {
+    resp.on_hover_text(format!("{}\n{}: {}", offset_text(props.offset_ms, tr), tr.t("lyrics.offset"), tr.t("lyrics.shift_hint")));
+    if icon_button_ex(&mut cui, Icon::Plus, 13.0, style, offset_step_tip(step, tr)).clicked() {
         actions.push(UiAction::LyricOffsetDelta(step));
     }
     let enabled = props.offset_ms != 0;
