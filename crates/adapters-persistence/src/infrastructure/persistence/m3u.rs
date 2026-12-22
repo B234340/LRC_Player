@@ -91,6 +91,9 @@ pub fn resolve_location(location: &str, dir: &str) -> M3uLocation {
 fn resolve_for(location: &str, dir: &str, windows: bool) -> M3uLocation {
     let mut paths: Vec<String> = Vec::new();
     let mut add = |path: &str| {
+        // Windows ignores these at the end when it opens a file, so the untrimmed path would be
+        // found, with an extension like "mp3 ".
+        let path = if windows { path.trim_end_matches([' ', '.']) } else { path };
         if let Some(path) = join(dir, path, windows).filter(|p| !paths.contains(p)) {
             paths.push(path);
         }
@@ -404,6 +407,18 @@ mod tests {
         for foreign in [r"C:\Music\a.mp3", "c:/Music/a.mp3"] {
             assert!(files(foreign, "/m", false).is_empty());
         }
+    }
+
+    /// Windows finds `a.mp3` under these names too, but then it is no `.mp3` for the app.
+    #[test]
+    fn spaces_and_dots_at_the_end_go_on_windows() {
+        for text in ["a.mp3 ", "a.mp3  \t", "a.mp3. .", "a.mp3%20", r"C:\m\a.mp3 ", "file:///C:/m/a.mp3%20"] {
+            let files = files(text, r"C:\m", true);
+            let found = files.iter().find(|f| f.trim_end_matches([' ', '.']) == r"C:\m\a.mp3");
+            assert_eq!(found.map(String::as_str), Some(r"C:\m\a.mp3"), "{text:?}");
+        }
+        assert_eq!(files(" a.mp3 ", r"C:\m", true), [r"C:\m\ a.mp3", r"C:\m\a.mp3"], "in front it counts");
+        assert_eq!(files("a.mp3 ", "/m", false), ["/m/a.mp3 ", "/m/a.mp3"]);
     }
 
     #[test]
