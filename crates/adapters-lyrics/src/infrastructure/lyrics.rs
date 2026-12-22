@@ -5,7 +5,11 @@ use lrc_player_adapters_persistence::persistence::MetaCache;
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+pub use crate::infrastructure::lrc_edit::{
+    DiskState, EditLine, LyricDocument, OpenReport, SaveOutcome, SaveReport, WordMark,
+};
 pub use crate::infrastructure::lrc_file::{
     lrc_backup_path, replace_file_with_backup, save_lrc_offset, shift_lrc_timestamps, LrcOffsetSave,
 };
@@ -59,6 +63,9 @@ pub struct LyricsCandidate {
     /// Lyrics read from the audio file's tags ([`Lyrics::embedded_candidate`]); `path` is then
     /// the audio file itself, which must never be written to.
     pub embedded: bool,
+    /// The tag text an embedded candidate was parsed from, for the timing editor (the timeline
+    /// has lost comments and unknown tags). `None` for files.
+    pub embedded_text: Option<Arc<str>>,
 }
 
 impl Lyrics {
@@ -208,6 +215,7 @@ impl Lyrics {
                         error: None,
                         path,
                         embedded: false,
+                        embedded_text: None,
                     }
                 }
                 Err(err) => LyricsCandidate {
@@ -218,6 +226,7 @@ impl Lyrics {
                     lyrics: None,
                     timeline: None,
                     embedded: false,
+                    embedded_text: None,
                 },
             })
             .collect();
@@ -247,6 +256,7 @@ impl Lyrics {
             timeline: Some(timeline),
             error: None,
             embedded: true,
+            embedded_text: Some(Arc::from(text)),
         })
     }
 

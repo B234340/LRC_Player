@@ -94,7 +94,7 @@ pub(crate) fn tokenize_lrc(contents: &str) -> Vec<RawEntry> {
 
 /// Split one line into timed segments. Text before the first timestamp is
 /// ignored unless `initial` provides a starting time.
-fn parse_segments(line: &str, initial: Option<(u64, LyricTagKind)>) -> Vec<RawSegment> {
+pub(crate) fn parse_segments(line: &str, initial: Option<(u64, LyricTagKind)>) -> Vec<RawSegment> {
     let mut segments = Vec::new();
     let (mut current_time, mut current_kind) = match initial {
         Some((time, kind)) => (Some(time), kind),
@@ -147,7 +147,7 @@ fn parse_segments(line: &str, initial: Option<(u64, LyricTagKind)>) -> Vec<RawSe
 }
 
 /// `[ti:Title]`, `[offset:+250]`, … (whole line). Timestamps are not ID tags.
-fn parse_id_tag(line: &str) -> Option<(String, String)> {
+pub(crate) fn parse_id_tag(line: &str) -> Option<(String, String)> {
     let inner = line.strip_prefix('[')?;
     let end = inner.find(']')?;
     if !inner[end + 1..].trim().is_empty() {

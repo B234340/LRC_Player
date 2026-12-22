@@ -12,27 +12,48 @@ use std::path::Path;
 
 use encoding_rs::{Encoding, GB18030, SHIFT_JIS, UTF_16BE, UTF_16LE};
 
+/// Text of an `.lrc` file and how it was stored (the timing editor tells the user when saving
+/// changes that).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedLrc {
+    pub text: String,
+    /// Encoding name; "UTF-8" with or without a byte order mark.
+    pub encoding: &'static str,
+    pub bom: bool,
+    /// Some bytes fit no encoding and were replaced: `text` is not everything the file holds.
+    pub damaged: bool,
+}
+
 /// Decodes the bytes of an `.lrc` file. A leading byte order mark is removed.
 pub fn decode_lrc_bytes(bytes: &[u8]) -> String {
+    decode_lrc(bytes).text
+}
+
+/// [`decode_lrc_bytes`] with the detected encoding.
+pub fn decode_lrc(bytes: &[u8]) -> DecodedLrc {
+    let utf8 = |text: String, bom, damaged| DecodedLrc { text, encoding: "UTF-8", bom, damaged };
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        return String::from_utf8_lossy(rest).into_owned();
+        let text = String::from_utf8_lossy(rest);
+        let damaged = matches!(text, std::borrow::Cow::Owned(_));
+        return utf8(text.into_owned(), true, damaged);
     }
-    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        return UTF_16LE.decode_without_bom_handling(rest).0.into_owned();
-    }
-    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        return UTF_16BE.decode_without_bom_handling(rest).0.into_owned();
+    for (mark, encoding) in [([0xFF, 0xFE], UTF_16LE), ([0xFE, 0xFF], UTF_16BE)] {
+        if let Some(rest) = bytes.strip_prefix(&mark) {
+            let (text, damaged) = encoding.decode_without_bom_handling(rest);
+            return DecodedLrc { text: text.into_owned(), encoding: encoding.name(), bom: true, damaged };
+        }
     }
     if let Ok(text) = std::str::from_utf8(bytes) {
-        return text.to_owned();
+        return utf8(text.to_owned(), false, false);
     }
     for encoding in [SHIFT_JIS, GB18030] {
         if let Some(text) = decode_exact(encoding, bytes) {
-            return text;
+            return DecodedLrc { text, encoding: encoding.name(), bom: false, damaged: false };
         }
     }
     // Nothing fits cleanly: show what can be shown.
-    SHIFT_JIS.decode_without_bom_handling(bytes).0.into_owned()
+    let text = SHIFT_JIS.decode_without_bom_handling(bytes).0.into_owned();
+    DecodedLrc { text, encoding: SHIFT_JIS.name(), bom: false, damaged: true }
 }
 
 fn decode_exact(encoding: &'static Encoding, bytes: &[u8]) -> Option<String> {
