@@ -317,7 +317,7 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
             });
             settings_row(ui, false, tr.t("report.title"), Some(tr.t("report.hint")), |ui| {
                 let idle = !app.report_running();
-                if ui.add_enabled_ui(idle, |ui| button(ui, ButtonKind::Secondary, Some(Icon::Save), tr.t("report.make"))).inner.clicked() {
+                if ui.add_enabled_ui(idle, |ui| button(ui, ButtonKind::Secondary, Some(Icon::Export), tr.t("report.make"))).inner.clicked() {
                     app.ui.modal = Some(Modal::Report { include_private: false });
                 }
             });

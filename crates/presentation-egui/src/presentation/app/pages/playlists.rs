@@ -245,7 +245,7 @@ fn detail(app: &mut GuiApp, ui: &mut Ui, tr: Tr, id: &str) -> Vec<UiAction> {
                 actions.push(UiAction::Enqueue(list.tracks.iter().map(Into::into).collect()));
             }
             let export = ui.add_enabled(has_tracks && app.ui.playlist_export.is_none(), |ui: &mut Ui| {
-                button(ui, ButtonKind::Secondary, Some(Icon::Save), tr.t("playlist.export"))
+                button(ui, ButtonKind::Secondary, Some(Icon::Export), tr.t("playlist.export"))
             });
             if export.on_hover_text(tr.t("playlist.export_hint")).clicked() {
                 actions.push(UiAction::ExportPlaylist(id.to_string()));

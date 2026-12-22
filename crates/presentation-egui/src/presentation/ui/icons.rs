@@ -54,7 +54,10 @@ pub enum Icon {
     Refresh,
     Grip,
     SidebarToggle,
+    /// Floppy disk: saves in place.
     Save,
+    /// Arrow into a tray: writes a file of its own.
+    Export,
     Info,
     Warning,
     Error,
@@ -448,6 +451,12 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             seg(painter, g.p(9.5, 4.5), g.p(9.5, 19.5), st);
         }
         Icon::Save => {
+            // Body with a cut corner, shutter at the top, label at the bottom.
+            polyline(painter, g.pts(&[(4.0, 4.0), (16.0, 4.0), (20.0, 8.0), (20.0, 20.0), (4.0, 20.0), (4.0, 4.0)]), st);
+            polyline(painter, g.pts(&[(8.0, 4.0), (8.0, 8.8), (14.8, 8.8), (14.8, 4.0)]), st);
+            polyline(painter, g.pts(&[(7.5, 20.0), (7.5, 13.5), (16.5, 13.5), (16.5, 20.0)]), st);
+        }
+        Icon::Export => {
             polyline(painter, g.pts(&[(12.0, 3.5), (12.0, 14.5)]), st);
             polyline(painter, g.pts(&[(7.5, 10.5), (12.0, 15.0), (16.5, 10.5)]), st);
             polyline(painter, g.pts(&[(4.5, 15.5), (4.5, 20.0), (19.5, 20.0), (19.5, 15.5)]), st);

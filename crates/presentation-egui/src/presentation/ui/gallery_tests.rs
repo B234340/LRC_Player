@@ -824,7 +824,7 @@ const ALL_ICONS: &[Icon] = &[
     Icon::Folder, Icon::Plus, Icon::Minus, Icon::Close, Icon::More, Icon::MoreVertical, Icon::Heart,
     Icon::HeartFilled, Icon::Note, Icon::NowPlaying, Icon::ChevronLeft, Icon::ChevronRight,
     Icon::ChevronDown, Icon::ChevronUp, Icon::Check, Icon::Trash, Icon::Refresh, Icon::Grip,
-    Icon::SidebarToggle, Icon::Save, Icon::Info, Icon::Warning, Icon::Error, Icon::Success,
+    Icon::SidebarToggle, Icon::Save, Icon::Export, Icon::Info, Icon::Warning, Icon::Error, Icon::Success,
     Icon::TextSmaller, Icon::TextLarger, Icon::Undo, Icon::Redo, Icon::ArrowDownToLine, Icon::Speaker, Icon::Edit, Icon::Waveform,
     Icon::DesktopLyrics, Icon::Lock, Icon::Unlock, Icon::OpenWindow, Icon::Opacity,
 ];
