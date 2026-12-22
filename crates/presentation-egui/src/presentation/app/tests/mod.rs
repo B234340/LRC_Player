@@ -5,6 +5,7 @@ mod ambient;
 mod library_empty;
 mod new_playlist;
 mod queue_order;
+mod saver_feed;
 mod settings_tabs;
 mod shell_input;
 mod undo;

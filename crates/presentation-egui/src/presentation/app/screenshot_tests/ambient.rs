@@ -40,6 +40,8 @@ fn ambient_display() {
         with_app(&mut h, |a| {
             a.ui.right_panel = None;
             a.navigate(Page::Settings);
+            // (the rows for the screen saver, which exist on Windows only)
+            a.saver_feed.saver = Some("LRCPlayer.scr".into());
         });
         for (w, ht) in [(1280.0, 1500.0), (741.0, 1500.0)] {
             h.set_size(Vec2::new(w, ht));

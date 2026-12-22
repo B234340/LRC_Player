@@ -12,6 +12,7 @@ members = [
     "shared/contracts",
     "crates/presentation-egui",
     "apps/gui",
+    "apps/saver",
     "apps/cli",
 ]
 

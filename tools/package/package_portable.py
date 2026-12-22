@@ -7,7 +7,7 @@
 
 Output: dist/LRC_Player-<version>-<platform>-portable.zip containing a single top-level folder
 LRC_Player-<version>-<platform>-portable/ with the player (LRCPlayer.exe / LRCPlayer), a
-README.txt for users and the lrc-align tool. Settings, library data and logs go to the `data`
+README.txt for users and the lrc-align tool; on Windows also the screen saver LRCPlayer.scr. Settings, library data and logs go to the `data`
 folder next to the executable (created on first start), so the folder can live anywhere (USB
 stick, Desktop) and is removed by deleting it.
 
@@ -66,12 +66,18 @@ README_WIN = """LRC Player {version}（Windows 64bit ポータブル版）
 
 {features}
 
+■ スクリーンセーバー（任意）
+  LRCPlayer.scr は、時計・歌詞・再生中の曲を表示するスクリーンセーバーです。
+  LRCPlayer.exe と同じフォルダーに置いたまま、設定 → 外観 →「スクリーンセーバーとして使う」から設定します。
+  設定した後にフォルダーを移動したときは、もう一度設定してください。
+
 ■ アップデート
-  新しい版の LRCPlayer.exe（と tools フォルダー）で上書きしてください。
+  新しい版の LRCPlayer.exe と LRCPlayer.scr（と tools フォルダー）で上書きしてください。
   data フォルダーはそのまま使えます。
 
 ■ アンインストール
-  フォルダーごと削除してください。レジストリーなどは使っていません。
+  フォルダーごと削除してください。アプリ自身はレジストリーなどを使いません。
+  スクリーンセーバーに設定している場合は、先に Windows の設定で「(なし)」に戻してください。
 
 ■ 文字タイミングの自動生成（任意）
   tools/lrc_align は、曲の音声から文字ごとのタイミングを作る Python ツールです。
@@ -126,10 +132,13 @@ class Platform:
     exe: str  # file name in the package
     readme: str
     crlf: bool  # README line endings / BOM for Notepad
+    # Further programs: (package, file name cargo produces, file name in the package).
+    extra: tuple[tuple[str, str, str], ...] = ()
 
 
 PLATFORMS = {
-    "win64": Platform("win64", "x86_64-pc-windows-gnu", "lrc_player_gui.exe", "LRCPlayer.exe", README_WIN, True),
+    "win64": Platform("win64", "x86_64-pc-windows-gnu", "lrc_player_gui.exe", "LRCPlayer.exe", README_WIN, True,
+                      (("lrc_player_saver", "lrc_player_saver.exe", "LRCPlayer.scr"),)),
     "macos-arm64": Platform("macos-arm64", "aarch64-apple-darwin", "lrc_player_gui", "LRCPlayer", README_MAC, False),
 }
 ALIASES = {"windows": "win64", "macos": "macos-arm64", "mac": "macos-arm64"}
@@ -145,6 +154,8 @@ def version() -> str:
 
 def build(platform: Platform) -> None:
     cmd = ["cargo", "build", "--profile", PROFILE, "-p", "lrc_player_gui", "--target", platform.target]
+    for package, _, _ in platform.extra:
+        cmd += ["-p", package]
     print("+", " ".join(cmd), flush=True)
     subprocess.run(cmd, cwd=ROOT, check=True)
 
@@ -191,9 +202,11 @@ def main() -> None:
     if not args.no_build:
         build(platform)
     target_dir = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "target")
-    exe = target_dir / platform.target / PROFILE / platform.built
-    if not exe.is_file():
-        sys.exit(f"missing {exe} (run without --no-build)")
+    built = target_dir / platform.target / PROFILE
+    programs = [(built / platform.built, platform.exe)] + [(built / src, dst) for _, src, dst in platform.extra]
+    for exe, _ in programs:
+        if not exe.is_file():
+            sys.exit(f"missing {exe} (run without --no-build)")
 
     name = f"LRC_Player-{ver}-{platform.name}-portable"
     dist = ROOT / "dist"
@@ -201,8 +214,9 @@ def main() -> None:
     if stage.exists():
         shutil.rmtree(stage)
     stage.mkdir(parents=True)
-    shutil.copy2(exe, stage / platform.exe)
-    (stage / platform.exe).chmod(0o755)
+    for exe, dst in programs:
+        shutil.copy2(exe, stage / dst)
+        (stage / dst).chmod(0o755)
     write_readme(stage / "README.txt", platform, ver)
     copy_tool(stage / "tools" / "lrc_align")
 

@@ -23,7 +23,7 @@
 //!
 //! [`UiAction`]: crate::presentation::ui::UiAction
 
-mod ambient;
+pub(crate) mod ambient;
 mod artwork;
 mod cover_batch;
 mod cover_fetch;
@@ -38,7 +38,7 @@ mod eq_compare;
 mod eq_dialogs;
 mod eq_presets;
 mod peq_export;
-mod keep_awake;
+pub(crate) mod keep_awake;
 pub(crate) mod library_index;
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]
@@ -60,6 +60,7 @@ mod playback;
 mod playlist_files;
 mod playlists;
 mod queue_ops;
+mod saver_feed;
 mod scan;
 pub mod scan_status;
 mod seek;
@@ -72,7 +73,7 @@ mod system_info;
 mod track_info;
 mod undo;
 mod frame_pacer;
-mod startup_cloak;
+pub(crate) mod startup_cloak;
 mod window_scale;
 
 #[cfg(test)]
@@ -435,6 +436,8 @@ pub struct GuiApp {
     // ---- UI ----
     pub(crate) ui: UiShell,
     pub(crate) media: media_controls::MediaControlsBridge,
+    /// Tells the screen saver what is playing (`app/saver_feed.rs`).
+    pub(crate) saver_feed: saver_feed::SaverFeed,
 
     // ---- Persistence ----
     /// False in tests / screenshots: nothing is written to the data directory.
@@ -466,6 +469,7 @@ impl GuiApp {
             let cover = self.play_online_cover.as_deref().or(self.play_cover_path.as_deref());
             self.media.sync(&view, cover);
         }
+        self.sync_saver_feed();
         self.maybe_submit_state();
         self.flush_config_if_due(false);
         // Also from `logic`, so the desktop lyrics window lives on while this one is minimized.

@@ -205,6 +205,13 @@ pub fn build_definitions(extra_dirs: &[&Path]) -> (FontDefinitions, FontReport) 
     build_definitions_for(extra_dirs, FontPlatform::current())
 }
 
+/// [`build_definitions`] for the running program: the system's fonts, under WSL also Windows'.
+pub fn build_for_app() -> (FontDefinitions, FontReport) {
+    let windows = Path::new("/mnt/c/Windows/Fonts");
+    let dirs = [windows];
+    build_definitions(if cfg!(target_os = "linux") { &dirs } else { &[] })
+}
+
 /// [`build_definitions`] with an explicit platform preference (tests, diagnostics).
 pub fn build_definitions_for(extra_dirs: &[&Path], platform: FontPlatform) -> (FontDefinitions, FontReport) {
     let mut db = Database::new();

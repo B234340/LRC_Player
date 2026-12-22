@@ -43,13 +43,24 @@ Linux（WSL を含む）から Windows 向けにビルドするときは GNU ツ
 
 ```bash
 rustup target add x86_64-pc-windows-gnu
-cargo build --release -p lrc_player_gui --target x86_64-pc-windows-gnu
+cargo build --release -p lrc_player_gui -p lrc_player_saver --target x86_64-pc-windows-gnu
 # → target/x86_64-pc-windows-gnu/release/lrc_player_gui.exe
 ```
 
 `apps/gui/build.rs` が MinGW の `windres` で、アイコンとバージョン情報を exe に埋め込みます。
 `windres` が見つからない場合はアイコンなしでビルドされます（`WINDRES` 環境変数で場所を指定できます）。
 生成される exe が使う DLL は Windows に標準で入っているものだけです。
+
+### スクリーンセーバー（Windows）
+
+`apps/saver` が Windows のスクリーンセーバーです。`lrc_player_saver.exe` を `LRCPlayer.scr` という名前で
+`LRCPlayer.exe` と同じフォルダーに置きます（ポータブル版のスクリプトが行います）。
+
+- 表示は常時表示と同じ `ui/views/ambient.rs` で、本体は `presentation/saver.rs` にあります。
+- 本体のアプリは、`LRCPlayer.scr` が隣にあるときだけ、再生中の曲と位置を `data/now_playing.json` に、
+  歌詞を `data/now_playing_lyrics.json` に書きます（`app/saver_feed.rs`）。終了時に消します。
+- Linux で見た目を確かめるには `cargo run -p lrc_player_saver -- /s`。
+- macOS 用（`.saver`）はありません。別の形式のプログラムで、Mac でのビルドが必要です。
 
 ## テスト
 
@@ -89,7 +100,7 @@ python3 tools/package/package_portable.py --platform macos   # macOS（Apple Sil
 
 - `dist` プロファイル（release ＋ シンボル削除 ＋ thin LTO）でビルドし、
   1 つのフォルダー `LRC_Player-<バージョン>-<プラットフォーム>-portable/` を zip にします。
-- 中身：`LRCPlayer.exe`（macOS は `LRCPlayer`）、`README.txt`（利用者向けの説明）、`tools/lrc_align/`。
+- 中身：`LRCPlayer.exe`（macOS は `LRCPlayer`）、`LRCPlayer.scr`（Windows のみ）、`README.txt`（利用者向けの説明）、`tools/lrc_align/`。
   macOS 版の zip は実行権限を保ったまま格納します。
 - `README.txt` の文面はスクリプト内にあります（インターネット接続の説明は両方で共通）。
 - ビルド済みのものをまとめ直すだけなら `--no-build`。

@@ -459,6 +459,8 @@ pub struct AmbientSetting {
     pub brightness: f32,
     /// The display does not turn off meanwhile.
     pub keep_display_on: bool,
+    /// The same for the screen saver (off: the display turns off as the system is set).
+    pub saver_keeps_display_on: bool,
 }
 
 /// Range of [`AmbientSetting::brightness`].
@@ -466,7 +468,7 @@ pub const AMBIENT_BRIGHTNESS_RANGE: std::ops::RangeInclusive<f32> = 0.2..=1.0;
 
 impl Default for AmbientSetting {
     fn default() -> Self {
-        Self { show_clock: true, show_lyrics: true, brightness: 0.7, keep_display_on: true }
+        Self { show_clock: true, show_lyrics: true, brightness: 0.7, keep_display_on: true, saver_keeps_display_on: false }
     }
 }
 

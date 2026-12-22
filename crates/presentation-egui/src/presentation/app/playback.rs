@@ -787,6 +787,7 @@ impl GuiApp {
         self.flush_state();
         self.flush_config_if_due(true);
         self.flush_eq_presets();
+        self.saver_feed = super::saver_feed::SaverFeed::off();
         // Dropping the engine fades out and joins its thread.
         self.engine = None;
     }

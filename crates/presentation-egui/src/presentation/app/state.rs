@@ -216,13 +216,7 @@ impl GuiApp {
             let (tx, rx) = crossbeam_channel::bounded(1);
             let wake = ctx.clone();
             let _ = std::thread::Builder::new().name("font-loader".into()).spawn(move || {
-                let extra: Vec<PathBuf> = if cfg!(target_os = "linux") {
-                    vec![PathBuf::from("/mnt/c/Windows/Fonts")]
-                } else {
-                    Vec::new()
-                };
-                let dirs: Vec<&std::path::Path> = extra.iter().map(PathBuf::as_path).collect();
-                let (defs, report) = crate::presentation::ui::fonts::build_definitions(&dirs);
+                let (defs, report) = crate::presentation::ui::fonts::build_for_app();
                 tracing::info!("fonts: {report:?}");
                 let _ = tx.send(defs);
                 wake.request_repaint();
@@ -452,6 +446,7 @@ impl GuiApp {
                 album_filter: Default::default(),
             },
             media: MediaControlsBridge::new(opts.media_controls),
+            saver_feed: if opts.persist { super::saver_feed::SaverFeed::start() } else { super::saver_feed::SaverFeed::off() },
             config: cfg,
 
             persist: opts.persist,

@@ -576,6 +576,18 @@ fn ambient_rows(app: &mut GuiApp, ui: &mut Ui, tr: Tr, actions: &mut Vec<UiActio
     settings_row(ui, false, tr.t("settings.ambient_keep_on"), Some(tr.t("settings.ambient_keep_on_hint")), |ui| {
         save |= toggle_switch(ui, &mut a.keep_display_on).changed();
     });
+    let mut set_up = false;
+    if app.saver_feed.saver.is_some() {
+        settings_row(ui, false, tr.t("settings.saver"), Some(tr.t("settings.saver_hint")), |ui| {
+            set_up = button(ui, ButtonKind::Secondary, Some(Icon::OpenWindow), tr.t("settings.saver_open")).clicked();
+        });
+        settings_row(ui, false, tr.t("settings.saver_keep_on"), Some(tr.t("settings.saver_keep_on_hint")), |ui| {
+            save |= toggle_switch(ui, &mut a.saver_keeps_display_on).changed();
+        });
+    }
+    if set_up {
+        app.set_up_saver();
+    }
     if save {
         app.save_config();
     } else if save_soon {

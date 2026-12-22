@@ -247,7 +247,7 @@ pub(crate) fn is_line_only_enhanced_segments(segs: &[RawSegment]) -> bool {
 // ---------------------------------------------------------------------------
 
 /// One karaoke segment (word / character run) of a [`TimedLine`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TimedSegment {
     /// Start in lyric time (file timestamps, before offsets).
     pub start_ms: u64,
@@ -260,7 +260,7 @@ pub struct TimedSegment {
 }
 
 /// One lyric line with its timing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TimedLine {
     /// Start in lyric time (file timestamps, before offsets).
     pub start_ms: u64,
@@ -291,7 +291,7 @@ impl TimedLine {
 }
 
 /// `[ti:]`, `[ar:]`, `[al:]`, `[by:]`, `[length:]`, `[offset:]` ID tags.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LrcMetadata {
     pub title: Option<String>,
     pub artist: Option<String>,
@@ -321,7 +321,7 @@ pub struct LyricPosition {
 
 /// Parsed lyrics optimized for per-frame queries. Cheap to clone? No — wrap in
 /// `Arc` if it must be shared; queries never allocate.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LyricsTimeline {
     lines: Vec<TimedLine>,
     metadata: LrcMetadata,
