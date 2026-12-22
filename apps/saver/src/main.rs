@@ -83,6 +83,9 @@ mod window {
             if w <= 0 || h <= 0 {
                 return None;
             }
+            // One pixel more: drivers may take a display over for an OpenGL window of exactly its
+            // size, and it flashes when the window goes (as in `app/window_scale.rs`).
+            let h = h + 1;
             let mut r: RECT = std::mem::zeroed();
             let moved = GetWindowRect(hwnd, &mut r) == 0 || (r.left, r.top, r.right - r.left, r.bottom - r.top) != (x, y, w, h);
             if moved {

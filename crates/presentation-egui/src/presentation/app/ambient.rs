@@ -134,6 +134,7 @@ impl GuiApp {
 
     /// Takes the place of the shell while the mode is on.
     pub(crate) fn ambient_ui(&mut self, ui: &mut egui::Ui) {
+        super::window_scale::fit_fullscreen();
         let ctx = ui.ctx().clone();
         let tr = self.tr();
         let mut actions: Vec<UiAction> = shortcuts::global_shortcuts(&ctx).into_iter().filter(allowed).collect();

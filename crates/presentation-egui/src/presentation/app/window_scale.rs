@@ -16,8 +16,18 @@
 //! Windows draws a window at a single DPI, so the part hanging over the other monitor is shown
 //! with the same pixels (it cannot be scaled separately).
 //!
-//! Maximized windows (moved with Win+Shift+Arrow) and windows without a caption (fullscreen)
-//! are left to winit, except the borderless desktop-lyrics window, which is kept too. The minimum size stays the physical size egui-winit set at creation,
+//! Maximized windows (moved with Win+Shift+Arrow) are left to winit; the borderless
+//! desktop-lyrics window is kept too.
+//!
+//! The main window in full screen (no caption) always gets the whole display its top left corner
+//! is on, plus one pixel ([`fullscreen_rect`]):
+//! - Win+Shift+Arrow moves it without a new size (`SWP_NOSIZE`). winit fills in the size of the
+//!   other display but leaves that flag set, so the window kept its old size and could cover a
+//!   part of the display it came from.
+//! - Graphics drivers may take a display over for an OpenGL window of exactly its size. It then
+//!   flashes when another window is clicked, and stays black when the window moves away.
+//!
+//! The minimum size stays the physical size egui-winit set at creation,
 //! consistent with a fixed pixel size. Other platforms are unchanged.
 //!
 //! The same subclass procedure also tells the app when nothing it draws can be seen
@@ -27,6 +37,18 @@
 //! notifications; when the session becomes visible again every subclassed window is
 //! invalidated, which winit turns into a redraw. Other platforms always report "visible"
 //! (macOS reports occlusion through winit already).
+
+/// Rectangle as left, top, right, bottom (physical pixels of the desktop).
+pub(crate) type Edges = [i32; 4];
+
+/// The full-screen window for a display: one pixel larger, on a side where no other display is
+/// (`occupied`; the bottom if there is one everywhere).
+#[cfg_attr(not(windows), allow(dead_code))] // used by the Windows window procedure
+pub(crate) fn fullscreen_rect(display: Edges, occupied: impl Fn(Edges) -> bool) -> Edges {
+    let [l, t, r, b] = display;
+    let sides = [([l, b, r, b + 1], [l, t, r, b + 1]), ([l, t - 1, r, t], [l, t - 1, r, b]), ([r, t, r + 1, b], [l, t, r + 1, b]), ([l - 1, t, l, b], [l - 1, t, r, b])];
+    sides.into_iter().find(|(strip, _)| !occupied(*strip)).unwrap_or(sides[0]).1
+}
 
 /// `SWP_*` flags winit's `SetWindowPos` should use during a DPI change.
 #[cfg_attr(not(windows), allow(dead_code))] // used by the Windows window procedure
@@ -118,22 +140,33 @@ pub(crate) fn install_hwnd(hwnd: isize, borderless: bool) {
     imp::install(hwnd, borderless, false);
 }
 
+/// Puts the main window in full screen over its whole display if it is not (see the module
+/// notes). Call per frame while it is full screen; cheap when nothing is wrong.
+#[cfg(windows)]
+pub(crate) fn fit_fullscreen() {
+    imp::fit_fullscreen();
+}
+
+#[cfg(not(windows))]
+pub(crate) fn fit_fullscreen() {}
+
 #[cfg(windows)]
 mod imp {
-    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
     use std::sync::Mutex;
 
     use winapi::shared::basetsd::{DWORD_PTR, UINT_PTR};
     use winapi::shared::guiddef::IsEqualGUID;
     use winapi::shared::minwindef::{BOOL, DWORD, FALSE, LPARAM, LRESULT, UINT, WPARAM};
-    use winapi::shared::windef::{HWINEVENTHOOK, HWND};
+    use winapi::shared::windef::{HWINEVENTHOOK, HWND, POINT, RECT};
     use winapi::um::commctrl::{DefSubclassProc, SetWindowSubclass};
     use winapi::um::dwmapi::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use winapi::um::winnt::{GUID_SESSION_DISPLAY_STATUS, LONG};
     use winapi::um::winuser::{
-        GetWindowLongPtrW, InvalidateRect, IsZoomed, RegisterPowerSettingNotification, SetWinEventHook, UnhookWinEvent,
-        UnregisterPowerSettingNotification, DEVICE_NOTIFY_WINDOW_HANDLE, EVENT_OBJECT_UNCLOAKED, GWL_STYLE, OBJID_WINDOW,
-        PBT_POWERSETTINGCHANGE, POWERBROADCAST_SETTING, WINDOWPOS, WINEVENT_OUTOFCONTEXT, WM_DESTROY, WM_DPICHANGED,
+        GetMonitorInfoW, GetWindowLongPtrW, GetWindowRect, InvalidateRect, IsIconic, IsZoomed, MonitorFromPoint, MonitorFromRect, RegisterPowerSettingNotification, SetWinEventHook, SetWindowPos, UnhookWinEvent,
+        UnregisterPowerSettingNotification, DEVICE_NOTIFY_WINDOW_HANDLE, EVENT_OBJECT_UNCLOAKED, GWL_STYLE, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        MONITOR_DEFAULTTONULL, OBJID_WINDOW,
+        PBT_POWERSETTINGCHANGE, POWERBROADCAST_SETTING, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WINDOWPOS, WINEVENT_OUTOFCONTEXT, WM_DESTROY, WM_DPICHANGED,
         WM_POWERBROADCAST, WM_WINDOWPOSCHANGING, WM_WTSSESSION_CHANGE, WS_CAPTION,
     };
 
@@ -285,6 +318,74 @@ mod imp {
         }
     }
 
+    /// The main window without a caption: winit's borderless full screen.
+    fn is_fullscreen(hwnd: HWND) -> bool {
+        // SAFETY: plain query.
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+        ROOT.load(Ordering::Relaxed) == hwnd as isize && style & WS_CAPTION != WS_CAPTION
+    }
+
+    /// Where a full-screen window with this top left corner belongs.
+    fn target(left: i32, top: i32) -> Option<super::Edges> {
+        // SAFETY: plain queries; `info` is a valid MONITORINFO with its size set.
+        unsafe {
+            // (a little inside: the window may start one pixel outside its display)
+            let monitor = MonitorFromPoint(POINT { x: left + 2, y: top + 2 }, MONITOR_DEFAULTTONEAREST);
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as DWORD;
+            if GetMonitorInfoW(monitor, &mut info) == 0 {
+                return None;
+            }
+            let r = info.rcMonitor;
+            Some(super::fullscreen_rect([r.left, r.top, r.right, r.bottom], |[left, top, right, bottom]| {
+                !MonitorFromRect(&RECT { left, top, right, bottom }, MONITOR_DEFAULTTONULL).is_null()
+            }))
+        }
+    }
+
+    /// Completes a move or resize of the full-screen window, after winit has seen it.
+    fn complete_move(hwnd: HWND, pos: &mut WINDOWPOS) {
+        const SWP_STATECHANGED: UINT = 0x8000; // minimized or restored
+        const NEITHER: UINT = SWP_NOMOVE | SWP_NOSIZE;
+        if pos.flags & NEITHER == NEITHER || pos.flags & SWP_STATECHANGED != 0 {
+            return;
+        }
+        let mut now: RECT = unsafe { std::mem::zeroed() };
+        // SAFETY: plain queries on the window of this procedure.
+        if unsafe { IsIconic(hwnd) != 0 || GetWindowRect(hwnd, &mut now) == 0 } {
+            return;
+        }
+        let (left, top) = if pos.flags & SWP_NOMOVE != 0 { (now.left, now.top) } else { (pos.x, pos.y) };
+        if let Some([l, t, r, b]) = target(left, top) {
+            (pos.x, pos.y, pos.cx, pos.cy) = (l, t, r - l, b - t);
+            pos.flags &= !NEITHER;
+        }
+    }
+
+    pub(super) fn fit_fullscreen() {
+        /// Attempts in a row that changed nothing (Windows refuses the size).
+        static FAILED: AtomicU32 = AtomicU32::new(0);
+        let hwnd = ROOT.load(Ordering::Relaxed) as HWND;
+        if hwnd.is_null() || !is_fullscreen(hwnd) {
+            FAILED.store(0, Ordering::Relaxed);
+            return;
+        }
+        let mut now: RECT = unsafe { std::mem::zeroed() };
+        // SAFETY: our own live window, on its thread.
+        unsafe {
+            if IsIconic(hwnd) != 0 || GetWindowRect(hwnd, &mut now) == 0 {
+                return;
+            }
+            let Some([l, t, r, b]) = target(now.left, now.top) else { return };
+            if [now.left, now.top, now.right, now.bottom] == [l, t, r, b] {
+                FAILED.store(0, Ordering::Relaxed);
+            } else if FAILED.fetch_add(1, Ordering::Relaxed) < 5 {
+                tracing::debug!("full screen: {:?} -> {:?}", [now.left, now.top, now.right, now.bottom], [l, t, r, b]);
+                SetWindowPos(hwnd, std::ptr::null_mut(), l, t, r - l, b - t, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+        }
+    }
+
     unsafe extern "system" fn fixed_size_proc(
         hwnd: HWND,
         msg: UINT,
@@ -311,6 +412,14 @@ mod imp {
                     pos.flags = super::frozen_flags(pos.flags, true, true);
                 }
                 unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+            }
+            WM_WINDOWPOSCHANGING if is_fullscreen(hwnd) => {
+                let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+                // SAFETY: for WM_WINDOWPOSCHANGING, lparam points to a writable WINDOWPOS.
+                if let Some(pos) = unsafe { (lparam as *mut WINDOWPOS).as_mut() } {
+                    complete_move(hwnd, pos);
+                }
+                result
             }
             WM_WTSSESSION_CHANGE => {
                 if let Some(hidden) = super::wts_hidden(wparam) {
@@ -350,7 +459,7 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
-    use super::{display_off, frozen_flags, shell_cloaked, wts_hidden};
+    use super::{display_off, frozen_flags, fullscreen_rect, Edges, shell_cloaked, wts_hidden};
 
     const NOSIZE: u32 = 0x0001;
     const NOMOVE: u32 = 0x0002;
@@ -370,6 +479,22 @@ mod tests {
         // The user's own drag / resize, and maximized or fullscreen windows.
         assert_eq!(frozen_flags(NOZORDER, false, true), NOZORDER);
         assert_eq!(frozen_flags(NOZORDER, true, false), NOZORDER);
+    }
+
+    /// Larger than the display (never exactly its size), without reaching onto another one.
+    #[test]
+    fn full_screen_is_one_pixel_larger_on_a_free_side() {
+        let on = |displays: &'static [Edges]| {
+            move |s: Edges| displays.iter().any(|d| s[0] < d[2] && d[0] < s[2] && s[1] < d[3] && d[1] < s[3])
+        };
+        let main = [0, 0, 2560, 1440];
+        let right = [2560, 243, 4480, 1443];
+        assert_eq!(fullscreen_rect(main, on(&[[0, 0, 2560, 1440], [2560, 243, 4480, 1443]])), [0, 0, 2560, 1441]);
+        assert_eq!(fullscreen_rect(right, on(&[[0, 0, 2560, 1440], [2560, 243, 4480, 1443]])), [2560, 243, 4480, 1444]);
+        // One below: over the top. Below and above: to the right. All around: the bottom.
+        assert_eq!(fullscreen_rect(main, on(&[[0, 1440, 1920, 2520]])), [0, -1, 2560, 1440]);
+        assert_eq!(fullscreen_rect(main, on(&[[0, 1440, 1920, 2520], [0, -1080, 1920, 0]])), [0, 0, 2561, 1440]);
+        assert_eq!(fullscreen_rect(main, |_| true), [0, 0, 2560, 1441]);
     }
 
     #[test]
