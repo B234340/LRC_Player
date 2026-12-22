@@ -381,6 +381,8 @@ pub struct GuiApp {
     pub(crate) lyrics_overrides: HashMap<String, String>,
     /// `.lrc` files assigned to tracks (persisted).
     pub(crate) lyrics_attached: HashMap<String, Vec<String>>,
+    /// Tracks whose assigned lyrics were removed: no automatic download for them (persisted).
+    pub(crate) lyrics_declined: std::collections::HashSet<String>,
     /// The playing track's lyrics as the ⋮ menu lists them.
     pub(crate) lyric_files: lyric_choice::LyricFiles,
     pub(crate) spectrum: spectrum::FftAnalyzer,

@@ -424,10 +424,10 @@ pub(crate) fn run_batch(items: &[BatchItem], io: &mut dyn BatchIo, misses: &Mute
     (c, end)
 }
 
-/// Whether `track` has lyrics the player would find: an attached file, a same-name `.lrc` or
+/// Whether `track` has lyrics the player would find: a chosen or assigned file, a same-name `.lrc` or
 /// lyrics registered by the lyrics-folder scan (blocking; worker threads only).
-pub(crate) fn has_local_lyrics(track: &str, overrides: &HashMap<String, String>, lrc_targets: &[String]) -> bool {
-    overrides.get(track).is_some_and(|p| Path::new(p).is_file()) || !Lyrics::discover_for_track(track, lrc_targets).is_empty()
+pub(crate) fn has_local_lyrics(track: &str, files: &HashMap<String, Vec<String>>, lrc_targets: &[String]) -> bool {
+    files.get(track).is_some_and(|f| f.iter().any(|p| Path::new(p).is_file())) || !Lyrics::discover_for_track(track, lrc_targets).is_empty()
 }
 
 pub(crate) type FetchFn = Box<dyn FnMut(&LrclibQuery) -> Result<LrclibResult, FetchError> + Send>;
@@ -436,7 +436,7 @@ pub(crate) type FetchFn = Box<dyn FnMut(&LrclibQuery) -> Result<LrclibResult, Fe
 struct LiveIo {
     cancel: Receiver<()>,
     cancelled: bool,
-    overrides: HashMap<String, String>,
+    files: HashMap<String, Vec<String>>,
     lrc_targets: Vec<String>,
     fallback: Option<PathBuf>,
     fetch: FetchFn,
@@ -445,7 +445,7 @@ struct LiveIo {
 
 impl BatchIo for LiveIo {
     fn has_lyrics(&mut self, track: &str) -> bool {
-        has_local_lyrics(track, &self.overrides, &self.lrc_targets)
+        has_local_lyrics(track, &self.files, &self.lrc_targets)
     }
 
     fn fetch(&mut self, query: &LrclibQuery) -> Result<LrclibResult, FetchError> {
@@ -579,7 +579,7 @@ impl GuiApp {
         let stale = b.count.as_ref().is_none_or(|(k, _)| *k != key);
         if stale && b.counting.is_none() && b.job.is_none() && self.library.loaded {
             let rows: Arc<Vec<TrackRow>> = self.library.rows.clone();
-            let overrides = self.tracks_with_lyrics_files();
+            let files = self.tracks_with_lyrics_files();
             let targets = self.scan_lrc_targets.clone();
             let misses = self.lyric_misses();
             let (tx, rx) = crossbeam_channel::bounded(1);
@@ -588,7 +588,7 @@ impl GuiApp {
                 let paths: Vec<String> = rows
                     .iter()
                     .map(|r| r.path.to_string_lossy().into_owned())
-                    .filter(|p| !has_local_lyrics(p, &overrides, &targets))
+                    .filter(|p| !has_local_lyrics(p, &files, &targets))
                     .collect();
                 let now = unix_now();
                 let recent = {
@@ -641,7 +641,7 @@ impl GuiApp {
         let mut io = LiveIo {
             cancel: cancel_rx,
             cancelled: false,
-            overrides: self.tracks_with_lyrics_files(),
+            files: self.tracks_with_lyrics_files(),
             lrc_targets: self.scan_lrc_targets.clone(),
             fallback: self.lyrics_fallback_dir(),
             fetch,
@@ -715,7 +715,7 @@ impl GuiApp {
             }
         }
         for (track, path, attached) in saved {
-            self.install_fetched_lyrics(&track, &path, attached);
+            self.install_batch_lyrics(&track, &path, attached);
         }
         if let Some((counts, end)) = finished {
             let b = &mut self.ui.lyric_batch;

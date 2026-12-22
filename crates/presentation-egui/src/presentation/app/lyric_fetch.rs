@@ -33,7 +33,7 @@ pub(crate) enum FetchOutcome {
 pub(crate) struct FetchJob {
     track: String,
     manual: bool,
-    /// Lyrics in use when the search began.
+    /// Lyrics in use when the track was last seen playing.
     in_use: Option<String>,
     rx: Receiver<Result<FetchOutcome, String>>,
 }
@@ -55,7 +55,8 @@ fn data_file_name(audio: &Path) -> String {
     format!("{stem}.{:08x}.lrc", h.finish() as u32)
 }
 
-/// Writes `lrc` next to `audio`, else into `fallback_dir`; an existing file is never replaced.
+/// Writes `lrc` next to `audio`, else into `fallback_dir` (where a file with the same text is
+/// used again); an existing file is never replaced.
 /// Returns the path and whether it is outside the audio folder (must be attached).
 pub(crate) fn save_lrc(audio: &Path, lrc: &str, fallback_dir: Option<&Path>) -> Result<(PathBuf, bool), String> {
     let beside = audio.with_extension("lrc");
@@ -80,6 +81,7 @@ pub(crate) fn save_lrc(audio: &Path, lrc: &str, fallback_dir: Option<&Path>) -> 
     for n in 2.. {
         match write_new(&path) {
             Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && std::fs::read(&path).is_ok_and(|t| t == lrc.as_bytes()) => break,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => path = first.with_extension(format!("{n}.lrc")),
             Err(e) => return Err(format!("{}: {e}", path.display())),
         }
@@ -175,21 +177,37 @@ impl GuiApp {
         }
     }
 
+    /// A running search for the playing track whose result the test sends.
+    #[cfg(test)]
+    pub(crate) fn fake_lyrics_fetch(&mut self, manual: bool) -> crossbeam_channel::Sender<Result<FetchOutcome, String>> {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.ui.fetch_job = Some(FetchJob { track: self.play_path.clone(), manual, in_use: self.lyrics_path_in_use(), rx });
+        tx
+    }
+
+    /// The playing track gets an automatic lookup (when that is on).
+    pub(crate) fn lyrics_wanted_online(&self) -> bool {
+        !self.play_path.is_empty()
+            && self.lyrics_discovered_for == self.play_path
+            && self.lyrics_candidates.is_empty()
+            && !self.lyrics_in_editor()
+            && !self.ui.fetch_tried.contains(&self.play_path)
+            && !self.lyrics_declined.contains(&self.play_path)
+    }
+
     /// Starts automatic lookups and applies finished ones (called every frame).
     pub(crate) fn poll_lyrics_fetch(&mut self, ctx: &egui::Context) {
         if self.ui.fetch_job.is_none() {
-            let auto = self.config.fetch_lyrics_online
-                && !self.play_path.is_empty()
-                && self.lyrics_discovered_for == self.play_path
-                && self.lyrics_candidates.is_empty()
-                && !self.lyrics_in_editor()
-                && !self.ui.fetch_tried.contains(&self.play_path);
-            if auto {
+            if self.config.fetch_lyrics_online && self.lyrics_wanted_online() {
                 self.start_lyrics_fetch(ctx, false);
             }
             return;
         }
-        let Some(job) = &self.ui.fetch_job else { return };
+        let in_use = self.lyrics_path_in_use();
+        let Some(job) = &mut self.ui.fetch_job else { return };
+        if job.track == self.play_path && self.lyrics_discovered_for == self.play_path {
+            job.in_use = in_use;
+        }
         let result = match job.rx.try_recv() {
             Ok(r) => r,
             Err(TryRecvError::Empty) => {
@@ -199,8 +217,7 @@ impl GuiApp {
             Err(TryRecvError::Disconnected) => Err("worker stopped".to_string()),
         };
         let job = self.ui.fetch_job.take().expect("checked");
-        // (or chosen while the search ran)
-        let in_use = job.in_use.or_else(|| if job.track == self.play_path { self.lyrics_path_in_use() } else { self.lyrics_overrides.get(&job.track).cloned() });
+        let in_use = self.lyrics_to_keep(&job.track, job.in_use);
         match (result, in_use) {
             (Ok(FetchOutcome::Saved { path, attached, .. }), Some(in_use)) => self.offer_fetched_lyrics(&job.track, &path, attached, in_use),
             (result, _) => self.apply_lyrics_fetch(&job.track, job.manual, result),
@@ -266,6 +283,9 @@ mod tests {
         assert_ne!(path3, path2);
         assert_eq!(std::fs::read_to_string(&path2).unwrap(), "[00:02.00]b\n");
         assert_eq!(std::fs::read_to_string(&path3).unwrap(), "[00:03.00]c\n");
+        // The same text once more: no further copy.
+        assert_eq!(save_lrc(&audio, "[00:03.00]c\n", Some(&fallback)).unwrap(), (path3, true));
+        assert_eq!(std::fs::read_dir(&fallback).unwrap().count(), 2);
         // No fallback: an error.
         assert!(save_lrc(&audio, "x", None).is_err());
     }

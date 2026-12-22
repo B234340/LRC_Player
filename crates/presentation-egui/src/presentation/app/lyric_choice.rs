@@ -6,6 +6,8 @@
 //!   the choice is kept in case the file comes back.
 //! - `lyrics_attached` holds the assigned files. They stay on offer until the assignment is
 //!   removed, which never deletes a file.
+//! - `lyrics_declined`: tracks an assignment was removed from. The automatic download leaves them
+//!   alone until they get other lyrics.
 //! - Offset and text shift were made for the lyrics in use, so using others resets them. The
 //!   toast offers to undo both.
 
@@ -29,6 +31,8 @@ pub(crate) struct LyricsMemory {
     attached: Vec<String>,
     offset_ms: i64,
     shift: LyricsShiftDto,
+    /// An assignment was removed: no automatic download.
+    declined: bool,
 }
 
 pub(crate) struct LyricsUndo {
@@ -151,6 +155,7 @@ impl GuiApp {
             attached: self.lyrics_attached.get(track).cloned().unwrap_or_default(),
             offset_ms: self.lyrics_offsets.get(track).copied().unwrap_or(0),
             shift: self.lyrics_shifts.get(track).copied().unwrap_or_default(),
+            declined: self.lyrics_declined.contains(track),
         }
     }
 
@@ -161,11 +166,16 @@ impl GuiApp {
                 None => map.remove(track),
             };
         }
-        let LyricsMemory { choice, attached, offset_ms, shift } = memory;
+        let LyricsMemory { choice, attached, offset_ms, shift, declined } = memory;
         put(&mut self.lyrics_overrides, track, choice);
         put(&mut self.lyrics_attached, track, Some(attached).filter(|a| !a.is_empty()));
         put(&mut self.lyrics_offsets, track, Some(offset_ms).filter(|o| *o != 0));
         put(&mut self.lyrics_shifts, track, Some(shift).filter(|s| !s.is_zero()));
+        if declined {
+            self.lyrics_declined.insert(track.to_owned());
+        } else {
+            self.lyrics_declined.remove(track);
+        }
         if track == self.play_path {
             self.lyrics_offset_ms = offset_ms;
             self.lyrics_shift = shift;
@@ -283,6 +293,8 @@ impl GuiApp {
         let other = |f: &String| !same_file(Path::new(f), path);
         let mut after = before.clone();
         after.attached.retain(other);
+        // The automatic download must not answer this by bringing lyrics back.
+        after.declined = true;
         after.choice = after.choice.filter(other);
         let was_in_use = self.lyrics_path_in_use();
         self.set_lyrics_memory(&track, after.clone());
@@ -291,8 +303,6 @@ impl GuiApp {
             self.set_lyrics_memory(&track, LyricsMemory { offset_ms: 0, shift: Default::default(), ..after });
             self.reload_lyrics_display();
         }
-        // The automatic download must not answer this by bringing lyrics back.
-        self.ui.fetch_tried.insert(track.clone());
         self.announce_lyrics(track, before, "toast.lyrics_unassigned", &file_name(path));
     }
 
@@ -300,6 +310,7 @@ impl GuiApp {
     /// editor); `attached`: it lies where it would not be found by itself.
     pub(crate) fn install_fetched_lyrics(&mut self, track: &str, path: &Path, attached: bool) {
         let choice = path.to_string_lossy().into_owned();
+        self.lyrics_declined.remove(track);
         if attached {
             self.remember_attached(track, path);
         }
@@ -319,6 +330,30 @@ impl GuiApp {
         }
     }
 
+    /// The same for a file of the bulk download, which only joins lyrics the track got meanwhile.
+    pub(crate) fn install_batch_lyrics(&mut self, track: &str, path: &Path, attached: bool) {
+        match self.lyrics_to_keep(track, None).filter(|p| !same_file(Path::new(p), path)) {
+            Some(in_use) => self.add_fetched_lyrics(track, path, attached, in_use),
+            None => self.install_fetched_lyrics(track, path, attached),
+        }
+    }
+
+    /// The lyrics of `track` that a downloaded file must not replace: those shown. While it does
+    /// not play, the remembered ones, else `seen` (shown when it last played) or an assigned
+    /// file, as far as they can still be read.
+    pub(crate) fn lyrics_to_keep(&self, track: &str, seen: Option<String>) -> Option<String> {
+        if track == self.play_path {
+            let in_use = self.lyrics_path_in_use();
+            if in_use.is_some() || self.lyrics_discovered_for == track {
+                return in_use;
+            }
+        }
+        let readable = |p: &String| p == track || Lyrics::rank_candidates([p.into()]).first().is_some_and(usable);
+        let choice = self.lyrics_overrides.get(track).cloned();
+        let attached = self.lyrics_attached.get(track).cloned().unwrap_or_default();
+        choice.into_iter().chain(seen).chain(attached).find(readable)
+    }
+
     fn add_found_lyrics(&mut self, path: &Path, attached: bool) {
         self.read_lyrics_candidate(path);
         if !attached && !self.lyric_files.found.iter().any(|f| f == path) {
@@ -327,31 +362,34 @@ impl GuiApp {
     }
 
     /// Adds a downloaded file to the choices of `track` and keeps using `in_use`, which is
-    /// remembered from now on because the new file may rank higher. The toast offers the switch.
-    pub(crate) fn offer_fetched_lyrics(&mut self, track: &str, path: &Path, attached: bool, in_use: String) {
+    /// remembered from now on because the new file may rank higher (also instead of an earlier
+    /// choice whose file is gone).
+    fn add_fetched_lyrics(&mut self, track: &str, path: &Path, attached: bool, in_use: String) {
         if attached {
             self.remember_attached(track, path);
         }
-        self.lyrics_overrides.entry(track.to_owned()).or_insert(in_use);
+        self.lyrics_overrides.insert(track.to_owned(), in_use);
         self.save_state();
         if track == self.play_path {
             self.add_found_lyrics(path, attached);
             self.load_lyrics_in_use();
         }
+    }
+
+    /// [`Self::add_fetched_lyrics`] with a toast that offers the switch.
+    pub(crate) fn offer_fetched_lyrics(&mut self, track: &str, path: &Path, attached: bool, in_use: String) {
+        self.add_fetched_lyrics(track, path, attached, in_use);
         let tr = self.tr();
         let action = UiAction::ChooseLyrics { track: track.to_owned(), path: path.to_path_buf() };
         let text = tr.f("toast.lyrics_fetched_added", &[&file_name(path)]);
         self.ui.toasts.push_with_action(ToastKind::Success, text, UNDO_SECS, tr.t("toast.lyrics_use"), action);
     }
 
-    /// Tracks with a remembered or assigned file (one of them each), for the count of tracks
-    /// without lyrics.
-    pub(crate) fn tracks_with_lyrics_files(&self) -> std::collections::HashMap<String, String> {
-        let mut files = self.lyrics_overrides.clone();
-        for (track, attached) in &self.lyrics_attached {
-            if let Some(first) = attached.first() {
-                files.entry(track.clone()).or_insert_with(|| first.clone());
-            }
+    /// The remembered and assigned files per track, for the count of tracks without lyrics.
+    pub(crate) fn tracks_with_lyrics_files(&self) -> std::collections::HashMap<String, Vec<String>> {
+        let mut files = self.lyrics_attached.clone();
+        for (track, choice) in &self.lyrics_overrides {
+            files.entry(track.clone()).or_default().push(choice.clone());
         }
         files
     }

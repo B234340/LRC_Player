@@ -350,3 +350,117 @@ fn a_file_written_from_the_chosen_tags_takes_their_place() {
     assert_eq!(t.app.lyrics_path_in_use(), lrc);
     assert_eq!(t.list().len(), 3, "the others are still on offer");
 }
+
+fn word_timed(t: &T, name: &str) -> PathBuf {
+    let path = t.path(name);
+    std::fs::write(&path, "[00:01.00]<00:01.00>on<00:01.50>line<00:02.00>\n").unwrap();
+    path
+}
+
+/// An online search that has just ended with `path` (`attached`: outside the music folder).
+fn search_ends(t: &mut T, search: crossbeam_channel::Sender<Result<FetchOutcome, String>>, path: PathBuf) {
+    search.send(Ok(FetchOutcome::Saved { path, word_sync: true, attached: true })).unwrap();
+    t.app.poll_lyrics_fetch(&t.ctx);
+    assert!(t.app.ui.fetch_job.is_none());
+}
+
+#[test]
+fn lyrics_removed_during_a_search_do_not_come_back_with_its_result() {
+    // Others are left: they stay in use.
+    let mut t = T::new();
+    t.app.attach_lrc(&t.path("dropped.lrc"));
+    let search = t.app.fake_lyrics_fetch(true);
+    t.app.poll_lyrics_fetch(&t.ctx);
+    t.unassign("dropped.lrc");
+    let online = word_timed(&t, "online.lrc");
+    search_ends(&mut t, search, online);
+    assert_eq!(t.shown(), "other");
+    assert!(t.list().iter().all(|f| f.0 != "dropped.lrc"), "{:?}", t.list());
+
+    // The same when another track plays by then.
+    let mut t = T::new();
+    let track = t.app.play_path.clone();
+    t.app.attach_lrc(&t.path("dropped.lrc"));
+    let search = t.app.fake_lyrics_fetch(true);
+    t.unassign("dropped.lrc");
+    t.app.poll_lyrics_fetch(&t.ctx);
+    t.app.on_track_changed(None, "elsewhere.flac".into());
+    let online = word_timed(&t, "online.lrc");
+    search_ends(&mut t, search, online);
+    assert_eq!(t.app.lyrics_overrides.get(&track).map(PathBuf::from), Some(t.path("folder/other.lrc")));
+
+    // None are left: the found ones are used.
+    let mut t = T::new();
+    t.app.set_lyrics_candidates(Vec::new());
+    t.app.attach_lrc(&t.path("dropped.lrc"));
+    let search = t.app.fake_lyrics_fetch(true);
+    t.unassign("dropped.lrc");
+    let online = word_timed(&t, "online.lrc");
+    search_ends(&mut t, search, online);
+    assert_eq!((t.shown(), t.list().len()), ("online".to_owned(), 1));
+}
+
+#[test]
+fn a_search_keeps_the_lyrics_that_replaced_a_vanished_choice() {
+    let mut t = T::new();
+    t.app.attach_lrc(&t.path("dropped.lrc"));
+    std::fs::remove_file(t.path("dropped.lrc")).unwrap();
+    t.found();
+    t.app.set_lyrics_offset(800);
+    let search = t.app.fake_lyrics_fetch(true);
+    let online = word_timed(&t, "online.lrc");
+    search_ends(&mut t, search, online.clone());
+    assert_eq!((t.shown(), t.adjustment()), ("other".to_owned(), (800, 0)));
+    let track = t.app.play_path.clone();
+    t.app.dispatch(&t.ctx, UiAction::ChooseLyrics { track, path: online });
+    assert_eq!((t.shown(), t.adjustment()), ("online".to_owned(), (0, 0)));
+}
+
+#[test]
+fn any_file_that_is_left_counts_as_lyrics_for_the_bulk_download() {
+    use super::super::lyric_batch::has_local_lyrics;
+    let mut t = T::new();
+    let track = t.app.play_path.clone();
+    t.app.attach_lrc(&t.path("dropped.lrc"));
+    t.choose("song.lrc");
+    std::fs::remove_file(t.path("song.lrc")).unwrap();
+    assert!(has_local_lyrics(&track, &t.app.tracks_with_lyrics_files(), &[]));
+    std::fs::remove_file(t.path("dropped.lrc")).unwrap();
+    assert!(!has_local_lyrics(&track, &t.app.tracks_with_lyrics_files(), &[]));
+}
+
+#[test]
+fn a_removed_assignment_is_not_answered_by_the_automatic_download() {
+    let mut t = T::new();
+    std::fs::remove_file(t.path("song.lrc")).unwrap();
+    t.app.set_lyrics_candidates(Vec::new());
+    t.app.attach_lrc(&t.path("dropped.lrc"));
+    t.unassign("dropped.lrc");
+    assert!(t.app.lyrics_missing());
+    let track = t.app.play_path.clone();
+    let app = t.restarted();
+    assert!(app.lyrics_missing());
+    assert!(!app.lyrics_wanted_online(), "also after a restart");
+    // Undone, or lyrics from elsewhere: as before.
+    t.undo();
+    assert!(!t.app.lyrics_declined.contains(&track));
+    t.unassign("dropped.lrc");
+    assert!(t.app.lyrics_declined.contains(&track));
+    let online = word_timed(&t, "online.lrc");
+    t.app.apply_lyrics_fetch(&track, true, Ok(FetchOutcome::Saved { path: online, word_sync: true, attached: true }));
+    assert!(!t.app.lyrics_declined.contains(&track));
+}
+
+/// The bulk download runs for a long time; what is assigned meanwhile stays in use.
+#[test]
+fn a_bulk_result_does_not_replace_lyrics_assigned_meanwhile() {
+    let mut t = T::new();
+    let track = t.app.play_path.clone();
+    t.app.attach_lrc(&t.path("dropped.lrc"));
+    let online = word_timed(&t, "online.lrc");
+    t.app.install_batch_lyrics(&track, &online, true);
+    assert_eq!(t.shown(), "dropped");
+    t.app.on_track_changed(None, "elsewhere.flac".into());
+    t.app.install_batch_lyrics(&track, &online, true);
+    assert_eq!(t.app.lyrics_overrides.get(&track).map(PathBuf::from), Some(t.path("dropped.lrc")));
+}

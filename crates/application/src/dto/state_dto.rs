@@ -215,6 +215,9 @@ pub struct StateDto {
     /// files written when `lyrics_overrides` held them; see [`StateDto::attached_lyrics`].
     #[serde(default)]
     pub lyrics_attached: Option<std::collections::HashMap<String, Vec<String>>>,
+    /// Tracks an assigned file was removed from: no automatic lyrics download for them.
+    #[serde(default)]
+    pub lyrics_declined: std::collections::HashSet<String>,
     /// Right-hand panel of the shell: `"queue"`, `"lyrics"` or `None` (hidden).
     #[serde(default)]
     pub right_panel: Option<String>,
@@ -266,6 +269,7 @@ impl Default for StateDto {
             lyrics_shifts: std::collections::HashMap::new(),
             lyrics_overrides: std::collections::HashMap::new(),
             lyrics_attached: None,
+            lyrics_declined: std::collections::HashSet::new(),
             right_panel: None,
             sidebar_collapsed: false,
             window: None,
