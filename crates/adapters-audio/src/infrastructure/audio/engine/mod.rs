@@ -435,9 +435,19 @@ impl AudioEngine {
     /// stays until the next call ([`Self::set_eq`] and [`Self::set_parametric_eq`] do not
     /// change it), so end a comparison with a trim of 0.
     pub fn set_eq_chain(&self, eq: EqSettings, peq: ParametricEq, trim_db: f32) {
+        self.send_eq_chain(eq, peq, trim_db, None);
+    }
+
+    /// [`Self::set_eq_chain`] together with [`Self::set_auto_headroom`]: for a change of the
+    /// headroom setting that also changes the trim.
+    pub fn set_eq_chain_and_headroom(&self, eq: EqSettings, peq: ParametricEq, trim_db: f32, auto_headroom: bool) {
+        self.send_eq_chain(eq, peq, trim_db, Some(auto_headroom));
+    }
+
+    fn send_eq_chain(&self, eq: EqSettings, peq: ParametricEq, trim_db: f32, auto_headroom: Option<bool>) {
         // A trim too small to change the gain is none (like the preamps).
         let trim_db = if trim_db < -1.0e-3 && trim_db.is_finite() { trim_db } else { 0.0 };
-        self.send(Command::SetEqChain(eq, peq, trim_db));
+        self.send(Command::SetEqChain { eq, peq, trim_db, auto_headroom });
     }
 
     /// Headphone crossfeed (stereo output only; bypassed otherwise).

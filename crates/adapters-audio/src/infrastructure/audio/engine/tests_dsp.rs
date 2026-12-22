@@ -1069,6 +1069,85 @@ fn eq_chain_trim_is_a_gain_that_survives_reopening() {
     engine.set_eq(EqSettings { enabled: true, preamp_db: -7.0, ..Default::default() });
     engine.set_eq_chain(off, no_peq, 0.0);
     check(0.0, 0.0, "chain after setter");
+    // With the headroom setting, which a later chain command must not lose.
+    engine.set_eq_chain_and_headroom(off, one_peak(1000.0, 5.0, 1.0), -4.0, false);
+    engine.set_eq_chain(off, one_peak(1000.0, 5.0, 1.0), -2.0);
+    check(3.0, -2.0, "headroom off, then another trim");
+    engine.set_eq_chain_and_headroom(off, one_peak(1000.0, 5.0, 1.0), -1.0, true);
+    check(-1.0, -6.0, "headroom on again");
+}
+
+/// Switching between presets whose slots hold unrelated filters does not thump: the output is
+/// the crossfade of the two steady outputs, apart from the new filter settling.
+#[test]
+fn switching_to_unrelated_filters_does_not_thump() {
+    use super::dsp::EqCoeffs;
+    use super::peq::PeqCoeffs;
+    use super::renderer::{new_pair, Marker, RenderConfig, RtCommand, RtShared};
+
+    const RATE: u32 = 48_000;
+    let chain = |kind, freq_hz, q| ParametricEq {
+        enabled: true,
+        preamp_db: -6.0,
+        filters: vec![PeqFilter { kind, freq_hz, gain_db: 6.0, q }],
+        ..Default::default()
+    };
+    let pairs = [
+        (chain(FilterKind::HighShelf, 8000.0, 0.7), chain(FilterKind::LowShelf, 60.0, 0.7)),
+        (chain(FilterKind::Peak, 3000.0, 1.0), chain(FilterKind::Peak, 50.0, 1.0)),
+    ];
+    let set = |p: &ParametricEq| RtCommand::SetEqs {
+        eq: EqCoeffs::BYPASS,
+        peq: PeqCoeffs::from_settings(p, RATE),
+        gain: 1.0,
+    };
+    const BLOCK: usize = 480;
+    const SWITCH: usize = 100; // blocks
+    let render = |first: &ParametricEq, then: &ParametricEq, tone: f32, phase: f32| {
+        let cfg = RenderConfig {
+            rate: RATE,
+            channels: 2,
+            ring_frames: 8192,
+            prebuffer_frames: 64,
+            fade_frames: 64,
+        };
+        let (mut feeder, mut renderer) = new_pair(cfg, std::sync::Arc::new(RtShared::new(1.0)));
+        renderer.set_realtime_clock(false);
+        assert!(feeder.command(set(first)));
+        assert!(feeder.flush(1));
+        let at = feeder.logical_written();
+        assert!(feeder.marker(Marker::TrackStart { gen: 1, at, seq: 1, base_frames: 0 }));
+        let mut out = vec![0.0f32; BLOCK * 2];
+        let mut left = Vec::new();
+        for b in 0..SWITCH + 40 {
+            if b == SWITCH {
+                assert!(feeder.command(set(then)));
+            }
+            let data: Vec<f32> = (b * BLOCK..(b + 1) * BLOCK)
+                .flat_map(|n| {
+                    let v = 0.3 * ((n as f64 * tone as f64 / RATE as f64) * std::f64::consts::TAU + phase as f64).sin();
+                    [v as f32; 2]
+                })
+                .collect();
+            feeder.push(&data);
+            renderer.render(&mut out, 0);
+            left.extend(out.chunks_exact(2).map(|f| f[0]));
+        }
+        left
+    };
+    for (a, b) in &pairs {
+        for tone in [100.0, 1000.0] {
+            for phase in [0.0, 0.8, 1.6, 2.4] {
+                let (out, from, to) = (render(a, b, tone, phase), render(a, a, tone, phase), render(b, b, tone, phase));
+                // Whatever the crossfade's shape, it stays between the two (in phase or not).
+                for n in SWITCH * BLOCK - BLOCK..out.len() {
+                    let (lo, hi) = (from[n].min(to[n]), from[n].max(to[n]));
+                    let over = (lo - out[n]).max(out[n] - hi);
+                    assert!(over < 0.08, "{:?} -> {:?}, {tone} Hz: {over} at {n}", a.filters, b.filters);
+                }
+            }
+        }
+    }
 }
 
 /// Stereo pink noise (independent channels, about -23 dBFS RMS): white noise through poles an

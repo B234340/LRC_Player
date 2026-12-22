@@ -93,6 +93,9 @@ pub(crate) struct PeqSetCoeffs {
     /// user's index (not packed to the front), so after an edit every filter keeps its state
     /// slot.
     pub(crate) mask: u32,
+    /// Type and frequency (Hz) of `filters[i]` where the mask is set, to tell an edited filter
+    /// from another one (see [`PeqState::remap`]).
+    design: [(FilterKind, f32); PEQ_MAX_FILTERS],
 }
 
 /// Precomputed parametric EQ (computed off the realtime thread, sent by value).
@@ -202,6 +205,7 @@ impl PeqSetCoeffs {
         preamp: 1.0,
         filters: [BiquadCoeffs::IDENTITY; PEQ_MAX_FILTERS],
         mask: 0,
+        design: [(FilterKind::Peak, 0.0); PEQ_MAX_FILTERS],
     };
 
     fn from_settings(eq: &ParametricEq, side: PeqSide, sample_rate: u32) -> Self {
@@ -211,6 +215,7 @@ impl PeqSetCoeffs {
             c.filters[i] = b;
             if b != BiquadCoeffs::IDENTITY {
                 c.mask |= 1 << i;
+                c.design[i] = (f.kind, f.sanitized().freq_hz);
             }
         }
         let pre_db = eq.preamp_db_sanitized(side);
@@ -220,6 +225,17 @@ impl PeqSetCoeffs {
             db_to_linear(pre_db)
         };
         c
+    }
+
+    /// Filter `i` of `self` can go on with the memory of filter `i` of `old`: the same type at
+    /// about the same frequency. Further apart, starting from silence disturbs the output less
+    /// than the other filter's memory (compared numerically; it turns at a ratio of 1.5 to 2).
+    fn continues(&self, old: &PeqSetCoeffs, i: usize) -> bool {
+        const MAX_RATIO: f32 = 1.5;
+        let ((kind, f), (old_kind, old_f)) = (self.design[i], old.design[i]);
+        self.mask & old.mask & (1 << i) != 0
+            && kind == old_kind
+            && f.max(old_f) <= f.min(old_f) * MAX_RATIO
     }
 
     /// Changes the signal (filters or a preamp).
@@ -294,15 +310,17 @@ impl PeqState {
         self.state = [[[0.0; 2]; PEQ_MAX_FILTERS]; EQ_MAX_CHANNELS];
     }
 
-    /// Carries the filter memories over a switch from `old` to `new` coefficients, so an edit
-    /// does not hand a filter another filter's state (a low-frequency filter given a
-    /// high-frequency filter's memory thumps for hundreds of ms). Per set, a filter of `new`
-    /// keeps the state of:
+    /// Carries the filter memories over a switch from `old` to `new` coefficients, so neither an
+    /// edit nor a switch to another preset hands a filter another filter's state (a
+    /// low-frequency filter given a high-frequency filter's memory thumps for hundreds of ms).
+    /// Per set, a filter of `new` keeps the state of:
     /// 1. the same slot, if the filter there is unchanged;
     /// 2. else an unclaimed slot of `old` with identical coefficients (a filter that moved,
     ///    e.g. after deleting one before it);
-    /// 3. else its own slot if that was on (same filter, edited: the crossfade covers it);
-    /// 4. else nothing: a filter that was off starts from a clean state.
+    /// 3. else its own slot if that held the same type at about the same frequency (the same
+    ///    filter, edited: the crossfade covers it);
+    /// 4. else nothing: a filter that was off, or replaces an unrelated one, starts from a
+    ///    clean state.
     ///
     /// Allocation-free, at most 20x20 coefficient compares per set; called only on a chain
     /// switch.
@@ -337,7 +355,7 @@ impl PeqState {
                         break;
                     }
                 }
-                if map[j] == NONE && o.mask & (1 << j) != 0 {
+                if map[j] == NONE && n.continues(o, j) {
                     map[j] = j as u8;
                 }
             }
@@ -1152,8 +1170,7 @@ Filter 1: ON PK Fc 200 Hz Gain -4 dB Q 2
         }
         let tag = |st: &PeqState, ch: usize, i: usize| st.state[ch][i][0];
         // [a, b, c] -> [c, a, new]: c and a move with their states (old slots 2 and 0); the
-        // new filter in slot 2 replaces an "edited" filter that was on there, so it keeps
-        // that slot's state (the crossfade covers the change).
+        // new filter in slot 2 has nothing to do with the one that was on there: clean state.
         let old = set(vec![a, b, c]);
         let new = set(vec![c, a, pk_q(200.0, 1.0, 1.0)]);
         let mut s1 = st;
@@ -1162,7 +1179,7 @@ Filter 1: ON PK Fc 200 Hz Gain -4 dB Q 2
             let base = (ch * 100) as f64;
             assert_eq!(tag(&s1, ch, 0), base + 2.0);
             assert_eq!(tag(&s1, ch, 1), base);
-            assert_eq!(tag(&s1, ch, 2), base + 2.0);
+            assert_eq!(s1.state[ch][2], [0.0; 2]);
             // Unused slots are cleared.
             assert_eq!(s1.state[ch][3], [0.0; 2]);
         }
@@ -1174,6 +1191,22 @@ Filter 1: ON PK Fc 200 Hz Gain -4 dB Q 2
         for ch in 0..EQ_MAX_CHANNELS {
             assert_eq!(tag(&s2, ch, 0), (ch * 100) as f64);
             assert_eq!(s2.state[ch][1], [0.0; 2]);
+        }
+        // Edited in place (any value, the frequency by less than an octave): the state stays.
+        // Another type or a far frequency is another filter.
+        let shelf = PeqFilter { kind: FilterKind::LowShelf, ..a };
+        for (edited, kept) in [
+            (pk_q(100.0, -9.0, 4.0), true),
+            (pk_q(140.0, 3.0, 1.0), true),
+            (pk_q(70.0, 3.0, 1.0), true),
+            (pk_q(200.0, 3.0, 1.0), false),
+            (pk_q(50.0, 3.0, 1.0), false),
+            (shelf, false),
+        ] {
+            let mut s = st;
+            s.remap(&set(vec![a]), &set(vec![edited]));
+            let want = if kept { st.state[1][0] } else { [0.0; 2] };
+            assert_eq!(s.state[1][0], want, "{edited:?}");
         }
         // Unchanged coefficients: nothing moves.
         let mut s3 = st;

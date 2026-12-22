@@ -46,7 +46,13 @@ pub(crate) enum Command {
     SetLoudnessHint(PathBuf, Option<LoudnessHint>),
     SetParametricEq(ParametricEq),
     /// Both EQs and the trim (dB) in one step.
-    SetEqChain(EqSettings, ParametricEq, f32),
+    SetEqChain {
+        eq: EqSettings,
+        peq: ParametricEq,
+        trim_db: f32,
+        /// `None` keeps the setting.
+        auto_headroom: Option<bool>,
+    },
     SetCrossfeed(Crossfeed),
     SetAutoHeadroom(bool),
     SetDevice(Option<String>),
@@ -602,10 +608,16 @@ impl EngineThread {
                 self.peq = eq;
                 self.send_dsp(DspPart::Eqs);
             }
-            Command::SetEqChain(eq, peq, trim_db) => {
+            Command::SetEqChain {
+                eq,
+                peq,
+                trim_db,
+                auto_headroom,
+            } => {
                 self.eq = eq;
                 self.peq = peq;
                 self.trim_db = trim_db;
+                self.auto_headroom = auto_headroom.unwrap_or(self.auto_headroom);
                 self.send_dsp(DspPart::Eqs);
             }
             Command::SetCrossfeed(c) => {
@@ -2640,11 +2652,35 @@ fn feed(dec: &mut Decoding, feeder: &mut Feeder, data: &mut [f32], keep: usize) 
 /// Whether the DSP setting command `later` overwrites everything `earlier` sets.
 fn supersedes(later: &Command, earlier: &Command) -> bool {
     use Command::*;
+    // A chain command that keeps the headroom setting must not swallow one that sets it.
+    if let SetEqChain {
+        auto_headroom: Some(_),
+        ..
+    } = earlier
+    {
+        return matches!(
+            later,
+            SetEqChain {
+                auto_headroom: Some(_),
+                ..
+            }
+        );
+    }
     matches!(
         (later, earlier),
         (SetEq(_), SetEq(_))
             | (SetParametricEq(_), SetParametricEq(_))
-            | (SetEqChain(..), SetEq(_) | SetParametricEq(_) | SetEqChain(..))
+            | (
+                SetEqChain { .. },
+                SetEq(_) | SetParametricEq(_) | SetEqChain { .. }
+            )
+            | (
+                SetEqChain {
+                    auto_headroom: Some(_),
+                    ..
+                },
+                SetAutoHeadroom(_)
+            )
             | (SetCrossfeed(_), SetCrossfeed(_))
             | (SetAutoHeadroom(_), SetAutoHeadroom(_))
             | (SetNormalization(_), SetNormalization(_))
