@@ -1672,7 +1672,7 @@ fn builtin(key: &str, lang: Lang) -> Option<&'static str> {
         "lyric_edit.note_untimed" => ("時刻のない行が {0} 行あります。そのまま保存すると、ファイルには残りますが、再生中の歌詞には表示されません。", "Lines without a time: {0}. Saved like this they stay in the file but are not shown during playback."),
         "lyric_edit.note_lost_words" => ("時刻のない行のうち {0} 行は、単語ごとの時刻を保存できません。", "Lines without a time whose word timing cannot be saved: {0}."),
         "lyric_edit.note_late" => ("前の行より早い時刻の行が {0} 行あります。再生中は時刻順に表示されます。", "Lines that start earlier than the line above: {0}. During playback, lines are shown in order of time."),
-        "lyric_edit.note_brackets" => ("歌詞の中に時刻やタグに見える [ ] や < > がある {0} 行は、全角のかっこに変えて保存します。", "Lines with brackets that look like a time or tag: {0}. The brackets are saved as full-width ones."),
+        "lyric_edit.note_brackets" => ("時刻・タグ・コメントと間違われる記号（[ ]、< >、#、//）がある {0} 行は、その記号を全角に変えて保存します。", "Lines with characters that look like a time, tag or comment ([ ], < >, #, //): {0}. Those characters are saved as full-width ones."),
         "lyric_edit.note_repeated" => ("1 行に複数の時刻がある {0} 行は、時刻ごとの行に分けて保存します。", "Rows with several times: {0}. They are saved as one row per time."),
         "lyric_edit.note_clamped" => ("オフセットを含めると 0 秒より前になる {0} 行は、0 秒にします。", "Lines that the offset would move before 0 s: {0}. They are set to 0 s."),
         "lyric_edit.note_offset" => ("ファイルの [offset:] タグは各行の時刻に含めて保存します（タグは残りません）。", "The file's [offset:] tag is included in the times of the lines; the tag itself is not kept."),

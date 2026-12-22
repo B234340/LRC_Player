@@ -131,6 +131,25 @@ fn text_that_looks_like_a_tag_is_not_read_as_one() {
 }
 
 #[test]
+fn lines_like_comments_stay_lines_in_a_partly_timed_file() {
+    let rows = "first\n#1 fan\n// x\n[Chorus: Both]\n[:] y\nlast\n";
+    let mut doc = LyricDocument::from_pasted_text(rows);
+    assert_eq!((doc.to_lrc_string().as_str(), doc.save_report().changed_brackets), (rows, 0), "nothing timed: as they are");
+    doc.stamp(0, 1_000);
+    assert_eq!(doc.save_report().changed_brackets, 4);
+    let written = doc.to_lrc_string();
+    assert_eq!(written, "[00:01.00]first\n＃1 fan\n／／ x\n［Chorus: Both］\n［:］ y\nlast\n");
+    let again = LyricDocument::parse(&written, 0);
+    assert_eq!(times(&again), [Some(1_000), None, None, None, None, None]);
+    // The line itself is unchanged, and written so once it has a time.
+    doc.stamp(1, 2_000);
+    assert!(doc.to_lrc_string().contains("[00:02.00]#1 fan\n"));
+    // What was a comment in a timed file is still one.
+    let source = "[00:01.00]a\n# note\nb\n";
+    assert_eq!(LyricDocument::parse(source, 0).to_lrc_string(), source);
+}
+
+#[test]
 fn editing_text_keeps_the_times_of_the_words_that_stay() {
     let line = "[00:01.00]<00:01.00>foo <00:02.00>bar <00:03.00>baz<00:04.00>\n";
     let edit = |text: &str| {

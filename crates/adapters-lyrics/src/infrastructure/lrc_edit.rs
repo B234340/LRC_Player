@@ -115,8 +115,8 @@ pub struct SaveReport {
     pub out_of_order_lines: usize,
     /// Untimed lines whose word timings cannot be written.
     pub lost_word_timings: usize,
-    /// Lines whose text looks like a time or metadata tag; the brackets are written full-width
-    /// so that the text is not read as one.
+    /// Lines whose text looks like a time, a metadata tag or a comment; the brackets (or `#`,
+    /// `//`) are written full-width so that the text is not read as one.
     pub changed_brackets: usize,
 }
 
@@ -313,17 +313,22 @@ impl LyricDocument {
             .collect()
     }
 
+    fn is_timed(&self) -> bool {
+        self.state.lines.iter().any(|l| l.time_ms.is_some())
+    }
+
     pub fn save_report(&self) -> SaveReport {
         let mut report = SaveReport {
             out_of_order_lines: self.out_of_order().into_iter().filter(|&late| late).count(),
             ..SaveReport::default()
         };
+        let timed = self.is_timed();
         for line in &self.state.lines {
             if line.time_ms.is_none() {
                 report.untimed_lines += usize::from(!line.is_blank());
                 report.lost_word_timings += usize::from(line.has_word_timing());
             }
-            report.changed_brackets += usize::from(render_line(line).1);
+            report.changed_brackets += usize::from(render_line(line, timed).1);
         }
         report
     }
@@ -551,10 +556,11 @@ impl LyricDocument {
             out.push_str(text);
             out.push_str(newline);
         };
+        let timed = self.is_timed();
         self.header.iter().for_each(|r| row(r));
         for line in &self.state.lines {
             line.before.iter().for_each(|r| row(r));
-            render_line(line).0.split('\n').for_each(&mut row);
+            render_line(line, timed).0.split('\n').for_each(&mut row);
         }
         self.state.trailing.iter().for_each(|r| row(r));
         out
@@ -665,7 +671,7 @@ impl<'a> Parser<'a> {
             if offset_tag(row).is_some() {
                 continue;
             }
-            if self.is_other(row) {
+            if is_other(row, self.timed) {
                 other.push(raw.to_string());
                 continue;
             }
@@ -706,20 +712,6 @@ impl<'a> Parser<'a> {
         let mut doc = LyricDocument::with_lines(header, lines, trailing, self.report);
         doc.crlf = self.crlf;
         doc
-    }
-
-    /// Rows that are not lyrics: blank, ID tags and comments.
-    fn is_other(&self, row: &str) -> bool {
-        if row.is_empty() {
-            return true;
-        }
-        if let Some((key, _)) = parse_id_tag(row) {
-            return self.timed || KNOWN_TAGS.contains(&key.as_str());
-        }
-        // Without any timing, "#1" or "//" may well be sung.
-        self.timed
-            && first_time_tag(row).is_none()
-            && (row.starts_with('#') || row.starts_with("//") || row.starts_with("[:]"))
     }
 
     /// One line per leading time tag (see `tokenize_lrc`), or an untimed line.
@@ -771,6 +763,18 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// Rows that are not lyrics: blank, ID tags and comments. `timed`: the text has time tags.
+fn is_other(row: &str, timed: bool) -> bool {
+    if row.is_empty() {
+        return true;
+    }
+    if let Some((key, _)) = parse_id_tag(row) {
+        return timed || KNOWN_TAGS.contains(&key.as_str());
+    }
+    // Without any timing, "#1" or "//" may well be sung.
+    timed && first_time_tag(row).is_none() && (row.starts_with('#') || row.starts_with("//") || row.starts_with("[:]"))
+}
+
 /// Value of a valid `[offset:]` row.
 fn offset_tag(row: &str) -> Option<i64> {
     parse_id_tag(row.trim()).filter(|(key, _)| key == "offset").and_then(|(_, value)| parse_offset_value(&value))
@@ -812,14 +816,21 @@ fn push_text(out: &mut String, text: &str) -> bool {
     at > 0
 }
 
-/// The row of a line, and whether brackets in its text had to be changed.
-fn render_line(line: &EditLine) -> (String, bool) {
+/// The row of a line in a file with or without times, and whether brackets in its text had to
+/// be changed.
+fn render_line(line: &EditLine, timed: bool) -> (String, bool) {
     let mut out = String::new();
     let Some(time) = line.time_ms else {
         let mut changed = push_text(&mut out, &format!("{}{}", line.lead, line.text));
-        // Text that would be read as metadata (an `[offset:]` would even move every line).
-        if parse_id_tag(out.trim()).is_some_and(|(key, _)| KNOWN_TAGS.contains(&key.as_str())) {
-            out = out.replacen('[', "［", 1).replacen(']', "］", 1);
+        // Text that would be read as metadata (an `[offset:]` would even move every line) or as
+        // a comment, and not be a line any more when the file is opened again.
+        let row = out.trim();
+        if !row.is_empty() && is_other(row, timed) {
+            out = match row.strip_prefix("//") {
+                Some(rest) => format!("／／{rest}"),
+                None if row.starts_with('#') => row.replacen('#', "＃", 1),
+                None => row.replacen('[', "［", 1).replacen(']', "］", 1),
+            };
             changed = true;
         }
         return (out, changed);
