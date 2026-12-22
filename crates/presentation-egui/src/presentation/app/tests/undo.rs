@@ -286,3 +286,98 @@ fn the_engine_follows_an_undone_queue_edit() {
     assert!(app.is_playing());
     app.shutdown();
 }
+
+// ---- playlists ----
+
+/// A playlist and the favorites with five tracks each, both with an undo-free start.
+fn with_lists() -> (T, String, String) {
+    let mut t = T::new();
+    let id = t.app.create_playlist("List", names(0..5)).unwrap();
+    t.app.set_favorite(names(0..5), true);
+    let favorites = t.app.playlists[0].id.clone();
+    (t, id, favorites)
+}
+
+fn tracks(app: &GuiApp, id: &str) -> Vec<String> {
+    app.playlists[app.playlist_index(id).unwrap()].tracks.clone()
+}
+
+#[test]
+fn removed_and_moved_playlist_tracks_come_back() {
+    let (mut t, id, _) = with_lists();
+    for rows in [vec![1, 3], vec![4], (0..5).collect()] {
+        t.app.remove_from_playlist(&id, rows.clone());
+        assert_eq!(tracks(&t.app, &id).len(), 5 - rows.len());
+        // Another page, another name, another playlist.
+        t.app.navigate(Page::Settings);
+        t.app.rename_playlist(&id, &format!("Night {}", rows.len())).unwrap();
+        t.app.set_favorite(vec!["2.flac".into()], false);
+        undo(&mut t);
+        assert_eq!(tracks(&t.app, &id), names(0..5));
+        assert_eq!(offer(&mut t.app), None);
+    }
+    t.app.reorder_playlist(&id, &[3, 4], 0);
+    assert_eq!(tracks(&t.app, &id)[0], "3.flac");
+    undo(&mut t);
+    assert_eq!(tracks(&t.app, &id), names(0..5));
+    // Dropped where they were, or rows that are not there: nothing happened.
+    t.app.reorder_playlist(&id, &[3, 4], 3);
+    t.app.remove_from_playlist(&id, vec![9]);
+    assert_eq!(offer(&mut t.app), None);
+}
+
+#[test]
+fn undo_does_not_bring_back_a_playlist_or_lose_later_edits() {
+    let (mut t, id, _) = with_lists();
+    t.app.remove_from_playlist(&id, vec![0]);
+    let stale = offer(&mut t.app).unwrap();
+    t.app.add_to_playlist(&id, vec!["new.flac".into()]);
+    t.app.dispatch(&t.ctx, stale);
+    assert_eq!(tracks(&t.app, &id).last().unwrap(), "new.flac");
+    assert_eq!(offer(&mut t.app), None);
+
+    t.app.remove_from_playlist(&id, vec![0]);
+    let stale = offer(&mut t.app).unwrap();
+    t.app.delete_playlist(&id);
+    let count = t.app.playlists.len();
+    t.app.dispatch(&t.ctx, stale);
+    assert!(t.app.playlists.len() == count && t.app.playlist_index(&id).is_none());
+    assert_eq!(offer(&mut t.app), None);
+}
+
+#[test]
+fn a_heart_on_the_favorites_page_can_be_undone() {
+    let (mut t, _, favorites) = with_lists();
+    // Elsewhere the heart itself is enough.
+    t.app.set_favorite(vec!["2.flac".into()], false);
+    assert_eq!(offer(&mut t.app), None);
+    t.app.set_favorite(vec!["2.flac".into()], true);
+    let before = tracks(&t.app, &favorites);
+
+    t.app.open_playlist(favorites.clone());
+    t.app.dispatch(&t.ctx, UiAction::SetFavorite { paths: vec!["1.flac".into()], favorite: false });
+    assert!(!t.app.is_favorite_path("1.flac"));
+    undo(&mut t);
+    assert_eq!(tracks(&t.app, &favorites), before);
+    assert!(t.app.is_favorite_path("1.flac"));
+
+    // Several at once, from any page.
+    t.app.navigate(Page::Library);
+    t.app.set_favorite(names(0..3), false);
+    undo(&mut t);
+    assert_eq!(tracks(&t.app, &favorites), before);
+}
+
+#[test]
+fn each_kind_of_edit_keeps_its_own_undo() {
+    let (mut t, id, _) = with_lists();
+    play(&mut t, names(0..4), 0);
+    t.app.remove_from_playlist(&id, vec![0]);
+    let playlist = offer(&mut t.app).unwrap();
+    t.app.dispatch(&t.ctx, UiAction::QueueClear);
+    t.app.withdraw_undo();
+    t.app.dispatch(&t.ctx, playlist);
+    assert_eq!(tracks(&t.app, &id), names(0..5));
+    undo(&mut t);
+    assert_eq!(t.app.queue, names(0..4));
+}

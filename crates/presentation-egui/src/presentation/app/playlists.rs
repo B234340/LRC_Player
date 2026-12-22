@@ -4,13 +4,14 @@
 //! The first playlist is always the built-in "favorite" list (shown as お気に入り /
 //! Favorites); it cannot be renamed or deleted.
 
+use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lrc_player_application::dto::PlaylistDto;
 use lrc_player_application::infrastructure::persistence::PlaylistsFile;
 
-use crate::presentation::app::GuiApp;
-use crate::presentation::ui::{views::apply_block_reorder, Tr};
+use crate::presentation::app::{undo::{PlaylistUndo, UndoStep}, GuiApp};
+use crate::presentation::ui::{views::apply_block_reorder, Page, Tr};
 
 pub(crate) const FAVORITE_NAME: &str = "favorite";
 
@@ -215,24 +216,51 @@ impl GuiApp {
         }
     }
 
-    /// Removes rows (indices into the playlist's track list).
-    pub(crate) fn remove_from_playlist(&mut self, id: &str, mut rows: Vec<usize>) {
+    /// Removes rows (indices into the playlist's track list), with a toast to undo it.
+    pub(crate) fn remove_from_playlist(&mut self, id: &str, rows: Vec<usize>) {
         let Some(i) = self.playlist_index(id) else { return };
-        rows.sort_unstable();
-        rows.dedup();
-        let list = &mut self.playlists[i];
-        for r in rows.into_iter().rev() {
-            if r < list.tracks.len() {
-                list.tracks.remove(r);
-            }
+        let rows: HashSet<usize> = rows.into_iter().collect();
+        let before = self.playlists[i].tracks.clone();
+        let mut row = 0..;
+        self.playlists[i].tracks.retain(|_| row.next().is_some_and(|r| !rows.contains(&r)));
+        self.removed_from_playlist(i, before);
+    }
+
+    /// Saves, and offers to undo that tracks went missing from `before` (nothing if none did).
+    fn removed_from_playlist(&mut self, i: usize, before: Vec<String>) {
+        let after = &self.playlists[i].tracks;
+        let count = before.len() - after.len();
+        if count == 0 {
+            return;
         }
+        let tr = self.tr();
+        let name = display_name(&self.playlists[i], &tr);
+        let text = if count == 1 {
+            let gone = before.iter().zip(after).position(|(b, a)| b != a).unwrap_or(after.len());
+            tr.f("toast.playlist_removed_one", &[&self.library.display_row(&before[gone]).title, &name])
+        } else {
+            tr.f("toast.playlist_removed_many", &[&count, &name])
+        };
+        self.changed_playlist(i, before, text);
+    }
+
+    /// Saves playlist `i` and offers to go back to the tracks `before`.
+    fn changed_playlist(&mut self, i: usize, before: Vec<String>, text: String) {
+        let list = &self.playlists[i];
+        let undo = PlaylistUndo::new(list.id.clone(), before, list.tracks.clone());
         self.save_playlists();
+        self.offer_undo(text, UndoStep::Playlist(undo));
     }
 
     pub(crate) fn reorder_playlist(&mut self, id: &str, rows: &[usize], to: usize) {
         let Some(i) = self.playlist_index(id) else { return };
+        let before = self.playlists[i].tracks.clone();
         apply_block_reorder(&mut self.playlists[i].tracks, rows, to);
-        self.save_playlists();
+        if self.playlists[i].tracks != before {
+            let tr = self.tr();
+            let text = tr.f("toast.playlist_reordered", &[&display_name(&self.playlists[i], &tr)]);
+            self.changed_playlist(i, before, text);
+        }
     }
 
     /// Whether `path` is in the favorites list.
@@ -241,31 +269,36 @@ impl GuiApp {
     }
 
     /// Adds the tracks to (or removes them from) the favorites list. A single track toggles
-    /// silently (the heart is the feedback); several tracks show a toast.
+    /// silently (the heart is the feedback), except on the favorites page, where its row goes;
+    /// several tracks show a toast. A toast about a removal offers to undo it.
     pub(crate) fn set_favorite(&mut self, paths: Vec<String>, favorite: bool) {
         let Some(i) = self.playlists.iter().position(is_favorite) else { return };
-        let list = &mut self.playlists[i].tracks;
-        let mut changed = 0usize;
-        if favorite {
-            for p in &paths {
-                if !list.contains(p) {
-                    list.push(p.clone());
-                    changed += 1;
-                }
+        let list = &mut self.playlists[i];
+        if !favorite {
+            let before = list.tracks.clone();
+            list.tracks.retain(|t| !paths.contains(t));
+            let row_shown = self.ui.page == Page::Playlists && self.ui.playlist_detail.as_deref() == Some(list.id.as_str()) && self.ui.lyric_editor.is_none();
+            if paths.len() > 1 || row_shown {
+                self.removed_from_playlist(i, before);
+            } else if list.tracks.len() < before.len() {
+                self.save_playlists();
             }
-        } else {
-            let before = list.len();
-            list.retain(|t| !paths.contains(t));
-            changed = before - list.len();
+            return;
         }
-        if changed == 0 {
+        let mut added = 0usize;
+        for p in &paths {
+            if !list.tracks.contains(p) {
+                list.tracks.push(p.clone());
+                added += 1;
+            }
+        }
+        if added == 0 {
             return;
         }
         self.save_playlists();
         if paths.len() > 1 {
             let tr = self.tr();
-            let key = if favorite { "toast.favorites_added" } else { "toast.favorites_removed" };
-            self.toast_success(tr.f(key, &[&changed]));
+            self.toast_success(tr.f("toast.favorites_added", &[&added]));
         }
     }
 
