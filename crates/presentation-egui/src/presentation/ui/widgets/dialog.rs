@@ -97,7 +97,10 @@ pub fn dialog(ctx: &Context, spec: &DialogSpec<'_>, body: impl FnOnce(&mut Ui, b
         let row: f32 = labels.into_iter().flatten().map(|(icon, label, min)| button_width(ui, icon, label).max(min) + space::SM).sum::<f32>() - space::SM;
         let stacked = row > width;
         let (layout, min_w) = if stacked { (Layout::top_down(Align::Min), width) } else { (Layout::right_to_left(Align::Center), BUTTON_MIN_W) };
-        ui.with_layout(layout, |ui| {
+        // (not all the height there is, which is that of the last frame: the dialog must get
+        // smaller when its text does)
+        let row_height = ui.spacing().interact_size.y;
+        ui.allocate_ui_with_layout(vec2(width, row_height), layout, |ui| {
             ui.spacing_mut().item_spacing.x = space::SM;
             let c = spec.confirm;
             let confirm = ui.add_enabled_ui(ok, |ui| button_sized(ui, c.kind, c.icon, c.label, min_w)).inner;
@@ -181,4 +184,31 @@ pub fn dialog_text_field(ui: &mut Ui, text: &mut String, opened: bool, hint: &st
         ui.painter().rect_stroke(resp.rect, radius::MD, Stroke::new(1.5, pal.accent), egui::StrokeKind::Inside);
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_dialog_shrinks_with_its_text() {
+        let ctx = Context::default();
+        theme::apply(&ctx, theme::ThemeMode::Dark, Default::default());
+        let spec = DialogSpec { id: Id::new("d"), title: "Title", width: 400.0, confirm: DialogButton::primary("OK"), cancel: Some("Cancel"), extra: None };
+        let height = |lines: usize| {
+            for _ in 0..4 {
+                let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 700.0))), ..Default::default() };
+                let _ = ctx.run_ui(input, |ui| {
+                    dialog(ui.ctx(), &spec, |ui, _| {
+                        (0..lines).for_each(|_| dialog_text(ui, "x"));
+                        true
+                    });
+                });
+            }
+            ctx.memory(|m| m.area_rect(spec.id)).unwrap().height()
+        };
+        let short = height(1);
+        assert!(height(8) > short + 100.0);
+        assert!((height(1) - short).abs() < 1.0);
+    }
 }
