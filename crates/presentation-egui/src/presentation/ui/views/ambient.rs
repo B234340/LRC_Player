@@ -176,11 +176,18 @@ const FADE_OUT_S: f64 = 0.5;
 const FADE_IN_S: f64 = 1.0;
 /// How long the controls stay after the pointer moved.
 const CONTROLS_S: f64 = 3.0;
-/// Speed of the drift to the side and up or down, in units of the layout per minute: 444.4 along
-/// the way, which is 10 pixels per second at 1920×1080 (unit 1.35).
-const DRIFT_SPEED: (f64, f64) = (370.4, 245.6);
-/// Nearest the picture comes to the edges of the screen.
-const EDGE: f32 = 4.0;
+/// The sizes below that are given in pixels are those on a Full HD screen (1920×1080, upright
+/// 1080×1920); on others they scale with the layout.
+const DRIFT_PX_PER_S: f32 = 10.0;
+/// Direction of the drift: a little flatter than the diagonal, a unit vector.
+const DRIFT_DIRECTION: (f64, f64) = (0.8335, 0.5525);
+/// Nearest the picture comes to the edges of the screen, in those pixels.
+const EDGE_PX: f32 = 10.0;
+
+/// One Full HD pixel in units of a layout of this size (see [`unit`]).
+fn fhd_pixel(size: Vec2) -> f32 {
+    if size.x < size.y { 860.0 / 1080.0 } else { 800.0 / 1080.0 }
+}
 /// Time between two frames of the drift: each is a fraction of a pixel on, so no step is seen.
 pub const DRIFT_FRAME: std::time::Duration = std::time::Duration::from_millis(33);
 
@@ -190,8 +197,8 @@ const MUTED: Color32 = Color32::from_rgba_premultiplied(153, 143, 127, 170);
 const FAINT: Color32 = Color32::from_rgba_premultiplied(45, 42, 37, 50);
 
 /// Where the picture is within the `free` space of the screen (`0..=free` on each axis): it goes
-/// at a constant speed and turns back at the edges.
-fn drift(minutes: f64, free: Vec2) -> Vec2 {
+/// at a constant `speed` (units per minute) and turns back at the edges.
+fn drift(minutes: f64, free: Vec2, speed: f32) -> Vec2 {
     let axis = |speed: f64, free: f32| {
         let free = f64::from(free);
         if free < 1.0 {
@@ -200,12 +207,15 @@ fn drift(minutes: f64, free: Vec2) -> Vec2 {
         let way = (minutes * speed).rem_euclid(free * 2.0);
         way.min(free * 2.0 - way) as f32
     };
-    vec2(axis(DRIFT_SPEED.0, free.x), axis(DRIFT_SPEED.1, free.y))
+    let speed = f64::from(speed);
+    vec2(axis(DRIFT_DIRECTION.0 * speed, free.x), axis(DRIFT_DIRECTION.1 * speed, free.y))
 }
 
 /// Moves a picture with these bounds from its place in the layout to where it is now.
 fn drift_from(bounds: Rect, size: Vec2, minutes: f64) -> Vec2 {
-    Vec2::splat(EDGE) + drift(minutes, size - Vec2::splat(2.0 * EDGE) - bounds.size()) - bounds.min.to_vec2()
+    let px = fhd_pixel(size);
+    let edge = Vec2::splat(EDGE_PX * px);
+    edge + drift(minutes, size - edge * 2.0 - bounds.size(), DRIFT_PX_PER_S * 60.0 * px) - bounds.min.to_vec2()
 }
 
 /// While the display is shown nothing is rounded to whole pixels, or the drift would go in
@@ -251,19 +261,16 @@ fn unit(full: Rect) -> f32 {
     (full.width() / width).min(full.height() / 800.0).clamp(0.4, 4.0)
 }
 
-/// Margins that give the parts their size, in units of the layout like everything here. The
-/// picture as a whole moves through them, up to [`EDGE`]. On a wide screen 160 and 80 pixels at
-/// 1920×1080 (unit 1.35), upright the same on all sides.
-const MARGIN_WIDE: Vec2 = Vec2::new(160.0 / 1.35, 80.0 / 1.35);
-const MARGIN: f32 = 120.0;
-/// Its largest share of the height of an upright screen: one that is hardly upright has little
-/// room for cover and lyrics below each other.
-const MARGIN_SHARE: f32 = 0.087;
+/// Margins that give the parts their size: to the sides and above and below, in Full HD pixels.
+/// The picture as a whole moves through them, up to [`EDGE_PX`].
+const MARGIN_WIDE_PX: Vec2 = Vec2::new(160.0, 80.0);
+const MARGIN_UPRIGHT_PX: Vec2 = Vec2::new(80.0, 160.0);
+/// Largest share of the height of an upright screen for the margin above and below: one that is
+/// hardly upright (less than about 3:2) has little room for cover and lyrics below each other.
+const MARGIN_SHARE: f32 = 0.1;
 const COL_GAP: f32 = 56.0;
-/// Widest lyrics column beside the cover, and largest lyrics below it: the rest of the screen is
-/// room to move.
+/// Widest lyrics column beside the cover: the rest of a very wide screen is room to move.
 const COLUMN_MAX: f32 = 610.0;
-const STACK_LYRICS_MAX: Vec2 = Vec2::new(580.0, 360.0);
 /// Title, artist, album and progress under the cover, and the space above them.
 const INFO_H: f32 = 142.0;
 const INFO_GAP: f32 = 20.0;
@@ -317,7 +324,12 @@ impl Places {
 }
 
 fn places(size: Vec2, clock: bool, lyrics: bool) -> Places {
-    let margin = if size.x < size.y { Vec2::splat(MARGIN.min(size.y * MARGIN_SHARE)) } else { MARGIN_WIDE };
+    let px = fhd_pixel(size);
+    let margin = if size.x < size.y {
+        vec2(MARGIN_UPRIGHT_PX.x * px, (MARGIN_UPRIGHT_PX.y * px).min(size.y * MARGIN_SHARE))
+    } else {
+        MARGIN_WIDE_PX * px
+    };
     let inner = Rect::from_min_size(egui::Pos2::ZERO, size).shrink2(margin);
     let block = |top: f32, center: f32, art: f32| {
         let art = Rect::from_min_size(pos2(center - art / 2.0, top), Vec2::splat(art));
@@ -347,13 +359,12 @@ fn places(size: Vec2, clock: bool, lyrics: bool) -> Places {
     let art = art.min(inner.width() * 0.98).max(80.0);
     let start = if lyrics { top } else { top + ((room - art - below) / 2.0).max(0.0) };
     let (art, info) = block(start, inner.center().x, art);
-    let column = Rect::from_center_size(inner.center(), vec2(inner.width().min(STACK_LYRICS_MAX.x), inner.height()));
     let lyrics_top = info.bottom() + INFO_GAP;
     Places {
         art,
         info,
-        clock: clock.then(|| Rect::from_min_max(column.min, pos2(column.right(), top))),
-        lyrics: lyrics.then(|| Rect::from_min_max(pos2(column.left(), lyrics_top), pos2(column.right(), column.bottom().min(lyrics_top + STACK_LYRICS_MAX.y)))),
+        clock: clock.then(|| Rect::from_min_max(inner.min, pos2(inner.right(), top))),
+        lyrics: lyrics.then(|| Rect::from_min_max(pos2(inner.left(), lyrics_top), inner.max)),
         wide: false,
     }
 }
@@ -638,21 +649,23 @@ mod tests {
         let start = 29_000_000.0;
         let mut seen = Rect::NOTHING;
         let frame = DRIFT_FRAME.as_secs_f64() / 60.0;
+        let speed = DRIFT_PX_PER_S * 60.0 * fhd_pixel(vec2(1280.0, 800.0));
         for n in 0..2_400 {
             let m = start + f64::from(n) * 0.05;
-            let a = drift(m, free);
+            let a = drift(m, free, speed);
             seen.extend_with(a.to_pos2());
             // From frame to frame it is a fraction of a pixel, on a 4K screen too (unit 2.7).
-            let step = (drift(m + frame, free) - a) * 2.7;
+            let step = (drift(m + frame, free, speed) - a) * 2.7;
             assert!(step.x.abs() < 0.6 && step.y.abs() < 0.6, "a jump at minute {m}");
         }
         assert!(Rect::from_min_size(egui::Pos2::ZERO, free).expand(0.01).contains_rect(seen));
         assert!(seen.width() > free.x - 6.0 && seen.height() > free.y - 6.0, "{seen:?}");
         // Between two turns: 10 pixels in a second at 1920×1080.
-        let way = (0..20).map(|n| (drift(start + f64::from(n + 1) * 0.05, vec2(1e6, 1e6)) - drift(start + f64::from(n) * 0.05, vec2(1e6, 1e6))).length()).sum::<f32>();
+        let at = |n: i32| drift(start + f64::from(n) * 0.05, Vec2::splat(1e6), speed);
+        let way = (0..20).map(|n| (at(n + 1) - at(n)).length()).sum::<f32>();
         assert!((way * 1.35 / 60.0 - 10.0).abs() < 0.03, "{way}");
         // No room: it stays in the middle.
-        assert_eq!(drift(start, vec2(-10.0, 0.0)), Vec2::ZERO);
+        assert_eq!(drift(start, vec2(-10.0, 0.0), speed), Vec2::ZERO);
     }
 
     #[test]
@@ -673,10 +686,28 @@ mod tests {
                     for m in 0..200 {
                         let b = p.bounds();
                         let b = b.translate(drift_from(b, size, f64::from(m) * 0.37));
-                        assert!(screen.shrink(EDGE - 0.1).contains_rect(b), "{size:?} {b:?}");
+                        assert!(screen.shrink(EDGE_PX * fhd_pixel(size) - 0.1).contains_rect(b), "{size:?} {b:?}");
                     }
                     assert!(p.lyrics.is_none_or(|l| l.height() > 170.0 && l.width() > 380.0), "{size:?} {p:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn margins_in_full_hd_pixels() {
+        let full_hd = [([1920.0, 1080.0], MARGIN_WIDE_PX), ([1080.0, 1920.0], MARGIN_UPRIGHT_PX)];
+        // (and in proportion on other upright screens)
+        let upright = [800.0, 1200.0].map(|w: f32| ([w, w * 1.6], MARGIN_UPRIGHT_PX * w / 1080.0));
+        for (screen, margin) in full_hd.into_iter().chain(upright) {
+            let full = Rect::from_min_size(egui::Pos2::ZERO, screen.into());
+            let u = unit(full);
+            assert!(screen[0] != 1080.0 && screen[0] != 1920.0 || (fhd_pixel(full.size() / u) * u - 1.0).abs() < 1e-4, "{screen:?}");
+            let p = places(full.size() / u, true, true);
+            for b in [p.bounds(), p.exchanged(full.size() / u).bounds()] {
+                let b = Rect::from_min_max((b.min.to_vec2() * u).to_pos2(), (b.max.to_vec2() * u).to_pos2());
+                let want = full.shrink2(margin);
+                assert!((b.min - want.min).length() < 0.5 && (b.max - want.max).length() < 0.5, "{screen:?} {b:?}");
             }
         }
     }
