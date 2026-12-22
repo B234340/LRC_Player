@@ -18,6 +18,7 @@ fn chain(eq: &EqSettings, peq: &ParametricEq, xfeed: &Crossfeed, auto_headroom: 
         peq: PeqCoeffs::from_settings(peq, rate),
         xfeed: CrossfeedCoeffs::new(xfeed, rate, 2),
         headroom: if auto_headroom { db_to_linear(auto_headroom_db(eq, peq, rate)) } else { 1.0 },
+        ..ChainCoeffs::BYPASS
     }
 }
 

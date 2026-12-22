@@ -1,9 +1,10 @@
 //! Small realtime-safe DSP building blocks: biquads (RBJ cookbook, plus a magnitude-matched
 //! peak for the graphic EQ) with f64 coefficients and state, the graphic EQ, the filter chain
-//! run by the renderer (graphic EQ -> parametric EQ -> crossfeed -> auto headroom), the output
+//! run by the renderer (graphic EQ -> parametric EQ -> crossfeed -> channel tools), the output
 //! clamp and helpers for dB/linear conversion. Everything here is `Copy`/allocation-free so it
 //! can be handed to the audio callback through a lock-free queue.
 
+use super::channel_tools::ChannelCoeffs;
 use super::crossfeed::{CrossfeedCoeffs, CrossfeedState};
 use super::peq::{FilterKind, ParametricEq, PeqCoeffs, PeqSide, PeqState};
 
@@ -413,12 +414,14 @@ pub(crate) fn hard_limit(x: f32) -> f32 {
 // ----- filter chain ---------------------------------------------------------------------------
 
 /// Everything the renderer's filter section needs (computed off the realtime thread):
-/// graphic EQ -> parametric EQ -> crossfeed, then the auto-headroom (and trim) gain.
+/// graphic EQ -> parametric EQ -> crossfeed -> channel tools, plus the auto-headroom (and trim)
+/// gain.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ChainCoeffs {
     pub(crate) eq: EqCoeffs,
     pub(crate) peq: PeqCoeffs,
     pub(crate) xfeed: CrossfeedCoeffs,
+    pub(crate) channels: ChannelCoeffs,
     /// Linear auto-headroom gain times the comparison trim (<= 1; exactly 1.0 when neither
     /// is needed).
     pub(crate) headroom: f32,
@@ -429,12 +432,13 @@ impl ChainCoeffs {
         eq: EqCoeffs::BYPASS,
         peq: PeqCoeffs::BYPASS,
         xfeed: CrossfeedCoeffs::BYPASS,
+        channels: ChannelCoeffs::BYPASS,
         headroom: 1.0,
     };
 
     /// False => the whole section is an exact bypass.
     pub(crate) fn active(&self) -> bool {
-        self.eq.active || self.peq.active || self.xfeed.active || self.headroom != 1.0
+        self.eq.active || self.peq.active || self.xfeed.active || self.channels.active || self.headroom != 1.0
     }
 }
 
@@ -502,6 +506,7 @@ impl ChainState {
     pub(crate) fn process_frame(&mut self, frame: &mut [f32]) {
         let eq_on = self.c.eq.band_mask != 0;
         let peq_on = self.c.peq.has_filters();
+        self.c.channels.process_input(frame);
         for (ch, s) in frame.iter_mut().enumerate() {
             let g = self.gain[usize::from(ch == 1)];
             let mut y = *s as f64;
@@ -521,6 +526,7 @@ impl ChainState {
                 self.xf.process(&self.c.xfeed, l, r);
             }
         }
+        self.c.channels.process_output(frame);
     }
 }
 
@@ -1286,6 +1292,7 @@ mod tests {
             eq: EqCoeffs::from_settings(&eq, fs),
             peq: PeqCoeffs::from_settings(&peq, fs),
             xfeed: CrossfeedCoeffs::new(&xf, fs, 2),
+            channels: ChannelCoeffs::BYPASS,
             headroom: db_to_linear(hr),
         });
         let frames = fs as usize * 10;

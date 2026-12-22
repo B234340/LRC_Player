@@ -321,6 +321,7 @@ mod tests {
             eq: false,
             parametric_eq: false,
             crossfeed: None,
+            channel_tools: None,
             normalization_db: 0.0,
             normalization_source: GainSource::None,
             headroom_db: 0.0,

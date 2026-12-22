@@ -25,6 +25,7 @@ mod autoeq_fit;
 #[doc(hidden)]
 pub mod bench_support;
 pub(crate) mod channel_map;
+mod channel_tools;
 mod convert;
 mod crossfade;
 mod crossfeed;
@@ -48,6 +49,8 @@ pub(crate) mod source;
 mod tests;
 #[cfg(test)]
 mod tests_dsp;
+#[cfg(test)]
+mod tests_output;
 
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -63,6 +66,7 @@ pub use autoeq_fit::{
     parse_frequency_response_str, prepare_curves, AutoEqOptions, AutoEqResult, CurveParseError,
     FrequencyResponse, PreparedCurves, CURVE_MAX_BYTES, FIT_MAX_HZ, FIT_MIN_HZ, TREBLE_WEIGHT,
 };
+pub use channel_tools::{ChannelSwap, ChannelTools};
 pub use convert::ResamplerKind;
 pub use crossfade::MAX_CROSSFADE_MS;
 
@@ -455,6 +459,11 @@ impl AudioEngine {
         self.send(Command::SetCrossfeed(c));
     }
 
+    /// Left/right swap, polarity and balance (see [`ChannelTools`]). Changes are crossfaded.
+    pub fn set_channel_tools(&self, t: ChannelTools) {
+        self.send(Command::SetChannelTools(t));
+    }
+
     /// Automatic headroom (default on): lowers the level by the active EQs' largest boost net
     /// of their preamps, so boosts do not drive the limiter.
     pub fn set_auto_headroom(&self, on: bool) {
@@ -695,6 +704,7 @@ fn signal_path(
         eq: dsp.eq,
         parametric_eq: dsp.peq,
         crossfeed: dsp.crossfeed,
+        channel_tools: dsp.channel_tools,
         normalization_db: e.gain.db,
         normalization_source: e.gain.source,
         // A resampled track without a normalization gain also gets the engine's fixed

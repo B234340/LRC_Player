@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 use super::source::TrackSource;
 use super::*;
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let p = std::env::temp_dir().join(format!(
             "lrc_engine_dsp_test_{}_{}",
             std::process::id(),
@@ -21,7 +21,7 @@ impl TempDir {
         std::fs::create_dir_all(&p).unwrap();
         TempDir(p)
     }
-    fn file(&self, name: &str) -> PathBuf {
+    pub(super) fn file(&self, name: &str) -> PathBuf {
         self.0.join(name)
     }
 }
@@ -32,7 +32,7 @@ impl Drop for TempDir {
     }
 }
 
-fn write_wav(path: &Path, rate: u32, channels: u16, samples: &[i16]) {
+pub(super) fn write_wav(path: &Path, rate: u32, channels: u16, samples: &[i16]) {
     let data_len = (samples.len() * 2) as u32;
     let mut b = Vec::with_capacity(44 + data_len as usize);
     b.extend_from_slice(b"RIFF");
@@ -53,12 +53,12 @@ fn write_wav(path: &Path, rate: u32, channels: u16, samples: &[i16]) {
     std::fs::write(path, b).unwrap();
 }
 
-fn q(v: f64) -> i16 {
+pub(super) fn q(v: f64) -> i16 {
     (v.clamp(-1.0, 1.0) * 32767.0).round() as i16
 }
 
 /// Stereo, never zero: L = 0.25 + 0.2 sin, R = -0.25 + 0.2 cos.
-fn offset_sine(rate: u32, freq: f64, start: usize, frames: usize) -> Vec<i16> {
+pub(super) fn offset_sine(rate: u32, freq: f64, start: usize, frames: usize) -> Vec<i16> {
     (start..start + frames)
         .flat_map(|n| {
             let ph = 2.0 * std::f64::consts::PI * freq * n as f64 / rate as f64;
@@ -67,7 +67,7 @@ fn offset_sine(rate: u32, freq: f64, start: usize, frames: usize) -> Vec<i16> {
         .collect()
 }
 
-fn decode_all(path: &Path) -> Vec<f32> {
+pub(super) fn decode_all(path: &Path) -> Vec<f32> {
     let mut src = TrackSource::open(path).unwrap();
     let mut out = Vec::new();
     while src.decode_next().unwrap().is_some() {
@@ -76,7 +76,7 @@ fn decode_all(path: &Path) -> Vec<f32> {
     out
 }
 
-fn manual_engine(rate: u32, channels: u16) -> AudioEngine {
+pub(super) fn manual_engine(rate: u32, channels: u16) -> AudioEngine {
     AudioEngine::new(EngineConfig {
         output: OutputMode::Manual {
             sample_rate: rate,
@@ -107,7 +107,7 @@ fn wait_available(engine: &AudioEngine, samples: usize) {
     }
 }
 
-fn render(engine: &AudioEngine, channels: usize, frames: usize) -> Vec<f32> {
+pub(super) fn render(engine: &AudioEngine, channels: usize, frames: usize) -> Vec<f32> {
     let mut buf = vec![0.0f32; frames * channels];
     let rate = engine
         .snapshot()
@@ -324,7 +324,7 @@ fn crossfeed_keeps_centre_signal_at_unity() {
 }
 
 /// Measures the steady-state peak of channel 0 over the last half of `out`.
-fn tail_peak(out: &[f32]) -> f32 {
+pub(super) fn tail_peak(out: &[f32]) -> f32 {
     out[out.len() / 2..]
         .iter()
         .step_by(2)
@@ -793,7 +793,7 @@ fn cycles_sine(rate: u32, cycles: usize) -> Vec<i16> {
 }
 
 /// Random transport mixed with random DSP changes (normalization + late hints, parametric
-/// EQ, crossfeed, auto headroom): output stays finite, in range and free of steps beyond the
+/// EQ, crossfeed, channel tools, auto headroom): output stays finite, in range and free of steps beyond the
 /// signal's own slope plus fade/ramp slopes.
 #[test]
 fn stress_transport_with_dsp_changes() {
@@ -919,6 +919,16 @@ fn stress_transport_with_dsp_changes() {
                 engine.set_volume(rng.unit());
                 "volume".into()
             }
+            81..=84 => {
+                let t = ChannelTools {
+                    swap: [ChannelSwap::Off, ChannelSwap::AfterEq, ChannelSwap::BeforeEq][rng.range(0, 3) as usize],
+                    balance: (4.0 * rng.unit() - 2.0).clamp(-1.0, 1.0),
+                    invert_left: rng.range(0, 2) == 0,
+                    invert_right: rng.range(0, 2) == 0,
+                };
+                engine.set_channel_tools(t);
+                format!("{t:?}")
+            }
             _ => "render".into(),
         };
         log.push(op);
@@ -962,7 +972,7 @@ fn stress_transport_with_dsp_changes() {
     );
 }
 
-fn one_peak(freq_hz: f32, gain_db: f32, q: f32) -> ParametricEq {
+pub(super) fn one_peak(freq_hz: f32, gain_db: f32, q: f32) -> ParametricEq {
     ParametricEq {
         enabled: true,
         filters: vec![PeqFilter { kind: FilterKind::Peak, freq_hz, gain_db, q }],
@@ -1010,7 +1020,7 @@ fn eq_chain_switches_in_one_step() {
 }
 
 /// 1 kHz sine, amplitude 0.5, at 48 kHz.
-fn cycles_sine_1k(frames: usize) -> Vec<i16> {
+pub(super) fn cycles_sine_1k(frames: usize) -> Vec<i16> {
     (0..frames)
         .flat_map(|n| {
             let v = q(0.5 * (2.0 * std::f64::consts::PI * (n % 48) as f64 / 48.0).sin());
@@ -1153,7 +1163,7 @@ fn switching_to_unrelated_filters_does_not_thump() {
 /// Stereo pink noise (independent channels, about -23 dBFS RMS): white noise through poles an
 /// octave apart with a zero half-way between them (-3 dB per octave on average), then a steep
 /// low-pass at 20 kHz (the band the loudness estimate covers).
-fn pink_noise(rate: u32, frames: usize) -> Vec<f32> {
+pub(super) fn pink_noise(rate: u32, frames: usize) -> Vec<f32> {
     use super::dsp::BiquadCoeffs;
     let fs = rate as f64;
     let at = |f: f64| (-2.0 * std::f64::consts::PI * f / fs).exp();

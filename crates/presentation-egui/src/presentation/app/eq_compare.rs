@@ -328,6 +328,7 @@ mod tests {
             eq: false,
             parametric_eq: on,
             crossfeed: None,
+            channel_tools: None,
             normalization_db: 0.0,
             normalization_source: Default::default(),
             headroom_db: if on { -9.0 } else { 0.0 },

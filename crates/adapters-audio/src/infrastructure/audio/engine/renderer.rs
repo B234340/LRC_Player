@@ -13,7 +13,7 @@
 //! bookkeeping, and the spectrum tap.
 //!
 //! Per-sample chain: `x * norm` -> graphic EQ (+preamp) -> parametric EQ (+preamp) ->
-//! crossfeed -> auto headroom (and trim) -> `* fade envelope * volume` -> limiter (a linked, zero-latency
+//! crossfeed -> channel tools -> auto headroom (and trim) -> `* fade envelope * volume` -> limiter (a linked, zero-latency
 //! peak limiter whenever anything can boost or the track was resampled, else a hard clamp;
 //! both are the identity inside ±1). With every stage off/unity the samples pass bit-exactly.
 //! Content that starts at its first frame (a load or seek to 0:00) is not faded in, so its
@@ -33,6 +33,7 @@ use std::time::Instant;
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
+use super::channel_tools::ChannelCoeffs;
 use super::crossfeed::CrossfeedCoeffs;
 use super::dsp::{hard_limit, ChainCoeffs, ChainState, EqCoeffs};
 use super::peq::PeqCoeffs;
@@ -86,6 +87,7 @@ pub(crate) enum RtCommand {
         gain: f32,
     },
     SetCrossfeed(CrossfeedCoeffs),
+    SetChannelTools(ChannelCoeffs),
     /// Normalization gain (linear) and resampling flag of track `seq`. Applied exactly at the
     /// track's `TrackStart`; for the audible track the gain ramps to the new value.
     SetTrackParams {
@@ -679,7 +681,7 @@ pub struct Renderer {
     fade_frames: usize,
     vol: f32,
     vol_coef: f32,
-    /// Filter chain (graphic EQ, parametric EQ, crossfeed, headroom).
+    /// Filter chain (graphic EQ, parametric EQ, crossfeed, channel tools, headroom).
     fx: ChainState,
     /// Previous chain (with its filter state) while crossfading to `fx`.
     fx_old: ChainState,
@@ -765,6 +767,7 @@ impl Renderer {
                     }
                 }
                 RtCommand::SetCrossfeed(c) => self.fx_target.xfeed = c,
+                RtCommand::SetChannelTools(c) => self.fx_target.channels = c,
                 RtCommand::SetTrackParams {
                     seq,
                     gain,

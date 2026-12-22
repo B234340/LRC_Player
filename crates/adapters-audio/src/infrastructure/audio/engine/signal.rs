@@ -1,5 +1,6 @@
 //! Description of the audible track's signal chain ([`SignalPath`], in `EngineSnapshot`).
 
+use super::channel_tools::ChannelTools;
 use super::convert::ResamplerKind;
 use super::crossfeed::CrossfeedLevel;
 use super::normalization::GainSource;
@@ -28,6 +29,9 @@ pub struct SignalPath {
     pub parametric_eq: bool,
     /// Crossfeed level, when crossfeed is enabled and the output is stereo.
     pub crossfeed: Option<CrossfeedLevel>,
+    /// Channel tools (swap, polarity, balance), when they change the signal: not neutral and
+    /// the output has at least two channels.
+    pub channel_tools: Option<ChannelTools>,
     /// Normalization gain of this track (dB; 0 when off or without loudness data).
     pub normalization_db: f32,
     pub normalization_source: GainSource,
@@ -133,6 +137,7 @@ impl SignalPath {
             && !self.eq
             && !self.parametric_eq
             && self.crossfeed.is_none()
+            && self.channel_tools.is_none()
             && self.normalization_db == 0.0
             && self.headroom_db == 0.0
             && self.volume == 1.0
@@ -163,6 +168,7 @@ mod tests {
             eq: false,
             parametric_eq: false,
             crossfeed: None,
+            channel_tools: None,
             normalization_db: 0.0,
             normalization_source: GainSource::None,
             headroom_db: 0.0,
@@ -178,12 +184,13 @@ mod tests {
     #[test]
     fn bit_perfect_only_when_everything_is_off() {
         assert!(plain().compute_bit_perfect());
-        let cases: [fn(&mut SignalPath); 9] = [
+        let cases: [fn(&mut SignalPath); 10] = [
             |s| s.resampled = true,
             |s| s.channels_mapped = true,
             |s| s.eq = true,
             |s| s.parametric_eq = true,
             |s| s.crossfeed = Some(CrossfeedLevel::Strong),
+            |s| s.channel_tools = Some(ChannelTools { invert_left: true, ..Default::default() }),
             |s| s.normalization_db = -3.0,
             |s| s.headroom_db = -1.0,
             |s| s.volume = 0.5,
