@@ -1,5 +1,5 @@
-//! States of the window frame: the volume in numbers after a step, a list with the right panel
-//! in small windows, the offset tooltips.
+//! States of the window frame: the volume in numbers after a step and a list with the right panel
+//! in small windows.
 
 use super::*;
 use crate::presentation::ui::UiAction;
