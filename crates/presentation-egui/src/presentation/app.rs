@@ -31,6 +31,8 @@ mod artwork_loader;
 pub(crate) mod desktop_lyrics;
 mod dispatch;
 mod drop;
+mod eq_presets;
+mod peq_export;
 pub(crate) mod library_index;
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]
@@ -269,6 +271,10 @@ pub struct GuiApp {
     pub(crate) peq: ParametricEq,
     /// Automatic PEQ creation: imported curves, running fit, undo (`app/auto_eq.rs`).
     pub(crate) auto_eq: auto_eq::AutoEqState,
+    /// Named EQ presets and per-device EQ (`app/eq_presets.rs`).
+    pub(crate) eq_presets: eq_presets::EqPresetState,
+    /// Running "save as" dialog of the PEQ export (`app/peq_export.rs`).
+    pub(crate) peq_export: Option<Receiver<peq_export::PeqExportResult>>,
     /// Last `ExclusiveUnavailable` reason while exclusive mode is requested (shown in
     /// Settings; one toast per distinct reason).
     pub(crate) exclusive_unavailable: Option<String>,
@@ -436,6 +442,7 @@ impl GuiApp {
         if self.ui.folder_picker.is_some() || self.ui.fonts_rx.is_some() || self.ui.drop_rx.is_some() || self.ui.autoeq_picker.is_some()
             || self.auto_eq.picker.is_some()
             || self.auto_eq.job.is_some()
+            || self.peq_export.is_some()
         {
             // Results also wake the UI; this is only a safety net.
             ctx.request_repaint_after(Duration::from_millis(500));
@@ -532,6 +539,7 @@ impl App for GuiApp {
         self.poll_loudness();
         self.poll_folder_picker();
         self.poll_autoeq_picker();
+        self.poll_peq_export();
         self.poll_auto_eq_curve_picker();
         self.poll_auto_eq();
         self.poll_lyric_alignment(ctx);

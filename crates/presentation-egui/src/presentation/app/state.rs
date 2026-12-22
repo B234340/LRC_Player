@@ -321,6 +321,8 @@ impl GuiApp {
             eq,
             peq,
             auto_eq: Default::default(),
+            eq_presets: super::eq_presets::EqPresetState::load(opts.persist),
+            peq_export: None,
             exclusive_unavailable: None,
             config_save_due: None,
 
@@ -452,6 +454,7 @@ impl GuiApp {
                 gui.toast_error(tr.f("toast.data_dir_readonly", &[&dir.to_string_lossy().into_owned()]));
             }
         }
+        gui.warn_if_eq_presets_blocked();
         // Settings / state / playlists files that could not be read were moved aside: say so.
         if opts.persist {
             let tr = gui.tr();

@@ -373,6 +373,17 @@ impl GuiApp {
             UiAction::SetAutoEqOptions(o) => self.set_auto_eq_options(o),
             UiAction::RunAutoEq => self.start_auto_eq(Some(ctx)),
             UiAction::UndoAutoEq => self.undo_auto_eq(),
+            UiAction::ExportPeqFile => self.pick_peq_export(ctx),
+
+            // ----- EQ presets -----
+            UiAction::SaveEqPreset(name) => self.save_eq_preset(&name),
+            UiAction::OverwriteEqPreset => self.overwrite_eq_preset(),
+            UiAction::RenameEqPreset { id, name } => self.rename_eq_preset(&id, &name),
+            UiAction::DuplicateEqPreset(id) => self.duplicate_eq_preset(&id),
+            UiAction::DeleteEqPreset(id) => self.delete_eq_preset(&id),
+            UiAction::ApplyEqPreset(id) => self.apply_eq_preset(&id),
+            UiAction::RevertEqPreset => self.revert_eq_preset(),
+            UiAction::SetDeviceEq { device, assignment } => self.set_device_eq(&device, assignment),
             UiAction::ToggleSignalPath => {
                 self.ui.signal_open = !self.ui.signal_open;
                 if self.ui.signal_open {

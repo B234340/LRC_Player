@@ -338,6 +338,7 @@ impl GuiApp {
                 self.no_output_device = device.is_none();
                 self.on_output_device_changed(device.as_ref().is_some_and(|d| d.exclusive));
                 self.active_output_device = device.map(|d| d.name);
+                self.switch_eq_for_device();
             }
             EngineEvent::StateChanged { state } => {
                 self.playback_state = map_engine_state(state);

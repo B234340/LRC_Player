@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 
+pub use lrc_player_application::dto::DeviceEqAssignment;
 pub use lrc_player_application::infrastructure::audio::engine::{
     AutoEqOptions, EqSettings, ParametricEq, PeqChannelMode, PeqSide,
 };
@@ -245,6 +246,23 @@ pub enum UiAction {
     RunAutoEq,
     /// Restore the filters from before the last auto-create.
     UndoAutoEq,
+    /// Save the parametric EQ as an Equalizer APO file (native dialog).
+    ExportPeqFile,
+
+    // ----- EQ presets -----
+    /// Save the EQ in use as a new preset with this name; it becomes the active one.
+    SaveEqPreset(String),
+    /// Store the EQ in use in the active preset.
+    OverwriteEqPreset,
+    RenameEqPreset { id: String, name: String },
+    DuplicateEqPreset(String),
+    DeleteEqPreset(String),
+    /// Replace the EQ in use with a preset (see `GuiApp::eq_unsaved` for a warning).
+    ApplyEqPreset(String),
+    /// Undo the edits since the active preset was saved.
+    RevertEqPreset,
+    /// What the output device does to the EQ when it comes into use (at once if it is in use).
+    SetDeviceEq { device: String, assignment: DeviceEqAssignment },
     /// Toggle the signal-path popover (transport quality indicator).
     ToggleSignalPath,
 
