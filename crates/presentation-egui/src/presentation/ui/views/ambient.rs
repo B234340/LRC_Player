@@ -251,10 +251,10 @@ fn unit(full: Rect) -> f32 {
     (full.width() / width).min(full.height() / 800.0).clamp(0.4, 4.0)
 }
 
-/// Margins that give the parts their size, the same on all sides, in units of the layout like
-/// everything here. The picture as a whole moves through them, up to [`EDGE`]. On a wide screen
-/// the height limits the cover (514 at 1280×800), so it is smaller there.
-const MARGIN_WIDE: f32 = 62.0;
+/// Margins that give the parts their size, in units of the layout like everything here. The
+/// picture as a whole moves through them, up to [`EDGE`]. On a wide screen 160 and 80 pixels at
+/// 1920×1080 (unit 1.35), upright the same on all sides.
+const MARGIN_WIDE: Vec2 = Vec2::new(160.0 / 1.35, 80.0 / 1.35);
 const MARGIN: f32 = 120.0;
 /// Its largest share of the height of an upright screen: one that is hardly upright has little
 /// room for cover and lyrics below each other.
@@ -262,7 +262,7 @@ const MARGIN_SHARE: f32 = 0.087;
 const COL_GAP: f32 = 56.0;
 /// Widest lyrics column beside the cover, and largest lyrics below it: the rest of the screen is
 /// room to move.
-const COLUMN_MAX: f32 = 500.0;
+const COLUMN_MAX: f32 = 610.0;
 const STACK_LYRICS_MAX: Vec2 = Vec2::new(580.0, 360.0);
 /// Title, artist, album and progress under the cover, and the space above them.
 const INFO_H: f32 = 142.0;
@@ -317,8 +317,8 @@ impl Places {
 }
 
 fn places(size: Vec2, clock: bool, lyrics: bool) -> Places {
-    let margin = if size.x < size.y { MARGIN.min(size.y * MARGIN_SHARE) } else { MARGIN_WIDE };
-    let inner = Rect::from_min_size(egui::Pos2::ZERO, size).shrink(margin);
+    let margin = if size.x < size.y { Vec2::splat(MARGIN.min(size.y * MARGIN_SHARE)) } else { MARGIN_WIDE };
+    let inner = Rect::from_min_size(egui::Pos2::ZERO, size).shrink2(margin);
     let block = |top: f32, center: f32, art: f32| {
         let art = Rect::from_min_size(pos2(center - art / 2.0, top), Vec2::splat(art));
         let w = art.width().max(320.0).min(inner.width());
@@ -326,7 +326,7 @@ fn places(size: Vec2, clock: bool, lyrics: bool) -> Places {
     };
     let below = INFO_GAP + INFO_H;
     if size.x >= size.y && (clock || lyrics) {
-        let art = (inner.height() - below).min(inner.width() * 0.47).max(80.0);
+        let art = (inner.height() - below).min(inner.width() * 0.5).max(80.0);
         let column = (inner.width() - art - COL_GAP).min(COLUMN_MAX);
         let left = inner.center().x - (art + COL_GAP + column) / 2.0;
         let (art, info) = block(inner.center().y - (art + below) / 2.0, left + art / 2.0, art);
@@ -685,7 +685,10 @@ mod tests {
     fn parts_change_sides() {
         let size = vec2(1280.0, 800.0);
         let p = places(size, true, true);
-        assert_eq!(p.art.width(), 514.0);
+        assert!((p.art.width() - 519.5).abs() < 0.1, "{p:?}");
+        // The margins in pixels at 1920×1080.
+        let b = places(vec2(1920.0, 1080.0) / 1.35, true, true).bounds();
+        assert!((b.min.to_vec2() * 1.35 - vec2(160.0, 80.0)).length() < 0.5 && (b.max.to_vec2() * 1.35 - vec2(1760.0, 1000.0)).length() < 0.5, "{b:?}");
         let m = p.exchanged(size);
         assert!(p.art.right() < p.lyrics.unwrap().left() && m.art.left() > m.lyrics.unwrap().right());
         assert!((m.art.size() - p.art.size()).length() < 0.01 && m.art.top() == p.art.top());

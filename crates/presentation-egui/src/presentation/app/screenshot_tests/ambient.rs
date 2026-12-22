@@ -12,8 +12,8 @@ fn ambient_display() {
         let mut h = start(&fx, true, lang);
         let ctx = h.ctx.clone();
         // (English: only the long date matters)
-        let sizes = [(1280.0, 800.0), (800.0, 1280.0), (3440.0, 1440.0)];
-        for (w, ht) in sizes.into_iter().take(if lang == Language::Ja { 3 } else { 2 }) {
+        let sizes = [(1280.0, 800.0), (800.0, 1280.0), (1920.0, 1080.0), (3440.0, 1440.0)];
+        for (w, ht) in sizes.into_iter().take(if lang == Language::Ja { 4 } else { 2 }) {
             h.set_size(Vec2::new(w, ht));
             with_app(&mut h, |a| {
                 stage(a, &fx);
