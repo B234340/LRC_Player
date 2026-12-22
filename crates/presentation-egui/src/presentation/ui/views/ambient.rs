@@ -172,8 +172,8 @@ impl AmbientViewState {
 }
 
 /// Fade-out of the old track, and fade-in of the next one on the other side after it.
-const FADE_OUT_S: f64 = 1.6;
-const FADE_IN_S: f64 = 2.6;
+const FADE_OUT_S: f64 = 1.0;
+const FADE_IN_S: f64 = 1.8;
 /// How long the controls stay after the pointer moved.
 const CONTROLS_S: f64 = 3.0;
 /// Farthest the picture moves from its place, in units of the layout.
