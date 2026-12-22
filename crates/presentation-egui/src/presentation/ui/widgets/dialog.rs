@@ -92,20 +92,25 @@ pub fn dialog(ctx: &Context, spec: &DialogSpec<'_>, body: impl FnOnce(&mut Ui, b
         ui.add_space(space::XS);
         let ok = body(ui, opened);
         ui.add_space(space::LG);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        // Below each other when they do not fit beside each other (small window).
+        let labels = [Some((spec.confirm.icon, spec.confirm.label, BUTTON_MIN_W)), spec.cancel.map(|c| (None, c, BUTTON_MIN_W)), spec.extra.map(|e| (e.icon, e.label, 0.0))];
+        let row: f32 = labels.into_iter().flatten().map(|(icon, label, min)| button_width(ui, icon, label).max(min) + space::SM).sum::<f32>() - space::SM;
+        let stacked = row > width;
+        let (layout, min_w) = if stacked { (Layout::top_down(Align::Min), width) } else { (Layout::right_to_left(Align::Center), BUTTON_MIN_W) };
+        ui.with_layout(layout, |ui| {
             ui.spacing_mut().item_spacing.x = space::SM;
             let c = spec.confirm;
-            let confirm = ui.add_enabled_ui(ok, |ui| button_sized(ui, c.kind, c.icon, c.label, BUTTON_MIN_W)).inner;
+            let confirm = ui.add_enabled_ui(ok, |ui| button_sized(ui, c.kind, c.icon, c.label, min_w)).inner;
             if confirm.clicked() {
                 result = DialogResult::Confirm;
             }
             if let Some(cancel) = spec.cancel {
-                if button_sized(ui, ButtonKind::Secondary, None, cancel, BUTTON_MIN_W).clicked() {
+                if button_sized(ui, ButtonKind::Secondary, None, cancel, min_w).clicked() {
                     result = DialogResult::Cancel;
                 }
             }
             if let Some(e) = spec.extra {
-                if button_sized(ui, e.kind, e.icon, e.label, 0.0).clicked() {
+                if button_sized(ui, e.kind, e.icon, e.label, if stacked { width } else { 0.0 }).clicked() {
                     result = DialogResult::Extra;
                 }
             }
@@ -123,6 +128,12 @@ pub fn dialog(ctx: &Context, spec: &DialogSpec<'_>, body: impl FnOnce(&mut Ui, b
         }
     }
     result
+}
+
+/// Width a dialog button with this label needs (measured in bold, the wider font).
+fn button_width(ui: &Ui, icon: Option<Icon>, label: &str) -> f32 {
+    let font = theme::bold_font(ui.ctx(), theme::size::BODY);
+    ui.painter().layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER).size().x + 28.0 + if icon.is_some() { 22.0 } else { 0.0 }
 }
 
 /// Body text (muted, wrapping). It may embed a playlist / track name, so the font follows
