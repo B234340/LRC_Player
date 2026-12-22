@@ -960,7 +960,8 @@ mod tests {
             let mut centres: Vec<f64> = nodes.iter().filter_map(|(_, n)| n.bounds()).filter(|b| (20.0..=30.0).contains(&(b.y1 - b.y0)) && b.x1 - b.x0 < 200.0).map(|b| (b.y0 + b.y1) / 2.0).collect();
             assert!(centres.len() >= 5, "type, three fields, delete: {centres:?}");
             centres.sort_by(f64::total_cmp);
-            centres.dedup_by(|a, b| (*a - *b).abs() <= 0.51);
+            // (compared with the first of each run, so that small steps add up)
+            centres.dedup_by(|b, first| *b - *first <= 0.51);
             assert_eq!(centres.len(), rows, "{centres:?}");
         }
     }

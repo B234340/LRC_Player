@@ -261,7 +261,7 @@ fn the_timing_editor_gets_its_room() {
 
     t.act(UiAction::LyricEditor(LyricEditorAction::Open));
     assert!(t.app.ui.lyric_editor.is_some());
-    assert_eq!(t.layout_at(min_w).0, false, "the waiting panel takes no room");
+    assert!(!t.layout_at(min_w).0, "the waiting panel takes no room");
     assert_eq!(t.app.shown_right_panel(), None);
     assert_eq!(t.layout_at(1000.0), (true, false));
     assert_eq!(t.app.shown_right_panel(), Some(RightPanel::Lyrics), "room beside the editor");
