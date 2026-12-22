@@ -612,6 +612,7 @@ impl GuiApp {
         if paths.is_empty() {
             return;
         }
+        self.build_play_order();
         let (at, count) = (self.queue.len(), paths.len());
         self.queue.extend(paths);
         self.navigator.inserted(at, count, self.current_queue_index, false);

@@ -108,15 +108,23 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
     }
 
     // ---- up next ----
-    let first = app.current_queue_index.map(|c| c + 1).unwrap_or(0).min(app.queue.len());
+    let first = app.current_queue_row().map(|c| c + 1).unwrap_or(0).min(app.queue.len());
     let upcoming = app.queue.len() - first;
     let pal = theme::palette(ui);
     ui.horizontal(|ui| {
         ui.label(theme::title(ui, tr.t("queue.up_next")).color(pal.text));
-        ui.label(theme::caption(ui, format!("{} {}", format_count(upcoming), tr.t("table.tracks_count"))));
+        let mut caption = format!("{} {}", format_count(upcoming), tr.t("table.tracks_count"));
+        if app.shuffle() {
+            caption = format!("{caption} · {}", tr.t("queue.shuffled"));
+        }
+        ui.label(theme::caption(ui, caption));
     });
     ui.add_space(4.0);
-    if upcoming == 0 {
+    let note = app.repeat_note(&tr);
+    if let Some(note) = &note {
+        ui.add(egui::Label::new(theme::caption(ui, note.as_str())).truncate());
+        ui.add_space(4.0);
+    } else if upcoming == 0 {
         ui.label(theme::muted(ui, tr.t("queue.nothing_next")));
         ui.add_space(4.0);
     }
@@ -127,8 +135,11 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
     let props = QueueProps {
         len: rows.rows.len(),
         item: &item,
+        order: app.navigator.order(),
+        shuffle: app.shuffle(),
+        repeat_note: note.as_deref(),
         total_duration_ms: rows.total_duration_ms,
-        current: app.current_queue_index,
+        current: app.current_queue_row(),
         playing: app.is_playing(),
         tr,
     };

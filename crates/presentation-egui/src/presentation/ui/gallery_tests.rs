@@ -351,7 +351,7 @@ fn mock_shell(ui: &mut Ui, s: &mut ShellState, page: MockPage, right: Option<Rig
                         .collect();
                     let item = |i: usize| items[i];
                     let total_duration_ms = items.iter().filter_map(|i| i.duration_ms).sum();
-                    queue_panel(ui, &QueueProps { len: items.len(), item: &item, total_duration_ms, current: Some(2), playing: true, tr });
+                    queue_panel(ui, &QueueProps { len: items.len(), item: &item, order: &[], shuffle: false, repeat_note: None, total_duration_ms, current: Some(2), playing: true, tr });
                 }
                 RightPanel::Lyrics => {
                     let lines = mock_lyrics();

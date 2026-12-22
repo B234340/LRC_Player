@@ -9,15 +9,15 @@ use crate::presentation::ui::shell::{PanelPlace, MIN_WINDOW_SIZE};
 use crate::presentation::ui::views::lyric_editor::LyricEditorAction;
 use crate::presentation::ui::{Page, RightPanel, UiAction};
 
-struct T {
-    _dir: tempfile::TempDir,
-    ctx: egui::Context,
-    app: GuiApp,
+pub(super) struct T {
+    pub(super) _dir: tempfile::TempDir,
+    pub(super) ctx: egui::Context,
+    pub(super) app: GuiApp,
     size: egui::Vec2,
 }
 
 impl T {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self::with_state(StateDto::default())
     }
 
@@ -32,7 +32,7 @@ impl T {
     }
 
     /// One frame with these events.
-    fn frame(&mut self, events: Vec<Event>) {
+    pub(super) fn frame(&mut self, events: Vec<Event>) {
         let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size));
         let mut frame = eframe::Frame::_new_kittest();
         let app = &mut self.app;
@@ -46,7 +46,7 @@ impl T {
         self.frame([true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }).to_vec());
     }
 
-    fn mouse(&mut self, pos: egui::Pos2, button: PointerButton) {
+    pub(super) fn mouse(&mut self, pos: egui::Pos2, button: PointerButton) {
         let press = |pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
         self.frame(vec![Event::PointerMoved(pos)]);
         self.frame(vec![press(true)]);

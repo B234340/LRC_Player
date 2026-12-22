@@ -1,5 +1,8 @@
 //! Queue editing used by the queue panel, track context menus and drag & drop.
 //!
+//! While shuffling, the views show the shuffled play order, and what is done to a row there
+//! (move, insert) happens in that order.
+//!
 //! Every edit keeps `current_queue_index` pointing at the playing entry and tells the
 //! engine the (possibly changed) gapless successor.
 
@@ -58,6 +61,7 @@ impl GuiApp {
             return;
         }
         let count = paths.len();
+        self.build_play_order();
         let at = self.current_queue_index.map(|i| i + 1).unwrap_or(0).min(self.queue.len());
         self.queue.splice(at..at, paths);
         if let Some(cur) = self.current_queue_index {
@@ -81,32 +85,54 @@ impl GuiApp {
         self.enqueue(paths);
         let tr = self.tr();
         let msg = match single {
+            Some(title) if self.shuffle() => tr.f("toast.enqueued_shuffled_one", &[&title]),
             Some(title) => tr.f("toast.enqueued_one", &[&title]),
+            // (they come at a random point)
+            None if self.shuffle() => tr.f("toast.enqueued_shuffled", &[&count]),
             None => tr.f("toast.enqueued_many", &[&count]),
         };
         self.toast_with_action(ToastKind::Success, msg, tr.t("toast.show_queue"), UiAction::Navigate(Page::Queue));
     }
 
-    /// Inserts `paths` before queue index `at` (drag & drop onto the queue).
+    /// The shuffled order must exist before an edit can keep it.
+    pub(crate) fn build_play_order(&mut self) {
+        self.navigator.build_order(self.current_queue_index, self.queue.len());
+    }
+
+    /// Inserts `paths` before position `at` of the shown order (drag & drop onto the queue).
     pub(crate) fn queue_insert(&mut self, paths: Vec<String>, at: usize) {
         let paths: Vec<String> = paths.into_iter().filter(|p| !p.trim().is_empty()).collect();
         if paths.is_empty() {
             return;
         }
         let count = paths.len();
-        let at = at.min(self.queue.len());
+        self.build_play_order();
+        let row = at.min(self.queue.len());
+        // While shuffling: in the queue behind the same track as in the shown order.
+        let at = match self.navigator.order() {
+            order if row < order.len() => row.checked_sub(1).map_or(0, |before| order[before] + 1),
+            _ => row,
+        };
         self.queue.splice(at..at, paths);
         if let Some(cur) = self.current_queue_index {
             if cur >= at {
                 self.current_queue_index = Some(cur + count);
             }
         }
-        self.navigator.inserted(at, count, self.current_queue_index, false);
+        self.navigator.inserted_in_order(at, count, row);
         self.on_queue_changed();
     }
 
+    /// Moves a row of the shown order. While shuffling only the play order changes: the queue
+    /// keeps its own for when shuffle is switched off.
     pub(crate) fn queue_reorder(&mut self, from: usize, to: usize) {
         if from >= self.queue.len() {
+            return;
+        }
+        if self.shuffle() {
+            self.build_play_order();
+            self.navigator.move_in_order(from, to);
+            self.on_queue_changed();
             return;
         }
         crate::presentation::ui::views::apply_reorder(&mut self.queue, from, to);
@@ -120,6 +146,11 @@ impl GuiApp {
             return;
         }
         let was_current = self.current_queue_index == Some(index);
+        self.build_play_order();
+        // The row that moves up; at the end the one before.
+        let order = self.navigator.order();
+        let row = order.iter().position(|&i| i == index);
+        let shuffled_next = row.and_then(|row| order.get(row + 1).or_else(|| order.get(row.checked_sub(1)?)).copied());
         self.queue.remove(index);
         self.navigator.removed(index);
         if was_current {
@@ -127,7 +158,10 @@ impl GuiApp {
                 self.current_queue_index = None;
                 self.clear_current_track();
             } else {
-                let next = index.min(self.queue.len() - 1);
+                let next = match shuffled_next {
+                    Some(next) => next - usize::from(next > index),
+                    None => index.min(self.queue.len() - 1),
+                };
                 match self.playback_state {
                     PlaybackState::Playing | PlaybackState::Buffering | PlaybackState::Seeking => {
                         self.start_queue_index(next, true)

@@ -85,8 +85,10 @@ impl GuiApp {
     }
 
     /// Every queue edit bumps [`GuiApp::queue_revision`], so checking for changes is O(1)
-    /// instead of comparing every path every frame.
+    /// instead of comparing every path every frame. Also makes sure that the shuffled order the
+    /// rows are shown in exists.
     pub(crate) fn refresh_queue_rows(&mut self) {
+        self.navigator.build_order(self.current_queue_index, self.queue.len());
         let cache = &self.queue_rows;
         let library_revision = (self.library.revision, self.library.extra_revision);
         if cache.queue_revision == self.queue_revision
@@ -305,26 +307,50 @@ impl GuiApp {
     fn queue_panel_ui(&mut self, ui: &mut egui::Ui, tr: Tr) -> Vec<UiAction> {
         let arts = self.queue_arts();
         let item = |i: usize| queue_item(&self.queue_rows.rows[i], arts.get(&i).copied());
+        let note = self.repeat_note(&tr);
         let props = QueueProps {
             len: self.queue_rows.rows.len(),
             item: &item,
+            order: self.navigator.order(),
+            shuffle: self.shuffle(),
+            repeat_note: note.as_deref(),
             total_duration_ms: self.queue_rows.total_duration_ms,
-            current: self.current_queue_index,
+            current: self.current_queue_row(),
             playing: self.is_playing(),
             tr,
         };
         queue_panel(ui, &props)
     }
 
+    /// Row of the playing entry in the shown order.
+    pub(crate) fn current_queue_row(&self) -> Option<usize> {
+        let current = self.current_queue_index?;
+        Some(self.navigator.order().iter().position(|&i| i == current).unwrap_or(current))
+    }
+
+    /// What repeat does to the shown order.
+    pub(crate) fn repeat_note(&self, tr: &Tr) -> Option<String> {
+        self.current_queue_index?;
+        match self.repeat() {
+            DtoRepeat::Off => None,
+            DtoRepeat::One => Some(tr.t("queue.repeats_track").to_owned()),
+            DtoRepeat::All => {
+                let first = self.navigator.order().first().copied().unwrap_or(0);
+                self.queue_rows.rows.get(first).map(|r| tr.f("queue.repeats_all", &[&r.title]))
+            }
+        }
+    }
+
     /// Thumbnails for the queue rows, only the first ones and those around the current entry
     /// (the loader keeps a bounded backlog); call [`Self::refresh_queue_rows`] first.
     pub(crate) fn queue_arts(&mut self) -> QueueArts {
         let len = self.queue_rows.rows.len();
-        let cur = self.current_queue_index.unwrap_or(0);
+        let cur = self.current_queue_row().unwrap_or(0);
         let near = cur.saturating_sub(10)..(cur + 60).min(len);
         let mut arts = QueueArts::new();
         let online_dir = self.online_art_dir();
-        for i in (0..30.min(len)).chain(near) {
+        for row in (0..30.min(len)).chain(near) {
+            let i = self.navigator.order().get(row).copied().unwrap_or(row);
             if arts.contains_key(&i) {
                 continue;
             }

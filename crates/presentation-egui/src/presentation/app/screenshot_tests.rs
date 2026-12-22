@@ -1603,3 +1603,4 @@ mod sound_tools;
 mod diagnostics;
 mod playlist_files;
 mod ux_shell;
+mod undo_and_queue;

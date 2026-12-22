@@ -29,18 +29,38 @@ pub struct QueueItem<'a> {
 pub struct QueueProps<'a> {
     /// Number of entries.
     pub len: usize,
-    /// Entry `i` (`i < len`). Only visible rows are asked for, so a long queue costs nothing
-    /// per frame beyond what is on screen.
+    /// Queue entry `i` (`i < len`). Only visible rows are asked for, so a long queue costs
+    /// nothing per frame beyond what is on screen.
     pub item: &'a dyn Fn(usize) -> QueueItem<'a>,
+    /// The order the rows are shown and played in while shuffling (queue indices, one per
+    /// entry); empty for the queue's own order.
+    pub order: &'a [usize],
+    pub shuffle: bool,
+    /// What repeat does at the end of the track or the queue.
+    pub repeat_note: Option<&'a str>,
     /// Sum of the known durations (ms), computed when the queue changes.
     pub total_duration_ms: u64,
+    /// Row (position in the shown order) of the playing entry.
     pub current: Option<usize>,
     pub playing: bool,
     pub tr: Tr,
 }
 
+impl QueueProps<'_> {
+    /// Queue index of the entry shown in `row`.
+    fn index(&self, row: usize) -> usize {
+        self.order.get(row).copied().unwrap_or(row)
+    }
+
+    /// Row of queue entry `index`.
+    fn row(&self, index: usize) -> usize {
+        self.order.iter().position(|&i| i == index).unwrap_or(index)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct QueueDrag {
+    /// Queue index.
     from: usize,
 }
 
@@ -58,7 +78,10 @@ pub fn queue_panel(ui: &mut Ui, props: &QueueProps<'_>) -> Vec<UiAction> {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             ui.label(theme::title(ui, tr.t("queue.title")).color(pal.text));
-            let sub = format!("{} {} · {}", format_count(props.len), tr.t("table.tracks_count"), format_total(props.total_duration_ms));
+            let mut sub = format!("{} {} · {}", format_count(props.len), tr.t("table.tracks_count"), format_total(props.total_duration_ms));
+            if props.shuffle {
+                sub = format!("{sub} · {}", tr.t("queue.shuffled"));
+            }
             ui.label(theme::caption(ui, sub));
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -78,6 +101,10 @@ pub fn queue_panel(ui: &mut Ui, props: &QueueProps<'_>) -> Vec<UiAction> {
     if props.len == 0 {
         actions.extend(queue_empty(ui, id, tr));
         return actions;
+    }
+    if let Some(note) = props.repeat_note {
+        ui.add(egui::Label::new(theme::caption(ui, note)).truncate());
+        ui.add_space(4.0);
     }
 
     actions.extend(queue_rows(ui, id, props, 0));
@@ -116,9 +143,9 @@ fn insertion_line(ui: &Ui, rect: Rect, y: f32, color: Color32) {
     ui.painter().circle_filled(pos2(rect.left() + 6.0, y), 3.0, color);
 }
 
-/// Rows of the queue from index `first` on (the queue page lists only "up next"):
-/// double-click plays, hover shows remove, drag reorders, and tracks dragged from any
-/// track table can be dropped between rows (`QueueInsert`) or below the list (append).
+/// Rows of the queue from row `first` on (the queue page lists only "up next"), in the order
+/// they are played: double-click plays, hover shows remove, drag reorders, and tracks dragged
+/// from any track table can be dropped between rows (`QueueInsert`) or below the list (append).
 pub fn queue_rows(ui: &mut Ui, id: Id, props: &QueueProps<'_>, first: usize) -> Vec<UiAction> {
     let pal = theme::palette(ui);
     let tr = props.tr;
@@ -133,14 +160,15 @@ pub fn queue_rows(ui: &mut Ui, id: Id, props: &QueueProps<'_>, first: usize) -> 
         .show_rows(ui, ROW_H, count, |ui, range| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             for row in range {
-                let i = first + row;
+                let row = first + row;
+                let i = props.index(row);
                 let item = (props.item)(i);
                 // Fixed-size row with a stable id; everything hover-dependent below only
                 // changes what is painted, never the layout.
                 let (rect, _) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::hover());
-                let resp = ui.interact(rect, id.with(("row", i)), Sense::click_and_drag());
-                let is_cur = props.current == Some(i);
-                let played = props.current.is_some_and(|c| i < c);
+                let resp = ui.interact(rect, id.with(("row", row)), Sense::click_and_drag());
+                let is_cur = props.current == Some(row);
+                let played = props.current.is_some_and(|c| row < c);
                 // Geometric hover: the remove button on top of the row must not un-hover it.
                 let hovered = resp.dragged() || (ui.rect_contains_pointer(rect) && !egui::DragAndDrop::has_any_payload(ui.ctx()));
                 let painter = ui.painter();
@@ -181,7 +209,7 @@ pub fn queue_rows(ui: &mut Ui, id: Id, props: &QueueProps<'_>, first: usize) -> 
                 if hovered {
                     let r = slots.remove;
                     let rm = ui
-                        .interact(r, id.with(("remove", i)), Sense::click())
+                        .interact(r, id.with(("remove", row)), Sense::click())
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(tr.t("queue.remove"));
                     if rm.hovered() {
@@ -213,13 +241,13 @@ pub fn queue_rows(ui: &mut Ui, id: Id, props: &QueueProps<'_>, first: usize) -> 
                     }
                 }
                 if let Some(p) = resp.dnd_release_payload::<QueueDrag>() {
-                    drop = Some((p.from, i + usize::from(below)));
+                    drop = Some((props.row(p.from), row + usize::from(below)));
                 }
                 if resp.dnd_hover_payload::<TrackDragPayload>().is_some() {
                     insertion_line(ui, rect, y, pal.accent);
                 }
                 if let Some(p) = resp.dnd_release_payload::<TrackDragPayload>() {
-                    insert = Some((p.paths.clone(), i + usize::from(below)));
+                    insert = Some((p.paths.clone(), row + usize::from(below)));
                 }
             }
         });
@@ -354,7 +382,7 @@ mod tests {
                 .map(|t| QueueItem { title: t, artist: "A", duration_ms: Some(200_000), artwork: None, seed: t })
                 .collect();
             let item = |i: usize| items[i];
-            let props = QueueProps { len: items.len(), item: &item, total_duration_ms: 600_000, current: Some(0), playing: true, tr: Tr::JA };
+            let props = QueueProps { len: items.len(), item: &item, order: &[], shuffle: false, repeat_note: None, total_duration_ms: 600_000, current: Some(0), playing: true, tr: Tr::JA };
             let _ = queue_panel(ui, &props);
         });
         h.run_steps(3);

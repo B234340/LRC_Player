@@ -296,12 +296,15 @@ pub enum UiAction {
     ExportPlaylist(String),
 
     // ----- queue -----
+    /// (queue index, like `QueueRemove`)
     QueuePlayIndex(usize),
+    /// Move a row: `from` and `to` (insertion index before the removal) are positions in the
+    /// shown order, which is the shuffled one while shuffling.
     QueueReorder { from: usize, to: usize },
     QueueRemove(usize),
     QueueClear,
     QueueSaveAsPlaylist,
-    /// Insert tracks into the queue before index `at` (drag & drop onto the queue).
+    /// Insert tracks before position `at` of the shown order (drag & drop onto the queue).
     QueueInsert { paths: Vec<PathBuf>, at: usize },
 
     // ----- lyrics -----

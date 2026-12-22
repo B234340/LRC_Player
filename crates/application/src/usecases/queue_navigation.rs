@@ -7,9 +7,12 @@
 //!   in shuffle goes back to the track actually played before, and every track plays once
 //!   per cycle. The order is regenerated (current track first) when shuffle is switched on
 //!   or the queue length changes; [`QueueNavigator::invalidate`] forces it. Ordinary queue
-//!   edits ([`QueueNavigator::inserted`], [`removed`](QueueNavigator::removed),
-//!   [`remap`](QueueNavigator::remap)) adjust the order instead, so what was already played
-//!   stays where it is and the rest of the cycle is not reshuffled.
+//!   edits ([`QueueNavigator::inserted`], [`inserted_in_order`](QueueNavigator::inserted_in_order),
+//!   [`removed`](QueueNavigator::removed), [`remap`](QueueNavigator::remap)) adjust the order
+//!   instead, so what was already played stays where it is and the rest of the cycle is not
+//!   reshuffled.
+//! * The queue views show this order ([`QueueNavigator::build_order`], [`QueueNavigator::order`]);
+//!   dragging a row there changes only the order ([`QueueNavigator::move_in_order`]).
 //! * `RepeatMode::One` only affects automatic advance (track end); Next/Previous still move
 //!   (wrapping like `RepeatMode::All`).
 //! * At the end of a shuffled cycle with `RepeatMode::All` the same order is replayed, which
@@ -100,13 +103,8 @@ impl QueueNavigator {
     /// after the insertion). With `next_up` they play right after the current track, in
     /// order; otherwise each lands at a random spot in the part of the cycle still to come.
     pub fn inserted(&mut self, at: usize, count: usize, current: Option<usize>, next_up: bool) {
-        if self.order.is_empty() {
-            return; // not built yet: it is built on demand
-        }
-        for i in &mut self.order {
-            if *i >= at {
-                *i += count;
-            }
+        if !self.make_room(at, count) {
+            return;
         }
         let after = current
             .and_then(|c| self.order.iter().position(|&i| i == c))
@@ -114,6 +112,36 @@ impl QueueNavigator {
         for (k, new) in (at..at + count).enumerate() {
             let pos = if next_up { after + k } else { self.rng.gen_range(after..=self.order.len()) };
             self.order.insert(pos.min(self.order.len()), new);
+        }
+    }
+
+    /// `count` entries were inserted at queue index `at`; they play together from position `pos`
+    /// of the order on.
+    pub fn inserted_in_order(&mut self, at: usize, count: usize, pos: usize) {
+        if self.make_room(at, count) {
+            let pos = pos.min(self.order.len());
+            self.order.splice(pos..pos, at..at + count);
+        }
+    }
+
+    /// Shifts the indices behind `count` new queue entries at `at`. False while the order is not
+    /// built yet (it is built on demand, with the new entries).
+    fn make_room(&mut self, at: usize, count: usize) -> bool {
+        for i in &mut self.order {
+            if *i >= at {
+                *i += count;
+            }
+        }
+        !self.order.is_empty()
+    }
+
+    /// Moves the entry at position `from` of the order to the insertion position `to` (counted
+    /// before the removal). The queue itself stays as it is.
+    pub fn move_in_order(&mut self, from: usize, to: usize) {
+        if from < self.order.len() {
+            let entry = self.order.remove(from);
+            let to = if to > from { to - 1 } else { to };
+            self.order.insert(to.min(self.order.len()), entry);
         }
     }
 
@@ -132,6 +160,24 @@ impl QueueNavigator {
         for i in &mut self.order {
             *i = map(*i);
         }
+    }
+
+    /// Builds the order now if shuffling needs one, so that [`Self::order`] is what will be
+    /// played. Cheap when it is there.
+    pub fn build_order(&mut self, current: Option<usize>, len: usize) {
+        let current = current.filter(|&c| c < len);
+        if self.shuffle && (self.order.len() != len || current.is_some_and(|c| !self.order.contains(&c))) {
+            self.regenerate(current, len);
+        }
+    }
+
+    /// Puts back an order taken from [`Self::order`] for a queue of `len` entries. One that does
+    /// not belong to such a queue is dropped (a new one is built on demand), and so is any order
+    /// while not shuffling.
+    pub fn restore_order(&mut self, order: Vec<usize>, len: usize) {
+        let mut seen = vec![false; len];
+        let whole = order.len() == len && order.iter().all(|&i| i < len && !std::mem::replace(&mut seen[i], true));
+        self.order = if self.shuffle && whole { order } else { Vec::new() };
     }
 
     /// Current shuffled play order (empty when not shuffling or not built yet).
@@ -389,6 +435,40 @@ mod tests {
         nav.remap(|i| match i { 0 => 1, 1 => 0, other => other });
         assert!(is_permutation(nav.order(), 5));
         assert_eq!(nav.order().len(), before.len());
+    }
+
+    #[test]
+    fn the_order_can_be_edited_by_position() {
+        let mut nav = QueueNavigator::with_seed(true, RepeatMode::Off, 4);
+        nav.build_order(Some(2), 6);
+        let before = nav.order().to_vec();
+        nav.build_order(Some(before[3]), 6);
+        assert_eq!(nav.order(), before, "a finished order is kept");
+
+        nav.move_in_order(5, 1);
+        assert_eq!(nav.order()[..3], [before[0], before[5], before[1]]);
+        nav.move_in_order(1, 6);
+        assert_eq!(nav.order(), before);
+
+        // Queue entries 3 and 4 are new and play second and third.
+        nav.inserted_in_order(3, 2, 1);
+        assert!(is_permutation(nav.order(), 8));
+        assert_eq!(nav.order()[1..3], [3, 4]);
+        assert_eq!(nav.next_auto(Some(nav.order()[0]), 8), Some(3));
+    }
+
+    #[test]
+    fn only_a_fitting_order_is_restored() {
+        let mut nav = QueueNavigator::with_seed(true, RepeatMode::Off, 4);
+        nav.restore_order(vec![2, 0, 1], 3);
+        assert_eq!(nav.order(), [2, 0, 1]);
+        for wrong in [vec![0, 1], vec![0, 1, 1], vec![0, 1, 3]] {
+            nav.restore_order(wrong, 3);
+            assert!(nav.order().is_empty());
+        }
+        nav.set_shuffle(false, Some(0), 3);
+        nav.restore_order(vec![2, 0, 1], 3);
+        assert_eq!(nav.next_auto(Some(0), 3), Some(1), "not shuffling: the queue's own order");
     }
 
     #[test]

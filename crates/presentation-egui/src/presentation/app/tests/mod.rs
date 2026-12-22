@@ -1,5 +1,6 @@
 //! Unit tests for GUI-side logic that does not need a window.
 
+mod queue_order;
 mod shell_input;
 
 use crate::presentation::app::playback::{eq_from_dto, eq_to_dto, map_engine_state};
