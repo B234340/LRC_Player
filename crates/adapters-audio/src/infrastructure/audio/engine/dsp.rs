@@ -413,13 +413,14 @@ pub(crate) fn hard_limit(x: f32) -> f32 {
 // ----- filter chain ---------------------------------------------------------------------------
 
 /// Everything the renderer's filter section needs (computed off the realtime thread):
-/// graphic EQ -> parametric EQ -> crossfeed, then the auto-headroom gain.
+/// graphic EQ -> parametric EQ -> crossfeed, then the auto-headroom (and trim) gain.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ChainCoeffs {
     pub(crate) eq: EqCoeffs,
     pub(crate) peq: PeqCoeffs,
     pub(crate) xfeed: CrossfeedCoeffs,
-    /// Linear auto-headroom gain (<= 1; exactly 1.0 when off or not needed).
+    /// Linear auto-headroom gain times the comparison trim (<= 1; exactly 1.0 when neither
+    /// is needed).
     pub(crate) headroom: f32,
 }
 
@@ -607,24 +608,43 @@ pub(crate) fn auto_headroom_db_from(
     peq: &ParametricEq,
     sample_rate: u32,
 ) -> f32 {
+    auto_headroom_from_peak_db(peak_response_db_from(eqc, peqc, peq, sample_rate))
+}
+
+/// The auto headroom (dB, <= 0) for EQs whose [`peak_response_db`] is `peak_db`.
+pub(crate) fn auto_headroom_from_peak_db(peak_db: f32) -> f32 {
+    if peak_db > 0.005 {
+        -peak_db
+    } else {
+        0.0
+    }
+}
+
+/// Largest gain (dB) of both EQs including their preamps, at any frequency on either side.
+pub(crate) fn peak_response_db(eq: &EqSettings, peq: &ParametricEq, sample_rate: u32) -> f32 {
+    let eqc = EqCoeffs::from_settings(eq, sample_rate);
+    let peqc = PeqCoeffs::from_settings(peq, sample_rate);
+    peak_response_db_from(&eqc, &peqc, peq, sample_rate)
+}
+
+fn peak_response_db_from(
+    eqc: &EqCoeffs,
+    peqc: &PeqCoeffs,
+    peq: &ParametricEq,
+    sample_rate: u32,
+) -> f32 {
     if !eqc.active && !peqc.active {
         return 0.0;
     }
     let pre = |active: bool, lin: f32| if active { 20.0 * lin.log10() } else { 0.0 };
-    let need = peq
-        .sides()
+    peq.sides()
         .iter()
         .map(|&side| {
             max_boost_db_from(eqc, peqc, peq, side, sample_rate)
                 + pre(eqc.active, eqc.preamp)
                 + pre(peqc.active, peqc.side(side).preamp)
         })
-        .fold(f32::MIN, f32::max);
-    if need > 0.005 {
-        -need
-    } else {
-        0.0
-    }
+        .fold(f32::MIN, f32::max)
 }
 
 // ----- response preview (UI) ----------------------------------------------------------------

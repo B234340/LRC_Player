@@ -32,6 +32,7 @@ mod device_watch;
 mod dither;
 mod dsp;
 mod engine_thread;
+mod eq_loudness;
 pub mod loudness;
 mod normalization;
 mod output;
@@ -74,6 +75,7 @@ pub use dsp::{
     auto_headroom_preview_db, combined_response_db, EqSettings, EQ_BANDS, EQ_FREQUENCIES_HZ,
     EQ_MAX_GAIN_DB,
 };
+pub use eq_loudness::{eq_loudness, match_eq_loudness, EqLoudness};
 pub use normalization::{GainSource, LoudnessHint, Normalization, NormalizationMode};
 pub use peq::{
     parse_apo, parse_autoeq, write_apo, ApoImport, FilterKind, ParametricEq, PeqChannel,
@@ -422,6 +424,20 @@ impl AudioEngine {
     /// main set (see [`ParametricEq`]).
     pub fn set_parametric_eq(&self, eq: ParametricEq) {
         self.send(Command::SetParametricEq(eq));
+    }
+
+    /// Sets the graphic EQ, the parametric EQ and a trim in one step: the output goes from the
+    /// old chain to the new one in a single ~20 ms crossfade, with the matching auto headroom
+    /// and never through a mix of the two settings.
+    ///
+    /// `trim_db` (<= 0, anything else counts as 0) is a plain extra gain for loudness-matched
+    /// comparisons (see [`match_eq_loudness`]); it is part of [`SignalPath::headroom_db`]. It
+    /// stays until the next call ([`Self::set_eq`] and [`Self::set_parametric_eq`] do not
+    /// change it), so end a comparison with a trim of 0.
+    pub fn set_eq_chain(&self, eq: EqSettings, peq: ParametricEq, trim_db: f32) {
+        // A trim too small to change the gain is none (like the preamps).
+        let trim_db = if trim_db < -1.0e-3 && trim_db.is_finite() { trim_db } else { 0.0 };
+        self.send(Command::SetEqChain(eq, peq, trim_db));
     }
 
     /// Headphone crossfeed (stereo output only; bypassed otherwise).

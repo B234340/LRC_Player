@@ -45,6 +45,8 @@ pub(crate) enum Command {
     SetNormalization(Normalization),
     SetLoudnessHint(PathBuf, Option<LoudnessHint>),
     SetParametricEq(ParametricEq),
+    /// Both EQs and the trim (dB) in one step.
+    SetEqChain(EqSettings, ParametricEq, f32),
     SetCrossfeed(Crossfeed),
     SetAutoHeadroom(bool),
     SetDevice(Option<String>),
@@ -208,7 +210,9 @@ pub(crate) struct EngineThread {
     peq: ParametricEq,
     xfeed: Crossfeed,
     auto_headroom: bool,
-    /// Auto-headroom gain currently applied (dB, <= 0).
+    /// Trim of `AudioEngine::set_eq_chain` (dB, <= 0; 0 = none).
+    trim_db: f32,
+    /// Auto headroom plus trim currently applied (dB, <= 0).
     headroom_db: f32,
     /// DSP state for the snapshot, refreshed whenever DSP commands are built.
     dsp_info: DspInfo,
@@ -322,10 +326,9 @@ const MAX_HINTS: usize = 4096;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DspPart {
     All,
-    Eq,
-    Filters,
+    /// The EQs, auto headroom or trim: always sent together.
+    Eqs,
     Crossfeed,
-    Headroom,
 }
 
 impl EngineThread {
@@ -360,6 +363,7 @@ impl EngineThread {
             peq: ParametricEq::default(),
             xfeed: Crossfeed::default(),
             auto_headroom: true,
+            trim_db: 0.0,
             headroom_db: 0.0,
             dsp_info: DspInfo::default(),
             state: EngineState::Stopped,
@@ -441,15 +445,10 @@ impl EngineThread {
                     continue;
                 }
                 // DSP setting updates (e.g. a dragged slider) commute with everything else:
-                // only the last one of each kind in a batch is applied.
-                if let Some(k) = dsp_setting_kind(&batch[i]) {
-                    if batch[i + 1..]
-                        .iter()
-                        .any(|c| dsp_setting_kind(c) == Some(k))
-                    {
-                        i += 1;
-                        continue;
-                    }
+                // one that a later one in the batch overwrites is not applied.
+                if batch[i + 1..].iter().any(|c| supersedes(c, &batch[i])) {
+                    i += 1;
+                    continue;
                 }
                 let cmd = std::mem::replace(&mut batch[i], Command::Play);
                 if !self.handle(cmd) {
@@ -595,13 +594,19 @@ impl EngineThread {
             Command::Seek(ms) => self.seek(ms.min(MAX_POSITION_MS)),
             Command::SetEq(eq) => {
                 self.eq = eq;
-                self.send_dsp(DspPart::Eq);
+                self.send_dsp(DspPart::Eqs);
             }
             Command::SetNormalization(n) => self.set_normalization(n),
             Command::SetLoudnessHint(path, hint) => self.set_loudness_hint(path, hint),
             Command::SetParametricEq(eq) => {
                 self.peq = eq;
-                self.send_dsp(DspPart::Filters);
+                self.send_dsp(DspPart::Eqs);
+            }
+            Command::SetEqChain(eq, peq, trim_db) => {
+                self.eq = eq;
+                self.peq = peq;
+                self.trim_db = trim_db;
+                self.send_dsp(DspPart::Eqs);
             }
             Command::SetCrossfeed(c) => {
                 self.xfeed = c;
@@ -609,7 +614,7 @@ impl EngineThread {
             }
             Command::SetAutoHeadroom(on) => {
                 self.auto_headroom = on;
-                self.send_dsp(DspPart::Headroom);
+                self.send_dsp(DspPart::Eqs);
             }
             Command::SetDevice(name) => {
                 self.device_pref = name;
@@ -2059,28 +2064,23 @@ impl EngineThread {
         let eqc = EqCoeffs::from_settings(&self.eq, rate);
         let peqc = PeqCoeffs::from_settings(&self.peq, rate);
         let xfc = CrossfeedCoeffs::new(&self.xfeed, rate, channels);
-        let mut v = Vec::with_capacity(4);
-        if matches!(part, DspPart::All | DspPart::Eq) {
-            v.push(RtCommand::SetEq(eqc));
-        }
-        if matches!(part, DspPart::All | DspPart::Filters) {
-            v.push(RtCommand::SetPeq(peqc));
-        }
+        let mut v = Vec::with_capacity(2);
         if matches!(part, DspPart::All | DspPart::Crossfeed) {
             v.push(RtCommand::SetCrossfeed(xfc));
         }
         if part != DspPart::Crossfeed {
-            self.headroom_db = if self.auto_headroom {
+            let auto = if self.auto_headroom {
                 auto_headroom_db_from(&eqc, &peqc, &self.peq, rate)
             } else {
                 0.0
             };
-            let g = if self.headroom_db == 0.0 {
+            self.headroom_db = auto + self.trim_db;
+            let gain = if self.headroom_db == 0.0 {
                 1.0
             } else {
                 db_to_linear(self.headroom_db)
             };
-            v.push(RtCommand::SetHeadroom(g));
+            v.push(RtCommand::SetEqs { eq: eqc, peq: peqc, gain });
         }
         self.dsp_info = DspInfo {
             eq: eqc.active,
@@ -2625,7 +2625,6 @@ impl Drop for EngineThread {
     }
 }
 
-/// Coalescing key of DSP setting commands (only the last of each kind in a batch matters).
 /// Writes converted output to the ring: mixes in a previous track's tail (crossfade) and
 /// keeps the newest `keep` samples back for the next one.
 fn feed(dec: &mut Decoding, feeder: &mut Feeder, data: &mut [f32], keep: usize) {
@@ -2638,15 +2637,18 @@ fn feed(dec: &mut Decoding, feeder: &mut Feeder, data: &mut [f32], keep: usize) 
     dec.hold.feed(feeder, data, keep);
 }
 
-fn dsp_setting_kind(c: &Command) -> Option<u8> {
-    match c {
-        Command::SetEq(_) => Some(0),
-        Command::SetParametricEq(_) => Some(1),
-        Command::SetCrossfeed(_) => Some(2),
-        Command::SetAutoHeadroom(_) => Some(3),
-        Command::SetNormalization(_) => Some(4),
-        _ => None,
-    }
+/// Whether the DSP setting command `later` overwrites everything `earlier` sets.
+fn supersedes(later: &Command, earlier: &Command) -> bool {
+    use Command::*;
+    matches!(
+        (later, earlier),
+        (SetEq(_), SetEq(_))
+            | (SetParametricEq(_), SetParametricEq(_))
+            | (SetEqChain(..), SetEq(_) | SetParametricEq(_) | SetEqChain(..))
+            | (SetCrossfeed(_), SetCrossfeed(_))
+            | (SetAutoHeadroom(_), SetAutoHeadroom(_))
+            | (SetNormalization(_), SetNormalization(_))
+    )
 }
 
 /// Gain correction of a mono track on a multichannel output (see `track_gain`).

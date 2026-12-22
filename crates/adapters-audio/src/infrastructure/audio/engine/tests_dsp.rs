@@ -961,3 +961,247 @@ fn stress_transport_with_dsp_changes() {
         "only {audible} audible frames: test did not play much"
     );
 }
+
+fn one_peak(freq_hz: f32, gain_db: f32, q: f32) -> ParametricEq {
+    ParametricEq {
+        enabled: true,
+        filters: vec![PeqFilter { kind: FilterKind::Peak, freq_hz, gain_db, q }],
+        ..Default::default()
+    }
+}
+
+/// A switch with `set_eq_chain` never passes through a mix of the two settings. All chains here
+/// leave a 1 kHz tone at the same level (boost and its headroom, or cut and boost by both EQs),
+/// so any half-applied state would show as a level change of several dB.
+#[test]
+fn eq_chain_switches_in_one_step() {
+    let dir = TempDir::new("eq_chain");
+    let path = dir.file("sine1k.wav");
+    write_wav(&path, 48_000, 2, &cycles_sine_1k(48_000 * 12));
+    let engine = manual_engine(48_000, 2);
+    engine.load(path, 0, true);
+    let mut out = Vec::new();
+    for _ in 0..20 {
+        out.extend(render(&engine, 2, 480));
+    }
+    let mut cut = EqSettings { enabled: true, ..Default::default() };
+    cut.bands_db[5] = -12.0;
+    let chains = [
+        (EqSettings::default(), one_peak(1000.0, 12.0, 1.0), 0.0),
+        (cut, one_peak(1000.0, 12.0, 1.41), 0.0),
+        (EqSettings::default(), one_peak(1000.0, 24.0, 2.0), 0.0),
+        (EqSettings::default(), ParametricEq::default(), 0.0),
+    ];
+    out.clear();
+    for i in 0..200 {
+        let (eq, peq, trim) = chains[i % chains.len()].clone();
+        engine.set_eq_chain(eq, peq, trim);
+        // Not synchronised with the engine thread: the command may arrive in any callback.
+        for _ in 0..8 {
+            out.extend(render(&engine, 2, 240));
+        }
+    }
+    // Peak per 1 ms period of the tone.
+    for (i, period) in out.chunks(48 * 2).enumerate() {
+        let peak = period.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let db = 20.0 * (peak / 0.5).log10();
+        assert!(db.abs() < 1.5, "{i} ms: {db} dB");
+    }
+}
+
+/// 1 kHz sine, amplitude 0.5, at 48 kHz.
+fn cycles_sine_1k(frames: usize) -> Vec<i16> {
+    (0..frames)
+        .flat_map(|n| {
+            let v = q(0.5 * (2.0 * std::f64::consts::PI * (n % 48) as f64 / 48.0).sin());
+            [v, v]
+        })
+        .collect()
+}
+
+/// The trim is a plain gain on top of the auto headroom: shown in the signal path (never
+/// bit-perfect), kept by the separate setters and by a reopened output, and gone with 0.
+#[test]
+fn eq_chain_trim_is_a_gain_that_survives_reopening() {
+    let dir = TempDir::new("eq_trim");
+    let path = dir.file("sine1k.wav");
+    write_wav(&path, 48_000, 2, &cycles_sine_1k(48_000 * 20));
+    let engine = manual_engine(48_000, 2);
+    engine.load(path, 0, true);
+    let check = |level_db: f32, headroom_db: f32, what: &str| {
+        engine.sync();
+        let mut out = Vec::new();
+        for _ in 0..40 {
+            out.extend(render(&engine, 2, 480));
+        }
+        let level = 20.0 * (tail_peak(&out) / 0.5).log10();
+        assert!((level - level_db).abs() < 0.05, "{what}: level {level}");
+        let s = engine.snapshot().signal.unwrap();
+        assert!((s.headroom_db - headroom_db).abs() < 0.05, "{what}: {}", s.headroom_db);
+        assert_eq!(s.bit_perfect, level_db == 0.0 && headroom_db == 0.0, "{what}");
+    };
+    let (off, no_peq) = (EqSettings::default(), ParametricEq::default());
+    check(0.0, 0.0, "nothing");
+    engine.set_eq_chain(off, no_peq.clone(), -6.0);
+    check(-6.0, -6.0, "trim alone");
+    engine.set_output_device(None);
+    check(-6.0, -6.0, "trim after reopening");
+    engine.set_eq_chain(off, one_peak(1000.0, 8.0, 1.0), -3.0);
+    check(-3.0, -11.0, "boost with trim");
+    engine.set_output_device(None);
+    check(-3.0, -11.0, "boost with trim after reopening");
+    engine.set_auto_headroom(false);
+    check(5.0, -3.0, "without auto headroom");
+    engine.set_auto_headroom(true);
+    // The separate setters change their own part only.
+    engine.set_parametric_eq(one_peak(1000.0, -2.0, 1.0));
+    check(-5.0, -3.0, "PEQ replaced");
+    engine.set_eq(EqSettings { enabled: true, preamp_db: -1.0, ..Default::default() });
+    check(-6.0, -3.0, "graphic EQ replaced");
+    for invalid in [1.0, f32::NAN, f32::NEG_INFINITY, -1.0e-6] {
+        engine.set_eq_chain(off, no_peq.clone(), invalid);
+        check(0.0, 0.0, "no trim");
+    }
+    // Coalescing: the last writer of each setting wins, whatever command it came with.
+    engine.set_eq_chain(off, one_peak(1000.0, -9.0, 1.0), -4.0);
+    engine.set_parametric_eq(one_peak(1000.0, -2.0, 1.0));
+    check(-6.0, -4.0, "setter after chain");
+    engine.set_eq(EqSettings { enabled: true, preamp_db: -7.0, ..Default::default() });
+    engine.set_eq_chain(off, no_peq, 0.0);
+    check(0.0, 0.0, "chain after setter");
+}
+
+/// Stereo pink noise (independent channels, about -23 dBFS RMS): white noise through poles an
+/// octave apart with a zero half-way between them (-3 dB per octave on average), then a steep
+/// low-pass at 20 kHz (the band the loudness estimate covers).
+fn pink_noise(rate: u32, frames: usize) -> Vec<f32> {
+    use super::dsp::BiquadCoeffs;
+    let fs = rate as f64;
+    let at = |f: f64| (-2.0 * std::f64::consts::PI * f / fs).exp();
+    let stages: Vec<(f64, f64)> = (0..14)
+        .map(|k| 5.0 * 2f64.powi(k))
+        .map(|f| (at(f), at(f * std::f64::consts::SQRT_2)))
+        .collect();
+    // Butterworth, 8th order.
+    let lp = [0.5098f32, 0.6013, 0.9, 2.5629].map(|q| {
+        BiquadCoeffs::design(FilterKind::LowPass, rate, 20_000.0f32.min(rate as f32 * 0.45), 0.0, q)
+    });
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let mut state = vec![(vec![[0.0f64; 2]; stages.len()], [[0.0f64; 2]; 4]); 2];
+    let mut out = Vec::with_capacity(frames * 2);
+    for _ in 0..frames {
+        for (pink, low) in state.iter_mut() {
+            let mut x = rng.unit() as f64 * 2.0 - 1.0;
+            for ((pole, zero), s) in stages.iter().zip(pink.iter_mut()) {
+                let y = x - zero * s[0] + pole * s[1];
+                *s = [x, y];
+                x = y;
+            }
+            for (c, s) in lp.iter().zip(low.iter_mut()) {
+                x = c.tick(s, x);
+            }
+            out.push(x as f32);
+        }
+    }
+    let rms = (out.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / out.len() as f64).sqrt();
+    out.iter_mut().for_each(|v| *v *= (0.07 / rms) as f32);
+    out
+}
+
+/// Two EQs with the trims of `match_eq_loudness` play pink noise equally loud: the rendered
+/// output, measured with the `ebur128` crate, differs by less than 0.5 dB.
+#[test]
+fn matched_eqs_render_pink_noise_equally_loud() {
+    use super::dsp::{auto_headroom_db, db_to_linear, EqCoeffs};
+    use super::peq::PeqCoeffs;
+    use super::renderer::{new_pair, Marker, RenderConfig, RtCommand, RtShared};
+
+    let off = (EqSettings::default(), ParametricEq::default());
+    let mut smile = EqSettings { enabled: true, preamp_db: 0.0, bands_db: [0.0; EQ_BANDS] };
+    smile.bands_db = [9.0, 7.0, 4.0, 0.0, -4.0, -5.0, -2.0, 3.0, 7.0, 9.0];
+    let f = |kind, freq_hz, gain_db, q| PeqFilter { kind, freq_hz, gain_db, q };
+    let headphone = ParametricEq {
+        enabled: true,
+        preamp_db: -6.4,
+        filters: vec![
+            f(FilterKind::LowShelf, 105.0, 5.5, 0.7),
+            f(FilterKind::Peak, 2153.0, 3.2, 1.63),
+            f(FilterKind::Peak, 5523.0, -6.3, 3.85),
+            f(FilterKind::HighShelf, 10_000.0, -4.4, 0.7),
+        ],
+        ..Default::default()
+    };
+    let separate = ParametricEq {
+        enabled: true,
+        preamp_db: 2.0,
+        filters: vec![f(FilterKind::Peak, 3000.0, 10.0, 2.0)],
+        channel_mode: PeqChannelMode::Separate,
+        right: PeqChannel {
+            preamp_db: -8.0,
+            filters: vec![f(FilterKind::LowPass, 2000.0, 0.0, 0.7), f(FilterKind::HighPass, 80.0, 0.0, 0.7)],
+        },
+    };
+    let bass = (EqSettings::default(), ParametricEq {
+        enabled: true,
+        filters: vec![f(FilterKind::LowShelf, 100.0, 15.0, 0.7)],
+        ..Default::default()
+    });
+    let (smile, headphone, separate) =
+        ((smile, ParametricEq::default()), (EqSettings::default(), headphone), (EqSettings::default(), separate));
+    let both = (smile.0, headphone.1.clone());
+    let pairs = [
+        ("off/smile", &off, &smile),
+        ("off/headphone", &off, &headphone),
+        ("off/separate", &off, &separate),
+        ("bass/separate", &bass, &separate),
+        ("bass/headphone", &bass, &headphone),
+        ("both/smile", &both, &smile),
+    ];
+
+    for rate in [44_100u32, 96_000] {
+        let noise = pink_noise(rate, rate as usize * 6);
+        // LUFS of the noise after the renderer with these settings.
+        let render = |(eq, peq): &(EqSettings, ParametricEq), auto: bool, trim: f32, what: &str| {
+            let shared = std::sync::Arc::new(RtShared::new(1.0));
+            let cfg = RenderConfig {
+                rate,
+                channels: 2,
+                ring_frames: 8192,
+                prebuffer_frames: 64,
+                fade_frames: 64,
+            };
+            let (mut feeder, mut renderer) = new_pair(cfg, shared.clone());
+            renderer.set_realtime_clock(false);
+            let headroom = if auto { auto_headroom_db(eq, peq, rate) } else { 0.0 };
+            assert!(feeder.command(RtCommand::SetEqs {
+                eq: EqCoeffs::from_settings(eq, rate),
+                peq: PeqCoeffs::from_settings(peq, rate),
+                gain: db_to_linear(headroom + trim),
+            }));
+            assert!(feeder.flush(1));
+            let at = feeder.logical_written();
+            assert!(feeder.marker(Marker::TrackStart { gen: 1, at, seq: 1, base_frames: 0 }));
+            let mut meter = ebur128::EbuR128::new(2, rate, ebur128::Mode::I).unwrap();
+            let mut out = vec![0.0f32; 2048];
+            for block in noise.chunks_exact(out.len()) {
+                feeder.push(block);
+                renderer.render(&mut out, 0);
+                meter.add_frames_f32(&out).unwrap();
+            }
+            assert_eq!(shared.limiter_ns.load(Ordering::Relaxed), 0, "{what}: limiter engaged");
+            meter.loudness_global().unwrap()
+        };
+        for (name, a, b) in pairs {
+            for auto in [true, false] {
+                let what = format!("{name}, {rate} Hz, auto headroom {auto}");
+                let (la, lb) = (eq_loudness(&a.0, &a.1, auto, rate), eq_loudness(&b.0, &b.1, auto, rate));
+                let (ta, tb) = match_eq_loudness(la, lb);
+                let (ma, mb) = (render(a, auto, ta, &what), render(b, auto, tb, &what));
+                assert!((ma - mb).abs() < 0.5, "{what}: {ma:.2} vs {mb:.2} LUFS (trims {ta:.2}, {tb:.2})");
+            }
+        }
+        // The matching does something: without it the levels differ.
+        let (plain, loud) = (render(&off, true, 0.0, "off"), render(&smile, true, 0.0, "smile"));
+        assert!((plain - loud).abs() > 1.0, "{plain} vs {loud}");
+    }
+}

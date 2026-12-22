@@ -76,10 +76,8 @@ impl RenderBench {
         renderer.set_realtime_clock(false);
         let c = chain(eq, peq, xfeed, auto_headroom, rate);
         for cmd in [
-            RtCommand::SetEq(c.eq),
-            RtCommand::SetPeq(c.peq),
+            RtCommand::SetEqs { eq: c.eq, peq: c.peq, gain: c.headroom },
             RtCommand::SetCrossfeed(c.xfeed),
-            RtCommand::SetHeadroom(c.headroom),
         ] {
             assert!(feeder.command(cmd));
         }

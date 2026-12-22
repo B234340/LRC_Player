@@ -13,7 +13,7 @@
 //! bookkeeping, and the spectrum tap.
 //!
 //! Per-sample chain: `x * norm` -> graphic EQ (+preamp) -> parametric EQ (+preamp) ->
-//! crossfeed -> auto headroom -> `* fade envelope * volume` -> limiter (a linked, zero-latency
+//! crossfeed -> auto headroom (and trim) -> `* fade envelope * volume` -> limiter (a linked, zero-latency
 //! peak limiter whenever anything can boost or the track was resampled, else a hard clamp;
 //! both are the identity inside ±1). With every stage off/unity the samples pass bit-exactly.
 //! Content that starts at its first frame (a load or seek to 0:00) is not faded in, so its
@@ -78,11 +78,14 @@ pub(crate) enum RtCommand {
         until: u64,
     },
     SetPaused(bool),
-    SetEq(EqCoeffs),
-    SetPeq(PeqCoeffs),
+    /// Both EQs and the gain that belongs to them (linear, <= 1: auto headroom and trim). One
+    /// command, so that a callback never starts a crossfade to a half-applied chain.
+    SetEqs {
+        eq: EqCoeffs,
+        peq: PeqCoeffs,
+        gain: f32,
+    },
     SetCrossfeed(CrossfeedCoeffs),
-    /// Linear auto-headroom gain.
-    SetHeadroom(f32),
     /// Normalization gain (linear) and resampling flag of track `seq`. Applied exactly at the
     /// track's `TrackStart`; for the audible track the gain ramps to the new value.
     SetTrackParams {
@@ -752,16 +755,16 @@ impl Renderer {
             match cmd {
                 RtCommand::Flush { gen, until } => self.pending_flush = Some((gen, until)),
                 RtCommand::SetPaused(p) => self.paused = p,
-                RtCommand::SetEq(c) => self.fx_target.eq = c,
-                RtCommand::SetPeq(c) => self.fx_target.peq = c,
-                RtCommand::SetCrossfeed(c) => self.fx_target.xfeed = c,
-                RtCommand::SetHeadroom(g) => {
-                    self.fx_target.headroom = if g.is_finite() {
-                        g.clamp(0.0, 1.0)
+                RtCommand::SetEqs { eq, peq, gain } => {
+                    self.fx_target.eq = eq;
+                    self.fx_target.peq = peq;
+                    self.fx_target.headroom = if gain.is_finite() {
+                        gain.clamp(0.0, 1.0)
                     } else {
                         1.0
                     }
                 }
+                RtCommand::SetCrossfeed(c) => self.fx_target.xfeed = c,
                 RtCommand::SetTrackParams {
                     seq,
                     gain,
@@ -1392,6 +1395,11 @@ mod tests {
         }));
     }
 
+    /// Graphic EQ `eq`, no parametric EQ, unity gain.
+    fn eq_only(eq: EqCoeffs) -> RtCommand {
+        RtCommand::SetEqs { eq, peq: PeqCoeffs::BYPASS, gain: 1.0 }
+    }
+
     fn ramp(frames: usize, offset: usize) -> Vec<f32> {
         // Slowly varying, distinct values within ±0.8 (identity range of the limiter).
         (0..frames)
@@ -1641,7 +1649,7 @@ mod tests {
             preamp_db: -12.0,
             ..Default::default()
         };
-        f.command(RtCommand::SetEq(EqCoeffs::from_settings(&quiet, 48_000)));
+        f.command(eq_only(EqCoeffs::from_settings(&quiet, 48_000)));
         start(&mut f, 1, 1, 0);
         // 0.3 amplitude 200 Hz sine: max natural step 0.3 * 2π * 200 / 48000 ≈ 0.0079.
         let sine: Vec<f32> = (0..40_000)
@@ -1660,13 +1668,13 @@ mod tests {
         let mut loud = quiet;
         loud.preamp_db = 0.0;
         loud.bands_db[2] = 12.0;
-        f.command(RtCommand::SetEq(EqCoeffs::from_settings(&loud, 48_000)));
+        f.command(eq_only(EqCoeffs::from_settings(&loud, 48_000)));
         for _ in 0..3 {
             r.render(&mut buf, 0);
             out.extend_from_slice(&buf);
         }
         // Disabling the EQ entirely is crossfaded as well.
-        f.command(RtCommand::SetEq(EqCoeffs::BYPASS));
+        f.command(eq_only(EqCoeffs::BYPASS));
         for _ in 0..3 {
             r.render(&mut buf, 0);
             out.extend_from_slice(&buf);
@@ -1791,7 +1799,7 @@ mod tests {
             ..Default::default()
         };
         eq.bands_db[0] = 6.0;
-        f.command(RtCommand::SetEq(EqCoeffs::from_settings(&eq, 48_000)));
+        f.command(eq_only(EqCoeffs::from_settings(&eq, 48_000)));
         start(&mut f, 1, 1, 0);
         f.push(&vec![0.5; 2 * 20_000]);
         let mut buf = vec![0.0f32; 2 * 4800];

@@ -31,7 +31,8 @@ pub struct SignalPath {
     /// Normalization gain of this track (dB; 0 when off or without loudness data).
     pub normalization_db: f32,
     pub normalization_source: GainSource,
-    /// Automatic headroom applied for EQ boosts (dB, <= 0).
+    /// Fixed attenuation of the EQ stage (dB, <= 0): automatic headroom for EQ boosts, the
+    /// resample headroom and the trim of [`super::AudioEngine::set_eq_chain`].
     pub headroom_db: f32,
     /// Effective volume (0 when muted).
     pub volume: f32,
