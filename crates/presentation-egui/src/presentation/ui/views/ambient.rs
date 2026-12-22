@@ -251,8 +251,10 @@ fn unit(full: Rect) -> f32 {
     (full.width() / width).min(full.height() / 800.0).clamp(0.4, 4.0)
 }
 
-/// Margin that gives the parts their size, the same on all sides, in units of the layout like everything here. The
-/// picture as a whole moves through it, up to [`EDGE`].
+/// Margins that give the parts their size, the same on all sides, in units of the layout like
+/// everything here. The picture as a whole moves through them, up to [`EDGE`]. On a wide screen
+/// the height limits the cover (514 at 1280×800), so it is smaller there.
+const MARGIN_WIDE: f32 = 62.0;
 const MARGIN: f32 = 120.0;
 /// Its largest share of the height of an upright screen: one that is hardly upright has little
 /// room for cover and lyrics below each other.
@@ -315,7 +317,7 @@ impl Places {
 }
 
 fn places(size: Vec2, clock: bool, lyrics: bool) -> Places {
-    let margin = if size.x < size.y { MARGIN.min(size.y * MARGIN_SHARE) } else { MARGIN };
+    let margin = if size.x < size.y { MARGIN.min(size.y * MARGIN_SHARE) } else { MARGIN_WIDE };
     let inner = Rect::from_min_size(egui::Pos2::ZERO, size).shrink(margin);
     let block = |top: f32, center: f32, art: f32| {
         let art = Rect::from_min_size(pos2(center - art / 2.0, top), Vec2::splat(art));
@@ -683,6 +685,7 @@ mod tests {
     fn parts_change_sides() {
         let size = vec2(1280.0, 800.0);
         let p = places(size, true, true);
+        assert_eq!(p.art.width(), 514.0);
         let m = p.exchanged(size);
         assert!(p.art.right() < p.lyrics.unwrap().left() && m.art.left() > m.lyrics.unwrap().right());
         assert!((m.art.size() - p.art.size()).length() < 0.01 && m.art.top() == p.art.top());
