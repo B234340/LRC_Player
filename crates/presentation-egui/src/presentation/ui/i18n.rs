@@ -1122,7 +1122,7 @@ fn builtin(key: &str, lang: Lang) -> Option<&'static str> {
         "queue.up_next" => ("次に再生", "Up next"),
         "eq.title" => ("イコライザー", "Equalizer"),
         "eq.enabled" => ("有効", "Enabled"),
-        "eq.preset" => ("プリセット", "Preset"),
+        "eq.preset" => ("内蔵カーブ", "Built-in curve"),
         "eq.preamp" => ("プリアンプ", "Preamp"),
         "eq.reset" => ("リセット", "Reset"),
         "eq.preset.flat" => ("フラット", "Flat"),

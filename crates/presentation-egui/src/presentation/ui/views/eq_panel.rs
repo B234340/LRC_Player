@@ -1,4 +1,4 @@
-//! EQ popover contents: graphic (10-band: enable switch, presets, preamp, vertical band
+//! EQ popover contents: graphic (10-band: enable switch, built-in curves, preamp, vertical band
 //! sliders) and parametric (L+R / L・R 別, filter list, AutoEq import, automatic creation from
 //! a target and a measurement — `eq_auto.rs`) tabs over a shared frequency-response graph
 //! (`eq_graph.rs`).
@@ -24,7 +24,7 @@ use lrc_player_application::infrastructure::audio::engine::{
     FilterKind, PeqFilter, EQ_FREQUENCIES_HZ, EQ_MAX_GAIN_DB, PEQ_MAX_FILTERS, PEQ_MAX_GAIN_DB,
 };
 
-/// A named preset.
+/// A built-in curve of the graphic EQ (not one of the user's presets, see `eq_presets.rs`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EqPreset {
     /// Localization key (`eq.preset.*`).
@@ -44,7 +44,7 @@ pub const EQ_PRESETS: &[EqPreset] = &[
     EqPreset { key: "eq.preset.treble_boost", preamp_db: -4.0, bands_db: [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.5, 4.0, 5.0, 6.0] },
 ];
 
-/// Preset whose values equal `s` (within 0.05 dB), if any.
+/// Built-in curve whose values equal `s` (within 0.05 dB), if any.
 pub fn matching_preset(s: &EqSettings) -> Option<&'static EqPreset> {
     EQ_PRESETS.iter().find(|p| {
         (p.preamp_db - s.preamp_db).abs() < 0.05
@@ -123,7 +123,7 @@ const GRID_DB: [f32; 5] = [12.0, 6.0, 0.0, -6.0, -12.0];
 /// and the AutoEq import actions.
 ///
 /// Layout (fits any width): header (title … tabs), the user's presets, graph, then for the graphic tab the
-/// enable / preset / reset row and the slider block (columns compress, below ~340 px it
+/// enable / built-in curve / reset row and the slider block (columns compress, below ~340 px it
 /// scrolls horizontally); for the parametric tab the L+R / L・R 別 row (with the L / R
 /// selector and the copy menu; two rows when narrow), the enable / preamp row, the import
 /// buttons (as many rows as needed), the collapsible 自動作成 section, the filter list (rows
@@ -196,7 +196,7 @@ fn graphic_tab(ui: &mut Ui, settings: EqSettings, tr: Tr) -> Option<EqSettings> 
     let mut s = settings;
     let mut changed = false;
 
-    // switch, preset combo … reset. The combo shrinks so the reset button always fits.
+    // switch, curve combo … reset. The combo shrinks so the reset button always fits.
     ui.horizontal(|ui| {
         ui.set_min_height(32.0);
         let mut on = s.enabled;
@@ -208,8 +208,10 @@ fn graphic_tab(ui: &mut Ui, settings: EqSettings, tr: Tr) -> Option<EqSettings> 
         let reset_label = tr.t("eq.reset");
         // Width of the ghost button with icon (see `widgets::button`): text + icon + padding.
         let reset_w = ui.painter().layout_no_wrap(reset_label.to_owned(), FontId::proportional(theme::size::BODY), Color32::PLACEHOLDER).size().x + 22.0 + 28.0;
-        if ui.available_width() > reset_w + 72.0 + 90.0 {
-            ui.label(theme::muted(ui, tr.t("eq.preset")));
+        let curve_label = tr.t("eq.preset");
+        let label_w = ui.painter().layout_no_wrap(curve_label.to_owned(), FontId::proportional(theme::size::BODY), Color32::PLACEHOLDER).size().x;
+        if ui.available_width() > reset_w + 110.0 + label_w + 3.0 * ui.spacing().item_spacing.x {
+            ui.label(theme::muted(ui, curve_label));
         }
         let combo_w = (ui.available_width() - reset_w - ui.spacing().item_spacing.x * 2.0).clamp(72.0, 170.0);
         let current = matching_preset(&s).map(|p| tr.t(p.key)).unwrap_or(tr.t("eq.preset.custom"));
