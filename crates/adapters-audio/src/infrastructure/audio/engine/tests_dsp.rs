@@ -1015,8 +1015,14 @@ fn eq_chain_switches_in_one_step() {
     for i in 0..200 {
         let (eq, peq, trim) = chains[i % chains.len()].clone();
         engine.set_eq_chain(eq, peq, trim);
-        // Not synchronised with the engine thread: the command may arrive in any callback.
-        for _ in 0..8 {
+        // Not synchronised with the engine thread: the command may arrive in any callback. But
+        // rendering here is faster than real time, so make sure that it does arrive, with time
+        // for the crossfade: a skipped chain would switch between two that are not neighbours in
+        // the list, whose filters (1 kHz, 24 dB to 12 dB) settle with a 2 dB swell.
+        for block in 0..8 {
+            if block == 4 {
+                engine.sync();
+            }
             out.extend(render(&engine, 2, 240));
         }
     }
