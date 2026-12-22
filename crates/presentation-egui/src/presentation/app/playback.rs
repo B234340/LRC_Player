@@ -223,6 +223,7 @@ impl GuiApp {
         let was_active = self.engine_snapshot.as_ref().is_some_and(|s| s.state != EngineState::Stopped);
         let now_active = snap.state != EngineState::Stopped;
         self.engine_snapshot = Some(snap);
+        self.rematch_eq_compare();
         if now_active && !was_active {
             // `TrackStarted` may have been handled while the last snapshot still said
             // "stopped", which queues no gapless successor; decide it now that the engine runs
@@ -656,7 +657,7 @@ impl GuiApp {
     }
 
     pub fn set_eq(&mut self, eq: EqSettings) {
-        if eq == self.eq {
+        if eq == self.eq || self.refuse_during_eq_compare() {
             return;
         }
         self.eq = eq;
@@ -719,9 +720,10 @@ impl GuiApp {
         }
     }
 
-    /// Live post-gain mono samples of what is being played (for visualizers).
+    /// Live post-gain mono samples of what is being played (for visualizers). `None` during a
+    /// blind EQ comparison: the spectrum would show which EQ is playing.
     pub fn spectrum_tap(&self) -> Option<SpectrumTap> {
-        self.engine.as_ref().map(|e| e.spectrum_tap())
+        self.engine.as_ref().filter(|_| !self.eq_compare_blind()).map(|e| e.spectrum_tap())
     }
 
     /// Snapshot of transport state for drawing.

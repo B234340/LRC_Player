@@ -327,13 +327,14 @@ impl GuiApp {
         lyrics_view(ui, &props, &mut self.ui.side_lyrics)
     }
 
-    /// Signal path of the audible track (`None` when stopped / no device).
+    /// Signal path of the audible track (`None` when stopped / no device, and during a blind EQ
+    /// comparison: its EQ stages, headroom and limiter tell the candidates apart).
     pub(crate) fn signal_path(&self) -> Option<&SignalPath> {
-        self.engine_snapshot.as_ref().filter(|s| s.state != EngineState::Stopped).and_then(|s| s.signal.as_ref())
+        self.engine_snapshot.as_ref().filter(|_| !self.eq_compare_blind()).filter(|s| s.state != EngineState::Stopped).and_then(|s| s.signal.as_ref())
     }
 
     /// Sample rate the EQ graph is evaluated at: the device's, else 48 kHz.
-    fn graph_sample_rate(&self) -> u32 {
+    pub(crate) fn graph_sample_rate(&self) -> u32 {
         self.engine_snapshot
             .as_ref()
             .and_then(|s| s.device.as_ref())

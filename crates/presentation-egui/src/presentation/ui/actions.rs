@@ -110,6 +110,73 @@ pub enum SleepTimerStatus {
     EndOfTrack,
 }
 
+/// What one side of an EQ comparison plays.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EqCompareSource {
+    /// The user's EQ as it is now, saved or not.
+    Current,
+    /// Both EQs off.
+    Off,
+    /// The preset with this id.
+    Preset(String),
+}
+
+/// One of the two buttons of an EQ comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EqCompareSlot {
+    A,
+    B,
+}
+
+/// Answer to a round of a blind comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EqCompareVote {
+    Prefer(EqCompareSlot),
+    NoDifference,
+}
+
+/// What the UI may show about a running EQ comparison.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EqCompareStatus {
+    /// Slot that is audible.
+    pub playing: EqCompareSlot,
+    /// What A and B are; `None` during a blind round, which must not reveal it.
+    pub candidates: Option<[EqCompareCandidate; 2]>,
+    /// Blind rounds answered so far.
+    pub rounds: u32,
+    /// Answers of the blind rounds, once the user asked for them.
+    pub results: Option<EqCompareResults>,
+}
+
+impl EqCompareStatus {
+    /// A blind round is running.
+    pub fn blind(&self) -> bool {
+        self.candidates.is_none()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EqCompareCandidate {
+    pub source: EqCompareSource,
+    /// Name of a preset.
+    pub name: Option<String>,
+    /// Attenuation that makes A and B equally loud (dB, <= 0).
+    pub trim_db: f32,
+}
+
+/// Outcome of the blind rounds; `votes` is in the order of [`EqCompareStatus::candidates`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EqCompareResults {
+    pub votes: [u32; 2],
+    pub ties: u32,
+}
+
+impl EqCompareResults {
+    pub fn rounds(&self) -> u32 {
+        self.votes[0] + self.votes[1] + self.ties
+    }
+}
+
 /// Every user intent the `ui` components can emit.
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiAction {
@@ -263,6 +330,20 @@ pub enum UiAction {
     RevertEqPreset,
     /// What the output device does to the EQ when it comes into use (at once if it is in use).
     SetDeviceEq { device: String, assignment: DeviceEqAssignment },
+
+    // ----- EQ comparison -----
+    /// Start comparing (a running comparison is replaced).
+    StartEqCompare { a: EqCompareSource, b: EqCompareSource, blind: bool },
+    /// Listen to A or B.
+    PlayEqCompare(EqCompareSlot),
+    /// Answer the blind round and start the next one.
+    VoteEqCompare(EqCompareVote),
+    /// End the blind rounds and show what A and B are and the answers.
+    RevealEqCompare,
+    /// End the comparison and keep this side as the EQ in use.
+    AdoptEqCompare(EqCompareSlot),
+    /// End the comparison with the EQ from before it.
+    EndEqCompare,
     /// Toggle the signal-path popover (transport quality indicator).
     ToggleSignalPath,
 

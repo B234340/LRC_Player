@@ -31,6 +31,7 @@ mod artwork_loader;
 pub(crate) mod desktop_lyrics;
 mod dispatch;
 mod drop;
+mod eq_compare;
 mod eq_presets;
 mod peq_export;
 pub(crate) mod library_index;
@@ -273,6 +274,9 @@ pub struct GuiApp {
     pub(crate) auto_eq: auto_eq::AutoEqState,
     /// Named EQ presets and per-device EQ (`app/eq_presets.rs`).
     pub(crate) eq_presets: eq_presets::EqPresetState,
+    /// Running A/B comparison (`app/eq_compare.rs`). Meanwhile `eq` / `peq` stay the user's
+    /// and cannot be changed; only the engine gets the candidates.
+    pub(crate) eq_compare: Option<eq_compare::EqCompare>,
     /// Running "save as" dialog of the PEQ export (`app/peq_export.rs`).
     pub(crate) peq_export: Option<Receiver<peq_export::PeqExportResult>>,
     /// Last `ExclusiveUnavailable` reason while exclusive mode is requested (shown in

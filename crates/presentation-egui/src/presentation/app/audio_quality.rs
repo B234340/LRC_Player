@@ -210,6 +210,9 @@ impl GuiApp {
         }
         peq.preamp_db = clamp_preamp(peq.preamp_db);
         peq.right.preamp_db = clamp_preamp(peq.right.preamp_db);
+        if peq != self.peq && self.refuse_during_eq_compare() {
+            return;
+        }
         if peq.channel_mode == PeqChannelMode::Linked {
             self.ui.peq_side = PeqSide::Left;
         }
@@ -267,6 +270,9 @@ impl GuiApp {
     /// replaces both channels. Toasts the outcome, with the number of lines that could not be
     /// applied; returns whether it was imported.
     pub fn import_autoeq_text(&mut self, text: &str) -> bool {
+        if self.refuse_during_eq_compare() {
+            return false;
+        }
         let tr = self.tr();
         // Without L / R sections, a text without any filter is taken for a broken file.
         let parsed = parse_apo(text).and_then(|p| {
@@ -307,7 +313,7 @@ impl GuiApp {
 
     /// Opens the native file dialog (`.txt`) on a worker thread; the file is read there too.
     pub(crate) fn pick_autoeq_file(&mut self, ctx: &egui::Context) {
-        if self.ui.autoeq_picker.is_some() {
+        if self.ui.autoeq_picker.is_some() || self.refuse_during_eq_compare() {
             return;
         }
         let (tx, rx) = crossbeam_channel::bounded::<AutoEqPick>(1);
@@ -401,6 +407,7 @@ impl GuiApp {
         if let Some(engine) = &self.engine {
             engine.set_auto_headroom(on);
         }
+        self.rematch_eq_compare();
         self.save_config();
     }
 

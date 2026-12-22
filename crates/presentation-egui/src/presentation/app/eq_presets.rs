@@ -10,6 +10,8 @@
 //! | [`GuiApp::set_device_eq`] | what a device does to the EQ |
 //! | [`GuiApp::switch_eq_for_device`] | on `DeviceChanged` |
 //! | [`GuiApp::eq_preset_library`], [`GuiApp::eq_preset_edited`], [`GuiApp::eq_unsaved`] | for drawing |
+//!
+//! None of the changes is available while an EQ comparison runs (`app/eq_compare.rs`).
 
 use anyhow::anyhow;
 use lrc_player_application::dto::{DeviceEqAssignment, EqPresetLibrary, EqSetup};
@@ -89,7 +91,7 @@ impl GuiApp {
 
     // ---- the EQ in use ----
 
-    /// The user's EQ.
+    /// The user's EQ (also during a comparison).
     pub(crate) fn live_eq(&self) -> EqSetup {
         EqSetup { graphic: eq_to_dto(&self.eq), parametric: peq_to_config(&self.peq) }
     }
@@ -170,10 +172,14 @@ impl GuiApp {
     // ---- presets ----
 
     /// Runs `op` on the library (with the EQ in use), then saves and toasts the text it gives.
+    /// Refused during a comparison.
     fn edit_eq_presets(
         &mut self,
         op: impl FnOnce(&mut GuiApp, &EqSetup) -> Result<Option<String>, EqPresetError>,
     ) {
+        if self.refuse_during_eq_compare() {
+            return;
+        }
         let live = self.live_eq();
         match op(self, &live) {
             Ok(done) => self.save_eq_presets(done),
@@ -250,12 +256,14 @@ impl GuiApp {
 
     /// `DeviceChanged` (with `active_output_device` up to date): another device may bring its
     /// own EQ. The same one reopened (rate change, exclusive mode, reconnected) changes
-    /// nothing.
+    /// nothing, not even a running comparison.
     pub(crate) fn switch_eq_for_device(&mut self) {
         let Some(device) = self.active_output_device.clone() else { return };
         if self.eq_presets.library.device_eq.last_device.as_deref() == Some(device.as_str()) {
             return;
         }
+        // The EQ to remember for the old device is the user's, not a candidate.
+        self.stop_eq_compare("toast.eq_compare_device");
         let live = self.live_eq();
         let change = self.eq_presets.library.device_changed(Some(&device), &live);
         if let Some(switch) = change.switch {

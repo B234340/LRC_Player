@@ -356,7 +356,7 @@ impl GuiApp {
     /// Starts the fit on a worker thread (no-op while one runs). Missing curves become a
     /// toast. `ctx` (if any) is woken when it is done.
     pub fn start_auto_eq(&mut self, ctx: Option<&egui::Context>) {
-        if self.auto_eq.job.is_some() {
+        if self.auto_eq.job.is_some() || self.refuse_during_eq_compare() {
             return;
         }
         let tr = self.tr();
@@ -407,6 +407,9 @@ impl GuiApp {
     /// Replaces the filters + preamp of the fitted side(s) (PEQ enabled), remembers the old
     /// PEQ for undo and toasts the errors before / after.
     pub(crate) fn apply_auto_eq(&mut self, out: FitOutput) {
+        if self.refuse_during_eq_compare() {
+            return;
+        }
         let tr = self.tr();
         let before = self.peq.clone();
         let mut peq = before.clone();
@@ -436,6 +439,9 @@ impl GuiApp {
 
     /// Restores the PEQ from before the last auto-create.
     pub fn undo_auto_eq(&mut self) {
+        if self.auto_eq.undo.is_none() || self.refuse_during_eq_compare() {
+            return;
+        }
         let Some(prev) = self.auto_eq.undo.take() else { return };
         self.set_parametric_eq(prev);
         self.auto_eq.last.clear();

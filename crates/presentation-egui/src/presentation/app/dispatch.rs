@@ -384,6 +384,14 @@ impl GuiApp {
             UiAction::ApplyEqPreset(id) => self.apply_eq_preset(&id),
             UiAction::RevertEqPreset => self.revert_eq_preset(),
             UiAction::SetDeviceEq { device, assignment } => self.set_device_eq(&device, assignment),
+
+            // ----- EQ comparison -----
+            UiAction::StartEqCompare { a, b, blind } => self.start_eq_compare(a, b, blind),
+            UiAction::PlayEqCompare(slot) => self.play_eq_compare(slot),
+            UiAction::VoteEqCompare(vote) => self.vote_eq_compare(vote),
+            UiAction::RevealEqCompare => self.reveal_eq_compare(),
+            UiAction::AdoptEqCompare(slot) => self.adopt_eq_compare(slot),
+            UiAction::EndEqCompare => self.end_eq_compare(),
             UiAction::ToggleSignalPath => {
                 self.ui.signal_open = !self.ui.signal_open;
                 if self.ui.signal_open {

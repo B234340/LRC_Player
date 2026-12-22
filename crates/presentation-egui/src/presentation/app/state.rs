@@ -322,6 +322,7 @@ impl GuiApp {
             peq,
             auto_eq: Default::default(),
             eq_presets: super::eq_presets::EqPresetState::load(opts.persist),
+            eq_compare: None,
             peq_export: None,
             exclusive_unavailable: None,
             config_save_due: None,
