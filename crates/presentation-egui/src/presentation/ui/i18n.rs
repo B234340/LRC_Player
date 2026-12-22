@@ -653,6 +653,8 @@ pub const KEYS: &[&str] = &[
     "toast.autoeq_missing_source",
     "toast.autoeq_missing_source_r",
     "toast.autoeq_undone",
+    "toast.autoeq_loaded_lr",
+    "toast.autoeq_skipped",
 ];
 
 fn builtin(key: &str, lang: Lang) -> Option<&'static str> {
@@ -1242,6 +1244,8 @@ fn builtin(key: &str, lang: Lang) -> Option<&'static str> {
         "toast.autoeq_missing_source" => ("測定データを読み込んでください", "Load a measurement"),
         "toast.autoeq_missing_source_r" => ("R の測定データを読み込むか「L と R に同じ測定データを使う」をオンにしてください", "Load the R measurement or turn on \"One measurement for L and R\""),
         "toast.autoeq_undone" => ("自動作成の前のフィルターに戻しました", "Restored the filters from before the auto-create"),
+        "toast.autoeq_loaded_lr" => ("L・R 別のフィルターを読み込みました（L {0} 個 / R {1} 個）", "Loaded separate L / R filters (L {0} / R {1})"),
+        "toast.autoeq_skipped" => ("（対応していない {0} 行は読み飛ばしました）", " ({0} unsupported lines were skipped)"),
         "toast.exclusive_unavailable" => ("排他モードを使えません。共有モードで再生します: {0}", "Exclusive mode unavailable; playing in shared mode: {0}"),
         "desktop_lyrics.no_track" => ("再生していません", "Nothing is playing"),
         "desktop_lyrics.no_lyrics" => ("歌詞がありません", "No lyrics"),

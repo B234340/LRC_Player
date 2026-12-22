@@ -6,7 +6,7 @@
 //! |---|---|
 //! | [`GuiApp::set_parametric_eq`] / [`GuiApp::parametric_eq`] | PEQ (live; saved debounced) |
 //! | [`GuiApp::set_peq_channel_mode`] / [`GuiApp::copy_peq_channel`] | L+R (linked) or L・R 別, copy L ↔ R |
-//! | [`GuiApp::import_autoeq_text`] | parse an AutoEq / Equalizer APO profile into the edited channel |
+//! | [`GuiApp::import_autoeq_text`] | AutoEq / Equalizer APO profile into the edited channel (or both, if it has L / R sections) |
 //! | [`GuiApp::pick_autoeq_file`] | native `.txt` picker on a worker, then import |
 //! | [`GuiApp::set_crossfeed`], [`GuiApp::set_auto_headroom`], [`GuiApp::set_dither`] | live + saved |
 //! | [`GuiApp::set_exclusive`] | Windows only; failures arrive as `ExclusiveUnavailable` |
@@ -25,7 +25,7 @@ use lrc_player_application::config::{
     PeqFilterKindSetting, PeqFilterSetting,
 };
 use lrc_player_application::infrastructure::audio::engine::{
-    parse_autoeq, AudioEngine, Crossfeed, CrossfeedLevel, DitherMode, FilterKind, ParametricEq, PeqChannel,
+    parse_apo, parse_autoeq, ApoImport, AudioEngine, Crossfeed, CrossfeedLevel, DitherMode, FilterKind, ParametricEq, PeqChannel,
     PeqChannelMode, PeqFilter, PeqSide, PEQ_MAX_FILTERS, PEQ_MAX_GAIN_DB,
 };
 
@@ -262,26 +262,47 @@ impl GuiApp {
         self.set_parametric_eq(peq);
     }
 
-    /// Parses an AutoEq / Equalizer APO `ParametricEQ.txt` and replaces the edited channel's
-    /// filters + preamp with it (PEQ enabled). Toasts the outcome; returns whether it was
-    /// imported.
+    /// Imports an AutoEq / Equalizer APO `ParametricEQ.txt` (PEQ enabled): a file for both ears
+    /// alike replaces the edited channel's filters + preamp, one with separate L / R sections
+    /// replaces both channels. Toasts the outcome, with the number of lines that could not be
+    /// applied; returns whether it was imported.
     pub fn import_autoeq_text(&mut self, text: &str) -> bool {
         let tr = self.tr();
-        match parse_autoeq(text) {
-            Ok(parsed) => {
-                let mut peq = self.peq.clone();
-                peq.enabled = true;
-                let n = parsed.filters.len();
-                peq.set_channel(self.peq_edit_side(), PeqChannel { preamp_db: parsed.preamp_db, filters: parsed.filters });
-                self.set_parametric_eq(peq);
-                self.toast_success(tr.f("toast.autoeq_loaded", &[&n]));
-                true
+        // Without L / R sections, a text without any filter is taken for a broken file.
+        let parsed = parse_apo(text).and_then(|p| {
+            if p.eq.channel_mode == PeqChannelMode::Linked && p.eq.filters.is_empty() {
+                parse_autoeq(text)?;
             }
+            Ok(p)
+        });
+        let ApoImport { eq, skipped } = match parsed {
+            Ok(parsed) => parsed,
             Err(err) => {
                 self.toast_error(tr.f("toast.autoeq_failed", &[&format!("{err:#}")]));
-                false
+                return false;
             }
+        };
+        let (peq, mut msg) = match eq.channel_mode {
+            PeqChannelMode::Linked => {
+                let msg = tr.f("toast.autoeq_loaded", &[&eq.filters.len()]);
+                let mut peq = self.peq.clone();
+                peq.enabled = true;
+                peq.set_channel(self.peq_edit_side(), PeqChannel { preamp_db: eq.preamp_db, filters: eq.filters });
+                (peq, msg)
+            }
+            PeqChannelMode::Separate => {
+                let msg = tr.f("toast.autoeq_loaded_lr", &[&eq.filters.len(), &eq.right.filters.len()]);
+                (ParametricEq { enabled: true, ..eq }, msg)
+            }
+        };
+        self.set_parametric_eq(peq);
+        if skipped == 0 {
+            self.toast_success(msg);
+        } else {
+            msg += &tr.f("toast.autoeq_skipped", &[&skipped]);
+            self.toast_warning(msg);
         }
+        true
     }
 
     /// Opens the native file dialog (`.txt`) on a worker thread; the file is read there too.
@@ -679,6 +700,35 @@ mod tests {
         signal(&app, false);
         app.flush_config_if_due(true);
         assert!(app.config_save_due.is_none());
+    }
+
+    /// A file with L / R sections replaces both channels, whichever is edited; lines that could
+    /// not be applied are mentioned.
+    #[test]
+    fn autoeq_import_with_separate_channels() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx, dir.path(), false);
+        let last_toast = |app: &GuiApp| app.ui.last_toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        let text = "Channel: L\nPreamp: -2 dB\nFilter 1: ON PK Fc 1000 Hz Gain 2 dB Q 1\n\
+            Filter 2: ON PK Fc 3000 Hz Gain -2 dB Q 1\n\
+            Channel: R\nPreamp: -4 dB\nFilter 1: ON PK Fc 1000 Hz Gain 4 dB Q 1\n";
+        assert!(app.import_autoeq_text(text));
+        assert!(app.peq.enabled);
+        assert_eq!(app.peq.channel_mode, PeqChannelMode::Separate);
+        assert_eq!((app.peq.filters.len(), app.peq.preamp_db), (2, -2.0));
+        assert_eq!((app.peq.right.filters.len(), app.peq.right.preamp_db), (1, -4.0));
+        let toast = last_toast(&app);
+        assert!(toast.contains("L 2") && toast.contains("R 1") && !toast.contains("読み飛ばし"), "{toast}");
+        // Only L in the file: R becomes flat, also while R is edited.
+        app.set_peq_edit_side(PeqSide::Right);
+        assert!(app.import_autoeq_text("Channel: L\nFilter 1: ON PK Fc 500 Hz Gain 2 dB Q 1\nGraphicEQ: 20 0; 100 1\n"));
+        assert_eq!(app.peq.filters[0].freq_hz, 500.0);
+        assert_eq!(app.peq.right, PeqChannel::default());
+        assert!(last_toast(&app).contains("1 行は読み飛ばしました"), "{}", last_toast(&app));
+        // One set for both ears: only the edited channel, as before.
+        assert!(app.import_autoeq_text(PROFILE));
+        assert_eq!((app.peq.filters.len(), app.peq.right.filters.len()), (1, 3));
     }
 
     #[test]
