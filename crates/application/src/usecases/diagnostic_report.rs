@@ -327,6 +327,7 @@ mod tests {
             "align_command",
             "auto_sync_library",
             "desktop_lyrics",
+            "ambient",
             "estimate_karaoke",
             "fetch_artwork_online",
             "fetch_lyrics_online",

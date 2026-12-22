@@ -2650,6 +2650,7 @@ dependencies = [
  "fontdb",
  "hex",
  "image 0.24.9",
+ "libc",
  "lrc_player_application",
  "lrc_player_domain",
  "lrc_player_ports",
@@ -2670,6 +2671,7 @@ dependencies = [
  "tracing",
  "winapi",
  "winit",
+ "zbus",
 ]
 
 [[package]]

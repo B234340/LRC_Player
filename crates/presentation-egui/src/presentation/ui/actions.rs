@@ -336,6 +336,8 @@ pub enum UiAction {
     SetLyricFontSize(f32),
     /// Show / hide the desktop lyrics window.
     ToggleDesktopLyrics,
+    /// Start / leave the always-on display (full screen).
+    ToggleAmbient,
     /// Lock (click-through) / unlock the desktop lyrics window.
     SetDesktopLyricsLocked(bool),
 

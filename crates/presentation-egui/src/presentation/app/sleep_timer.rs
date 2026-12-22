@@ -88,6 +88,7 @@ impl GuiApp {
         if let Some(index) = next {
             self.start_queue_index(index, false);
         }
+        self.ui.ambient.fall_asleep();
         self.save_state();
         let tr = self.tr();
         self.toast_info(tr.t("toast.sleep_paused").to_owned());
@@ -105,6 +106,7 @@ impl GuiApp {
             self.sleep_timer = None;
             if playing {
                 self.pause();
+                self.ui.ambient.fall_asleep();
                 let tr = self.tr();
                 self.toast_info(tr.t("toast.sleep_paused").to_owned());
             }

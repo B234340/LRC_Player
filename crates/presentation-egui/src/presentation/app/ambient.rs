@@ -1,0 +1,226 @@
+//! The always-on display (`ui/views/ambient.rs`): the main window goes full screen and shows
+//! clock, lyrics and track instead of the shell, and the display is kept on.
+//!
+//! It is not a lock: anyone at the computer can leave it. While the session is locked, the
+//! window is minimized or on another virtual desktop the display may turn off as usual, and
+//! after the sleep timer has paused the music too (until the next key, click or mouse move).
+
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Event, Key, ViewportCommand};
+use lrc_player_application::infrastructure::lyrics::LyricsTimeline;
+use lrc_player_domain::model::PlaybackState;
+
+use super::{desktop_lyrics, keep_awake::KeepAwake, GuiApp};
+use crate::presentation::local_time::LocalTime;
+use crate::presentation::ui::{
+    shortcuts,
+    text::{self, TextLang},
+    views::ambient::{ambient_view, AmbientAction, AmbientProps, AmbientViewState},
+    widgets::Tex,
+    UiAction,
+};
+
+/// The progress bar moves at least this often while playing.
+const PROGRESS_TICK: Duration = Duration::from_secs(1);
+/// The window size is not saved for this long after leaving: it may still be the full screen's.
+const RESTORE_TIME: Duration = Duration::from_secs(1);
+
+pub(crate) struct Ambient {
+    active: bool,
+    pub(crate) view: AmbientViewState,
+    /// The window was full screen before (macOS), so leaving keeps it.
+    keep_fullscreen: bool,
+    /// The window has become full screen since (then leaving that by other means ends the mode).
+    reached_fullscreen: bool,
+    left_at: Option<Instant>,
+    /// The sleep timer has paused the music: the display may turn off.
+    asleep: bool,
+    pub(crate) awake: KeepAwake,
+    /// Language and "instrumental" of the lyrics with this revision.
+    lyrics: Option<(u64, TextLang, bool)>,
+}
+
+impl Ambient {
+    pub(crate) fn new(system: bool) -> Self {
+        Self {
+            active: false,
+            view: AmbientViewState::default(),
+            keep_fullscreen: false,
+            reached_fullscreen: false,
+            left_at: None,
+            asleep: false,
+            awake: KeepAwake::new(system),
+            lyrics: None,
+        }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// The window has (or may still have) the size of the full screen.
+    pub(crate) fn owns_window_size(&self) -> bool {
+        self.active || self.left_at.is_some_and(|t| t.elapsed() < RESTORE_TIME)
+    }
+
+    /// The sleep timer paused the music.
+    pub(crate) fn fall_asleep(&mut self) {
+        self.asleep = true;
+    }
+}
+
+/// What the keys may do while nothing else is on screen.
+fn allowed(action: &UiAction) -> bool {
+    matches!(
+        action,
+        UiAction::PlayPause | UiAction::Previous | UiAction::Next | UiAction::SeekRelative(_) | UiAction::StepVolume(_) | UiAction::ToggleMute | UiAction::ToggleAmbient
+    )
+}
+
+impl GuiApp {
+    pub(crate) fn toggle_ambient(&mut self, ctx: &egui::Context) {
+        if self.ui.ambient.active {
+            self.leave_ambient(ctx);
+        } else {
+            self.enter_ambient(ctx);
+        }
+    }
+
+    fn enter_ambient(&mut self, ctx: &egui::Context) {
+        // The keys work without a click first, and no menu is left open for later.
+        egui::Popup::close_all(ctx);
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
+        let fullscreen = ctx.input(|i| i.viewport().fullscreen).unwrap_or(false);
+        let a = &mut self.ui.ambient;
+        a.active = true;
+        a.asleep = false;
+        a.view = AmbientViewState::default();
+        a.keep_fullscreen = fullscreen;
+        a.reached_fullscreen = false;
+        if !fullscreen {
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+        }
+        ctx.request_repaint();
+    }
+
+    fn leave_ambient(&mut self, ctx: &egui::Context) {
+        let a = &mut self.ui.ambient;
+        a.active = false;
+        a.left_at = Some(Instant::now());
+        if !a.keep_fullscreen {
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+        }
+        ctx.request_repaint();
+    }
+
+    /// Takes the place of the shell while the mode is on.
+    pub(crate) fn ambient_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let tr = self.tr();
+        let mut actions: Vec<UiAction> = shortcuts::global_shortcuts(&ctx).into_iter().filter(allowed).collect();
+        let (esc, fullscreen, input) = ctx.input(|i| {
+            let input = i.events.iter().any(|e| matches!(e, Event::PointerMoved(_) | Event::PointerButton { .. } | Event::Key { .. }));
+            (i.key_pressed(Key::Escape), i.viewport().fullscreen, input)
+        });
+        self.ui.ambient.asleep &= !input;
+
+        // Left by the window manager (e.g. the green button on macOS).
+        self.ui.ambient.reached_fullscreen |= fullscreen == Some(true);
+        let left = self.ui.ambient.reached_fullscreen && fullscreen == Some(false);
+
+        self.refresh_ambient_lyrics();
+        let settings = self.config.ambient.sanitized();
+        let has_track = !self.play_path.is_empty();
+        let (title, artist) = (self.current_title(), self.play_artist.clone().unwrap_or_default());
+        let seed = self.play_album.clone().unwrap_or_else(|| title.clone());
+        let notice = self.ui.show_volume_until.is_some_and(|t| Instant::now() < t).then(|| {
+            if self.muted { tr.t("ambient.muted").to_owned() } else { tr.f("ambient.volume", &[&(self.volume * 100.0).round()]) }
+        });
+        if let Some(until) = self.ui.show_volume_until {
+            ctx.request_repaint_after(until.saturating_duration_since(Instant::now()));
+        }
+        let (lang, instrumental) = self.ui.ambient.lyrics.map_or((TextLang::Latin, false), |(_, l, i)| (l, i));
+        let mut view = std::mem::take(&mut self.ui.ambient.view);
+        let props = AmbientProps {
+            clock: settings.show_clock.then(LocalTime::now).flatten(),
+            minute: minute_count(),
+            has_track,
+            title: &title,
+            artist: &artist,
+            artwork: self.play_artwork_handle.as_ref().map(Tex::from),
+            seed: &seed,
+            lyrics: settings.show_lyrics.then(|| {
+                desktop_lyrics::lyrics_at(self.ambient_timeline(), has_track, instrumental, self.config.karaoke, lang, self.lyrics_revision, self.play_position_ms).content
+            }),
+            playing: self.is_playing(),
+            position_ms: self.play_position_ms,
+            duration_ms: self.play_duration_ms.unwrap_or(0),
+            brightness: settings.brightness,
+            accent: self.ui.accent,
+            interactive: true,
+            notice: notice.as_deref(),
+            tr,
+        };
+        let clicked = ambient_view(ui, &props, &mut view);
+        self.ui.ambient.view = view;
+        let mut leave = esc || left;
+        for action in clicked {
+            match action {
+                AmbientAction::Exit => leave = true,
+                AmbientAction::Previous => actions.push(UiAction::Previous),
+                AmbientAction::PlayPause => actions.push(UiAction::PlayPause),
+                AmbientAction::Next => actions.push(UiAction::Next),
+            }
+        }
+        self.dispatch_all(&ctx, actions);
+        if leave && self.ui.ambient.active {
+            self.leave_ambient(&ctx);
+        }
+    }
+
+    fn ambient_timeline(&self) -> Option<&LyricsTimeline> {
+        self.loaded_timeline.as_ref().filter(|t| !t.is_empty())
+    }
+
+    fn refresh_ambient_lyrics(&mut self) {
+        let revision = self.lyrics_revision;
+        if self.ui.ambient.lyrics.is_none_or(|(r, _, _)| r != revision) {
+            let (lang, instrumental) = self.ambient_timeline().map_or((TextLang::Latin, false), |t| {
+                (text::dominant_lang(t.lines().iter().map(|l| l.text.as_str())), desktop_lyrics::is_instrumental(t))
+            });
+            self.ui.ambient.lyrics = Some((revision, lang, instrumental));
+        }
+    }
+
+    /// Keeps the display on while the mode can be seen.
+    pub(crate) fn sync_keep_awake(&mut self, ctx: &egui::Context) {
+        let a = &self.ui.ambient;
+        let on = a.active && !a.asleep && self.config.ambient.keep_display_on && !Self::window_hidden(ctx);
+        self.ui.ambient.awake.set(on);
+    }
+
+    /// When the mode needs its next frame: `None` = at the karaoke frame rate.
+    pub(crate) fn ambient_tick(&self) -> Option<Duration> {
+        let minute = LocalTime::now().map_or(Duration::from_secs(60), LocalTime::to_next_minute);
+        if self.playback_state != PlaybackState::Playing {
+            return Some(minute);
+        }
+        let tick = minute.min(PROGRESS_TICK);
+        let Some(t) = self.ambient_timeline().filter(|_| self.config.ambient.show_lyrics) else { return Some(tick) };
+        let now = desktop_lyrics::lyrics_at(Some(t), true, false, self.config.karaoke, TextLang::Latin, 0, self.play_position_ms);
+        if now.filling {
+            return None;
+        }
+        Some(now.to_next_line.map_or(tick, |ms| tick.min(Duration::from_millis(ms + 5))))
+    }
+}
+
+/// Minutes since 1970.
+pub(crate) fn minute_count() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() / 60)
+}

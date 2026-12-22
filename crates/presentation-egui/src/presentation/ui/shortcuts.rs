@@ -21,6 +21,7 @@ pub const SHORTCUT_LIST: &[(&str, &str)] = &[
     ("Ctrl + L", "shortcut.lyrics"),
     ("Ctrl + Shift + L", "shortcut.desktop_lyrics"),
     ("Ctrl + Alt + L", "shortcut.desktop_lyrics_lock"),
+    ("F11", "shortcut.ambient"),
     ("Ctrl + ,", "shortcut.settings"),
     ("Ctrl + U", "shortcut.queue"),
     ("Alt + ←", "shortcut.back"),
@@ -80,6 +81,9 @@ pub fn global_shortcuts(ctx: &Context) -> Vec<UiAction> {
         }
         if i.consume_shortcut(&cmd(Key::U)) {
             out.push(UiAction::Navigate(Page::Queue));
+        }
+        if i.consume_key(Modifiers::NONE, Key::F11) {
+            out.push(UiAction::ToggleAmbient);
         }
         if i.consume_key(Modifiers::ALT, Key::ArrowLeft) {
             out.push(UiAction::Back);

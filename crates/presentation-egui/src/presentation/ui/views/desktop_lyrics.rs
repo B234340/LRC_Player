@@ -242,7 +242,7 @@ fn colors(pal: &theme::Palette) -> Colors {
 }
 
 /// One line laid out centered, at most `max_rows` rows, cut with "…" beyond.
-fn layout(ui: &Ui, text: &str, font: FontId, wrap: f32, max_rows: usize) -> Arc<Galley> {
+pub(crate) fn layout(ui: &Ui, text: &str, font: FontId, wrap: f32, max_rows: usize) -> Arc<Galley> {
     let mut job = LayoutJob::simple(text.to_owned(), font, Color32::PLACEHOLDER, wrap);
     job.halign = Align::Center;
     job.wrap = TextWrapping { max_width: wrap, max_rows, break_anywhere: false, overflow_character: Some('…') };
@@ -250,7 +250,7 @@ fn layout(ui: &Ui, text: &str, font: FontId, wrap: f32, max_rows: usize) -> Arc<
 }
 
 /// The current line: shrunk (down to [`MIN_FIT`]) to fit one row, wrapped to two rows beyond.
-fn layout_current(ui: &Ui, text: &str, lang: TextLang, size: f32, wrap: f32) -> Arc<Galley> {
+pub(crate) fn layout_current(ui: &Ui, text: &str, lang: TextLang, size: f32, wrap: f32) -> Arc<Galley> {
     let family = text::family_in_context(text, lang, true);
     let natural = ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), FontId::new(size, family.clone()), Color32::PLACEHOLDER));
     let fit = if natural.size().x > wrap { (wrap / natural.size().x).max(MIN_FIT) } else { 1.0 };

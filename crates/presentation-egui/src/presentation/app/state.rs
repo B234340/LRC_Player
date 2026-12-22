@@ -445,6 +445,7 @@ impl GuiApp {
                 exclude_input: String::new(),
                 last_toast: None,
                 window: state.window,
+                ambient: super::ambient::Ambient::new(opts.persist),
                 desktop_lyrics: super::desktop_lyrics::DesktopLyrics::new(state.desktop_lyrics_window),
                 detail_rows: Default::default(),
                 artist_filter: Default::default(),
@@ -613,7 +614,8 @@ impl GuiApp {
             let vp = i.viewport();
             (vp.inner_rect, vp.outer_rect, vp.maximized.unwrap_or(false), vp.minimized.unwrap_or(false))
         });
-        if minimized {
+        // (the size of the always-on display is not the window's own)
+        if minimized || self.ui.ambient.owns_window_size() {
             return;
         }
         // Wayland reports no window position, so `inner_rect` is unknown there; the size

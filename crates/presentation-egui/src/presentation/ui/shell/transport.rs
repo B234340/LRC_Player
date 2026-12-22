@@ -498,6 +498,10 @@ fn desktop_lyrics_button(ui: &mut Ui, props: &TransportProps<'_>, pal: &theme::P
             ui.close();
         }
         ui.separator();
+        if ui.button(tr.t("ambient.start_menu")).clicked() {
+            actions.push(UiAction::ToggleAmbient);
+            ui.close();
+        }
         if ui.button(tr.t("desktop_lyrics.settings")).clicked() {
             actions.push(UiAction::Navigate(Page::Settings));
             ui.close();

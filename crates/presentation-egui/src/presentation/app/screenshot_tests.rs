@@ -1598,6 +1598,7 @@ fn eq_presets_and_compare() {
     }
 }
 
+mod ambient;
 mod lyric_choice;
 mod library_empty;
 mod new_playlist;

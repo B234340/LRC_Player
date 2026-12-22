@@ -1,6 +1,7 @@
 //! Page views.
 
 pub mod album_grid;
+pub mod ambient;
 pub mod desktop_lyrics;
 pub mod eq_auto;
 pub mod eq_compare;

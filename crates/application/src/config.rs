@@ -444,6 +444,38 @@ pub struct Config {
     /// Desktop lyrics: a small always-on-top window with the current line.
     #[serde(default)]
     pub desktop_lyrics: DesktopLyricsSetting,
+    /// Always-on display.
+    #[serde(default)]
+    pub ambient: AmbientSetting,
+}
+
+/// Always-on display (clock, lyrics and track on a black full screen).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AmbientSetting {
+    pub show_clock: bool,
+    pub show_lyrics: bool,
+    /// How bright everything is drawn, `0..=1` (darker: less burn-in).
+    pub brightness: f32,
+    /// The display does not turn off meanwhile.
+    pub keep_display_on: bool,
+}
+
+/// Range of [`AmbientSetting::brightness`].
+pub const AMBIENT_BRIGHTNESS_RANGE: std::ops::RangeInclusive<f32> = 0.2..=1.0;
+
+impl Default for AmbientSetting {
+    fn default() -> Self {
+        Self { show_clock: true, show_lyrics: true, brightness: 0.7, keep_display_on: true }
+    }
+}
+
+impl AmbientSetting {
+    /// Values from a hand-edited file brought into range.
+    pub fn sanitized(self) -> Self {
+        let brightness = if self.brightness.is_finite() { self.brightness } else { Self::default().brightness };
+        Self { brightness: brightness.clamp(*AMBIENT_BRIGHTNESS_RANGE.start(), *AMBIENT_BRIGHTNESS_RANGE.end()), ..self }
+    }
 }
 
 /// Desktop lyrics window settings (geometry lives in `state.json`).
@@ -543,6 +575,7 @@ impl Default for Config {
             parametric_eq: ParametricEqSetting::default(),
             auto_eq: AutoEqSetting::default(),
             desktop_lyrics: DesktopLyricsSetting::default(),
+            ambient: AmbientSetting::default(),
         }
     }
 }
@@ -663,6 +696,17 @@ mod tests {
         assert!(!cfg.parametric_eq.enabled && cfg.parametric_eq.filters.is_empty());
         let back: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert_eq!(back.resampler_taps, 64);
+    }
+
+    #[test]
+    fn ambient_defaults_and_partial_objects() {
+        let old: Config = serde_json::from_str(r#"{"resampler_taps": 32, "preferred_output_device": null}"#).unwrap();
+        assert_eq!(old.ambient, AmbientSetting::default());
+        let partial: Config =
+            serde_json::from_str(r#"{"resampler_taps": 32, "preferred_output_device": null, "ambient": {"show_clock": false, "brightness": 9.0}}"#).unwrap();
+        assert!(!partial.ambient.show_clock && partial.ambient.show_lyrics && partial.ambient.keep_display_on);
+        assert_eq!(partial.ambient.sanitized().brightness, 1.0);
+        assert_eq!(AmbientSetting { brightness: f32::NAN, ..Default::default() }.sanitized(), AmbientSetting::default());
     }
 
     #[test]

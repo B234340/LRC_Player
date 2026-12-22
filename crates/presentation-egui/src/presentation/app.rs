@@ -18,10 +18,12 @@
 //! engine events end them). Nothing is scheduled while paused or stopped; while minimized or
 //! occluded (including a locked session or a display that is off on Windows) only a 1 s
 //! background tick runs. Animations (lyrics scroll easing, toasts, hover fades) request their
-//! own frames only while they run.
+//! own frames only while they run. The always-on display (`app/ambient.rs`) has its own tick
+//! ([`GuiApp::ambient_tick`]).
 //!
 //! [`UiAction`]: crate::presentation::ui::UiAction
 
+mod ambient;
 mod artwork;
 mod cover_batch;
 mod cover_fetch;
@@ -36,6 +38,7 @@ mod eq_compare;
 mod eq_dialogs;
 mod eq_presets;
 mod peq_export;
+mod keep_awake;
 pub(crate) mod library_index;
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]
@@ -257,6 +260,8 @@ pub(crate) struct UiShell {
     /// Last (message, time) toast, to drop identical repeats.
     pub(crate) last_toast: Option<(String, Instant)>,
     pub(crate) window: Option<lrc_player_application::dto::WindowStateDto>,
+    /// Always-on display in the main window (see `app/ambient.rs`).
+    pub(crate) ambient: ambient::Ambient,
     /// Desktop lyrics window (see `app/desktop_lyrics.rs`).
     pub(crate) desktop_lyrics: desktop_lyrics::DesktopLyrics,
     /// Rows of the current detail page (album / artist / playlist), rebuilt on change.
@@ -465,6 +470,7 @@ impl GuiApp {
         self.flush_config_if_due(false);
         // Also from `logic`, so the desktop lyrics window lives on while this one is minimized.
         self.sync_desktop_lyrics(ctx);
+        self.sync_keep_awake(ctx);
         self.schedule_repaint(ctx);
     }
 
@@ -518,7 +524,9 @@ impl GuiApp {
                 // are refreshed by the ~4 fps tick; nothing extra is scheduled for them.
                 let time_based_visible = (self.ui.page == Page::NowPlaying && self.ui.lyric_editor.is_none())
                     || self.ui.right_panel == Some(RightPanel::Lyrics);
-                let tick = if time_based_visible { self.time_based_tick() } else { REPAINT_IDLE_PLAYING };
+                let tick = if self.ui.ambient.is_active() {
+                    self.ambient_tick().unwrap_or(REPAINT_TIME_BASED)
+                } else if time_based_visible { self.time_based_tick() } else { REPAINT_IDLE_PLAYING };
                 let tick = if self.ui.lyric_editor.is_some() { tick.min(REPAINT_LYRIC_EDITOR) } else { tick };
                 if tick == REPAINT_TIME_BASED {
                     // Animating: frames on the refresh-aligned clock shared with the desktop
@@ -531,7 +539,12 @@ impl GuiApp {
             }
             // The position is frozen; the engine event that ends the state wakes the UI.
             PlaybackState::Buffering | PlaybackState::Seeking => ctx.request_repaint_after(REPAINT_IDLE_PLAYING),
-            PlaybackState::Paused | PlaybackState::Stopped => {}
+            PlaybackState::Paused | PlaybackState::Stopped => {
+                // The clock of the always-on display goes on.
+                if let Some(tick) = self.ambient_tick().filter(|_| self.ui.ambient.is_active()) {
+                    ctx.request_repaint_after(tick);
+                }
+            }
         }
     }
 
@@ -631,7 +644,11 @@ impl App for GuiApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.draw_shell(ui);
+        if self.ui.ambient.is_active() {
+            self.ambient_ui(ui);
+        } else {
+            self.draw_shell(ui);
+        }
         startup_cloak::reveal_when_ready(&ctx);
         // After drawing, so actions from this frame's UI are reflected right away.
         self.after_frame(&ctx);

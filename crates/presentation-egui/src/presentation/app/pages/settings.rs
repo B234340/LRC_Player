@@ -103,6 +103,7 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
                     app.save_config();
                 }
             });
+            ambient_rows(app, ui, tr, &mut actions);
         });
 
         // ---------------- library ----------------
@@ -540,6 +541,46 @@ fn sound_quality_rows(app: &mut GuiApp, ui: &mut Ui, tr: Tr) {
         signal_path_view(ui, signal.as_ref(), tr);
     }
     ui.add_space(14.0);
+}
+
+/// Settings → 外観 → 「常時表示」 (the display itself: `app/ambient.rs`).
+fn ambient_rows(app: &mut GuiApp, ui: &mut Ui, tr: Tr, actions: &mut Vec<UiAction>) {
+    use lrc_player_application::config::AMBIENT_BRIGHTNESS_RANGE;
+    let pal = theme::palette(ui);
+    let r = ui.available_rect_before_wrap();
+    ui.painter().hline(r.x_range(), r.top(), egui::Stroke::new(1.0, pal.border));
+    ui.add_space(12.0);
+    ui.label(egui::RichText::new(tr.t("settings.ambient")).color(pal.text).strong());
+    ui.add_space(2.0);
+    ui.add(egui::Label::new(theme::caption(ui, tr.t("settings.ambient_hint"))).wrap());
+    ui.add_space(4.0);
+    settings_row(ui, true, tr.t("settings.ambient_start_title"), Some(tr.t("settings.ambient_start_hint")), |ui| {
+        if button(ui, ButtonKind::Secondary, Some(Icon::OpenWindow), tr.t("settings.ambient_start")).clicked() {
+            actions.push(UiAction::ToggleAmbient);
+        }
+    });
+    let (mut save, mut save_soon) = (false, false);
+    let a = &mut app.config.ambient;
+    settings_row(ui, false, tr.t("settings.ambient_clock"), None, |ui| save |= toggle_switch(ui, &mut a.show_clock).changed());
+    settings_row(ui, false, tr.t("settings.ambient_lyrics"), None, |ui| save |= toggle_switch(ui, &mut a.show_lyrics).changed());
+    settings_row(ui, false, tr.t("settings.ambient_brightness"), Some(tr.t("settings.ambient_brightness_hint")), |ui| {
+        let (lo, hi) = (*AMBIENT_BRIGHTNESS_RANGE.start() * 100.0, *AMBIENT_BRIGHTNESS_RANGE.end() * 100.0);
+        let mut pct = (a.brightness * 100.0).round();
+        ui.spacing_mut().slider_width = slider_width(ui, 160.0);
+        let resp = ui.add(egui::Slider::new(&mut pct, lo..=hi).step_by(5.0).fixed_decimals(0).suffix(" %"));
+        if resp.changed() {
+            a.brightness = pct / 100.0;
+            save_soon = true;
+        }
+    });
+    settings_row(ui, false, tr.t("settings.ambient_keep_on"), Some(tr.t("settings.ambient_keep_on_hint")), |ui| {
+        save |= toggle_switch(ui, &mut a.keep_display_on).changed();
+    });
+    if save {
+        app.save_config();
+    } else if save_soon {
+        app.save_config_soon();
+    }
 }
 
 /// Settings → 歌詞 → 「デスクトップ歌詞」 (the window itself: `app/desktop_lyrics.rs`).

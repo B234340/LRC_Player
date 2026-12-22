@@ -45,6 +45,14 @@ lrc_player_shared = { path = "../../shared/contracts" }
 [target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))'.dependencies]
 winit = { version = "0.30", default-features = false, features = ["wayland-dlopen", "wayland-csd-adwaita"] }
 
+[target.'cfg(unix)'.dependencies]
+# Local time (`local_time.rs`).
+libc = "0.2"
+
+# Keeps the display on during the always-on display (app/keep_awake.rs); the same zbus souvlaki uses.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+
 [target.'cfg(windows)'.dependencies.winapi]
 version = "0.3.9"
 # windef/minwindef/commctrl/basetsd: window procedure subclassing in app/window_scale.rs.
@@ -52,7 +60,8 @@ version = "0.3.9"
 # shell cloak of another virtual desktop (app/window_scale.rs).
 # winnt: GUID_SESSION_DISPLAY_STATUS (display on / off notifications, app/window_scale.rs). The
 # session lock notifications (wtsapi32) are declared by hand there: winapi lacks them.
-features = ["winuser", "windef", "minwindef", "dwmapi", "commctrl", "basetsd", "winnt"]
+# winbase: SetThreadExecutionState (app/keep_awake.rs). sysinfoapi/minwinbase: GetLocalTime.
+features = ["winuser", "windef", "minwindef", "dwmapi", "commctrl", "basetsd", "winnt", "winbase", "sysinfoapi", "minwinbase"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

@@ -163,6 +163,56 @@ pub(crate) fn overlay_lines(timeline: &LyricsTimeline, position_ms: u64) -> Over
     }
 }
 
+/// What to show of the lyrics at a position, and when that changes.
+pub(crate) struct LyricsAt<'a> {
+    pub content: DesktopLyricsContent<'a>,
+    /// A karaoke line is still filling (needs the full frame rate).
+    pub filling: bool,
+    pub to_next_line: Option<u64>,
+}
+
+/// The lines at a position as the desktop lyrics and the always-on display draw them.
+pub(crate) fn lyrics_at(
+    timeline: Option<&LyricsTimeline>,
+    has_track: bool,
+    instrumental: bool,
+    karaoke: bool,
+    lang: TextLang,
+    revision: u64,
+    position_ms: u64,
+) -> LyricsAt<'_> {
+    let still = |content| LyricsAt { content, filling: false, to_next_line: None };
+    let t = match timeline {
+        _ if !has_track => return still(DesktopLyricsContent::NoTrack),
+        None => return still(DesktopLyricsContent::NoLyrics),
+        Some(_) if instrumental => return still(DesktopLyricsContent::Instrumental),
+        Some(t) => t,
+    };
+    let l = overlay_lines(t, position_ms);
+    let lines = t.lines();
+    let current = l.current.map(|i| OverlayLine {
+        text: &lines[i].text,
+        karaoke: karaoke && lines[i].is_karaoke(),
+        highlighted_chars: l.highlighted_chars,
+    });
+    let slot = match (l.current, l.intro) {
+        (Some(i), _) => i as u64,
+        (None, true) => u64::from(u32::MAX),
+        (None, false) => u64::from(u32::MAX) - 1 - l.next.unwrap_or(0) as u64,
+    };
+    LyricsAt {
+        content: DesktopLyricsContent::Lyrics {
+            current,
+            intro: l.intro,
+            next: l.next.map(|i| lines[i].text.as_str()),
+            line_key: revision.wrapping_shl(32) ^ slot,
+            lang,
+        },
+        filling: current.is_some_and(|c| c.karaoke && c.highlighted_chars < lines[l.current.unwrap_or(0)].char_count as f32),
+        to_next_line: ms_to_next_line(t, position_ms),
+    }
+}
+
 /// Milliseconds of playback until the next line starts (for the repaint schedule).
 pub(crate) fn ms_to_next_line(timeline: &LyricsTimeline, position_ms: u64) -> Option<u64> {
     let t = timeline.lyric_time_ms(position_ms);
@@ -690,36 +740,8 @@ fn overlay_ui(ui: &mut egui::Ui, class: ViewportClass, shared: &Arc<Mutex<Shared
     let position = smooth_position(sh.shown_pos, feed.sample.at_time(now));
     sh.shown_pos = Some(position);
 
-    let mut karaoke_line = false;
-    let mut to_next = None;
-    let content = match (&feed.timeline, feed.has_track) {
-        (_, false) => DesktopLyricsContent::NoTrack,
-        (None, true) => DesktopLyricsContent::NoLyrics,
-        (Some(_), true) if feed.instrumental => DesktopLyricsContent::Instrumental,
-        (Some(t), true) => {
-            let l = overlay_lines(t, position);
-            let lines = t.lines();
-            let current = l.current.map(|i| OverlayLine {
-                text: &lines[i].text,
-                karaoke: feed.karaoke && lines[i].is_karaoke(),
-                highlighted_chars: l.highlighted_chars,
-            });
-            karaoke_line = current.is_some_and(|c| c.karaoke && c.highlighted_chars < lines[l.current.unwrap_or(0)].char_count as f32);
-            to_next = ms_to_next_line(t, position);
-            let slot = match (l.current, l.intro) {
-                (Some(i), _) => i as u64,
-                (None, true) => u64::from(u32::MAX),
-                (None, false) => u64::from(u32::MAX) - 1 - l.next.unwrap_or(0) as u64,
-            };
-            DesktopLyricsContent::Lyrics {
-                current,
-                intro: l.intro,
-                next: l.next.map(|i| lines[i].text.as_str()),
-                line_key: feed.revision.wrapping_shl(32) ^ slot,
-                lang: feed.lang,
-            }
-        }
-    };
+    let LyricsAt { content, filling: karaoke_line, to_next_line: to_next } =
+        lyrics_at(feed.timeline.as_deref(), feed.has_track, feed.instrumental, feed.karaoke, feed.lang, feed.revision, position);
     let props = DesktopLyricsProps {
         content,
         title: &feed.title,

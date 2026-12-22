@@ -1,6 +1,7 @@
 //! Unit tests for GUI-side logic that does not need a window.
 
 mod albums;
+mod ambient;
 mod library_empty;
 mod new_playlist;
 mod queue_order;
