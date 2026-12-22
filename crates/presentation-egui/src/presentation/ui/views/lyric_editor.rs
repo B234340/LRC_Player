@@ -28,6 +28,10 @@ use crate::presentation::ui::{
 /// Page width the tools need beside each other; with less, a side panel is not shown.
 pub const MIN_WIDTH: f32 = 440.0;
 
+/// Below this width the header and the tap bar take two rows.
+const NARROW: f32 = 430.0;
+/// Lines that are always in view.
+const MIN_ROWS: f32 = 4.0;
 const NUMBER_W: f32 = 40.0;
 const TIME_W: f32 = 82.0;
 
@@ -123,21 +127,29 @@ impl LyricEditorViewState {
 
 pub fn lyric_editor(ui: &mut Ui, props: &LyricEditorProps<'_>, state: &mut LyricEditorViewState) -> Vec<UiAction> {
     let mut out = Vec::new();
+    // Scrolls as a whole where the list would get too low (small window, several notices).
+    let page_h = ui.available_height();
+    egui::ScrollArea::vertical().id_salt("lyric_editor_page").auto_shrink(false).show(ui, |ui| page(ui, page_h, props, state, &mut out));
+    out.into_iter().map(UiAction::LyricEditor).collect()
+}
+
+fn page(ui: &mut Ui, page_h: f32, props: &LyricEditorProps<'_>, state: &mut LyricEditorViewState, out: &mut Vec<LyricEditorAction>) {
+    let bottom = ui.cursor().top() + page_h;
     ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
-    header(ui, props, &mut out);
-    notices(ui, props, &mut out);
-    tap_bar(ui, props, &mut out);
+    header(ui, props, out);
+    notices(ui, props, out);
+    tap_bar(ui, props, out);
     ui.add_space(2.0);
 
-    let list_h = (ui.available_height() - state.footer_h.unwrap_or(90.0) - 6.0).max(ROW_HEIGHT * 2.0);
+    let list_h = (bottom - ui.cursor().top() - state.footer_h.unwrap_or(90.0) - 6.0).max(ROW_HEIGHT * MIN_ROWS);
     let list = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), list_h));
     let mut list_ui = ui.new_child(UiBuilder::new().max_rect(list).id_salt("lyric_editor_list"));
-    line_list(&mut list_ui, props, state, &mut out);
+    line_list(&mut list_ui, props, state, out);
     ui.allocate_rect(list, Sense::hover());
 
     let footer = ui
         .vertical(|ui| {
-            tools(ui, props, &mut out);
+            tools(ui, props, out);
             // (rows as tall as their text)
             ui.spacing_mut().interact_size.y = 0.0;
             key_list(ui, props.tr);
@@ -149,12 +161,16 @@ pub fn lyric_editor(ui: &mut Ui, props: &LyricEditorProps<'_>, state: &mut Lyric
         state.footer_h = Some(footer);
         ui.ctx().request_repaint();
     }
-    out.into_iter().map(UiAction::LyricEditor).collect()
 }
 
 fn header(ui: &mut Ui, props: &LyricEditorProps<'_>, out: &mut Vec<LyricEditorAction>) {
-    let (tr, pal) = (props.tr, theme::palette(ui));
-    ui.allocate_ui_with_layout(vec2(ui.available_width(), 44.0), Layout::right_to_left(Align::Center), |ui| {
+    let narrow = ui.available_width() < NARROW;
+    if narrow {
+        title(ui, props);
+    }
+    let height = if narrow { 32.0 } else { 44.0 };
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), height), Layout::right_to_left(Align::Center), |ui| {
+        let tr = props.tr;
         if button(ui, ButtonKind::Ghost, None, tr.t("dialog.close")).clicked() {
             out.push(LyricEditorAction::Close);
         }
@@ -164,23 +180,30 @@ fn header(ui: &mut Ui, props: &LyricEditorProps<'_>, out: &mut Vec<LyricEditorAc
         }
         ui.add_space(4.0);
         let style = |enabled| IconButtonStyle { enabled, ..Default::default() };
-        if icon_button_ex(ui, Icon::Redo, 16.0, style(props.can_redo), tr.t("lyric_edit.redo")).clicked() {
+        if icon_button_ex(ui, Icon::Redo, 16.0, style(props.can_redo), &platform_keys(tr.t("lyric_edit.redo"))).clicked() {
             out.push(LyricEditorAction::Redo);
         }
-        if icon_button_ex(ui, Icon::Undo, 16.0, style(props.can_undo), tr.t("lyric_edit.undo")).clicked() {
+        if icon_button_ex(ui, Icon::Undo, 16.0, style(props.can_undo), &platform_keys(tr.t("lyric_edit.undo"))).clicked() {
             out.push(LyricEditorAction::Undo);
         }
-        ui.with_layout(Layout::top_down(Align::Min), |ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.add(egui::Label::new(theme::title(ui, tr.t("lyric_edit.title")).color(pal.text)).truncate());
-            let mut sub = LayoutJob::default();
-            if props.dirty {
-                text::append(&mut sub, tr.t("lyric_edit.unsaved"), theme::size::CAPTION, false, pal.warning);
-                text::append(&mut sub, "  ", theme::size::CAPTION, false, pal.text_muted);
-            }
-            text::append(&mut sub, props.title, theme::size::CAPTION, false, pal.text_muted);
-            ui.add(egui::Label::new(sub).truncate());
-        });
+        if !narrow {
+            ui.with_layout(Layout::top_down(Align::Min), |ui| title(ui, props));
+        }
+    });
+}
+
+fn title(ui: &mut Ui, props: &LyricEditorProps<'_>) {
+    let (tr, pal) = (props.tr, theme::palette(ui));
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.add(egui::Label::new(theme::title(ui, tr.t("lyric_edit.title")).color(pal.text)).truncate());
+        let mut sub = LayoutJob::default();
+        if props.dirty {
+            text::append(&mut sub, tr.t("lyric_edit.unsaved"), theme::size::CAPTION, false, pal.warning);
+            text::append(&mut sub, "  ", theme::size::CAPTION, false, pal.text_muted);
+        }
+        text::append(&mut sub, props.title, theme::size::CAPTION, false, pal.text_muted);
+        ui.add(egui::Label::new(sub).truncate());
     });
 }
 
@@ -238,26 +261,48 @@ fn notice(ui: &mut Ui, message: &str, action: Option<&str>) -> bool {
 }
 
 fn tap_bar(ui: &mut Ui, props: &LyricEditorProps<'_>, out: &mut Vec<LyricEditorAction>) {
+    if ui.available_width() < NARROW {
+        tap_button(ui, props, out);
+        ui.horizontal(|ui| tap_status(ui, props));
+    } else {
+        ui.horizontal(|ui| {
+            tap_button(ui, props, out);
+            ui.add_space(6.0);
+            tap_status(ui, props);
+        });
+    }
+}
+
+fn tap_button(ui: &mut Ui, props: &LyricEditorProps<'_>, out: &mut Vec<LyricEditorAction>) {
+    let tr = props.tr;
+    let (icon, label) = if props.playing { (Icon::ArrowDownToLine, "lyric_edit.tap") } else { (Icon::Play, "lyric_edit.tap_play") };
+    let ready = !props.away && (props.selected.is_some() || !props.playing);
+    let tap = ui.add_enabled_ui(ready, |ui| button_sized(ui, ButtonKind::Primary, Some(icon), tr.t(label), 210.0)).inner;
+    tap.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ready, tr.t(label)));
+    // It counts when the mouse button goes down, like the key: the release comes about 0.1 s
+    // later. A click without the mouse (Enter, screen reader) has no release.
+    let (pressed, released) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_released()));
+    let down = pressed && tap.is_pointer_button_down_on();
+    let click = tap.clicked() && (pressed || !released);
+    if down || click {
+        out.push(LyricEditorAction::Tap);
+    }
+    tap.on_hover_text(tr.t("lyric_edit.tap_hint"));
+}
+
+fn tap_status(ui: &mut Ui, props: &LyricEditorProps<'_>) {
     let (tr, pal) = (props.tr, theme::palette(ui));
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
-        let (icon, label) = if props.playing { (Icon::ArrowDownToLine, "lyric_edit.tap") } else { (Icon::Play, "lyric_edit.tap_play") };
-        let ready = !props.away && (props.selected.is_some() || !props.playing);
-        let tap = ui.add_enabled_ui(ready, |ui| button_sized(ui, ButtonKind::Primary, Some(icon), tr.t(label), 210.0)).inner;
-        if tap.on_hover_text(tr.t("lyric_edit.tap_hint")).clicked() {
-            out.push(LyricEditorAction::Tap);
-        }
-        let position = if props.away { "--:--.--".to_owned() } else { format_lyric_time(props.position_ms / 10 * 10) };
-        ui.label(egui::RichText::new(position).monospace().size(15.0).color(pal.text));
-        let (status, color) = if props.untimed > 0 {
-            (tr.f("lyric_edit.remaining", &[&format_count(props.untimed)]), pal.text_muted)
-        } else if props.lines.is_empty() {
-            (String::new(), pal.text_muted)
-        } else {
-            (tr.t("lyric_edit.all_timed").to_owned(), pal.success)
-        };
-        ui.label(egui::RichText::new(status).size(12.5).color(color));
-    });
+    ui.spacing_mut().item_spacing.x = 10.0;
+    let position = if props.away { "--:--.--".to_owned() } else { format_lyric_time(props.position_ms / 10 * 10) };
+    ui.label(egui::RichText::new(position).monospace().size(15.0).color(pal.text));
+    let (status, color) = if props.untimed > 0 {
+        (tr.f("lyric_edit.remaining", &[&format_count(props.untimed)]), pal.text_muted)
+    } else if props.lines.is_empty() {
+        (String::new(), pal.text_muted)
+    } else {
+        (tr.t("lyric_edit.all_timed").to_owned(), pal.success)
+    };
+    ui.label(egui::RichText::new(status).size(12.5).color(color));
 }
 
 fn line_list(ui: &mut Ui, props: &LyricEditorProps<'_>, state: &mut LyricEditorViewState, out: &mut Vec<LyricEditorAction>) {

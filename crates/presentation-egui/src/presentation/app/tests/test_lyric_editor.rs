@@ -98,6 +98,23 @@ impl T {
         out.viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.commands.clone()).unwrap_or_default()
     }
 
+    /// Where the widget with this label is.
+    fn center_of(&mut self, label: &str) -> egui::Pos2 {
+        self.ctx.enable_accesskit();
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0)));
+        let input = egui::RawInput { screen_rect, ..Default::default() };
+        let mut frame = eframe::Frame::_new_kittest();
+        let app = &mut self.app;
+        let out = self.ctx.run_ui(input, |ui| {
+            eframe::App::logic(app, ui.ctx(), &mut frame);
+            eframe::App::ui(app, ui, &mut frame);
+        });
+        let update = out.platform_output.accesskit_update.expect("accessibility tree");
+        let node = update.nodes.iter().find(|(_, n)| n.label() == Some(label)).unwrap_or_else(|| panic!("no {label}"));
+        let b = node.1.bounds().expect("bounds");
+        egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)
+    }
+
     fn close_window(&mut self) -> Vec<egui::ViewportCommand> {
         let mut input = egui::RawInput::default();
         input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
@@ -422,6 +439,29 @@ fn keys_have_their_editor_meaning() {
 
     t.key(Key::P, Modifiers::NONE);
     assert!(!t.app.is_playing());
+}
+
+/// The release of the mouse button comes later than the beat.
+#[test]
+fn the_button_stamps_when_it_is_pressed_not_when_it_is_released() {
+    let mut t = T::opened("one\ntwo\nthree\n");
+    t.frame(vec![]);
+    let pos = t.center_of(Tr::JA.t("lyric_edit.tap"));
+    let button = |pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    t.frame(vec![Event::PointerMoved(pos)]);
+    t.app.play_position_ms = 1_000;
+    t.frame(vec![button(true)]);
+    assert_eq!(t.times(), [Some(1_000), None, None]);
+    t.app.play_position_ms = 1_150;
+    t.frame(vec![]);
+    t.frame(vec![button(false)]);
+    t.frame(vec![]);
+    assert_eq!(t.times(), [Some(1_000), None, None], "once");
+    // Both within one frame.
+    t.app.play_position_ms = 2_000;
+    t.frame(vec![button(true), button(false)]);
+    t.frame(vec![]);
+    assert_eq!(t.times(), [Some(1_000), Some(2_000), None]);
 }
 
 #[test]
