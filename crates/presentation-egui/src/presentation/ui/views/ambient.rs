@@ -3,7 +3,7 @@
 //! behind) with a clock. Drawn by the app itself (`app/ambient.rs`) and by the screen saver.
 //!
 //! Against burn-in the text is a warm, softened white, everything is dimmed (`brightness`) and
-//! drifts slowly ([`drift`]), the parts change sides with every track, and the
+//! moves all the time ([`drift`]), the parts change sides with every track, and the
 //! background can be black. The pointer and the controls show only for a moment after the mouse
 //! moved.
 //!
@@ -468,7 +468,11 @@ pub fn ambient_view(ui: &mut Ui, props: &AmbientProps<'_>, state: &mut AmbientVi
 
     if let Some(notice) = props.notice {
         let font = text::font_id(notice, 18.0 * u.max(0.7), true);
-        content.painter().text(full.right_top() + vec2(-48.0, 40.0) * u, Align2::RIGHT_TOP, notice, font, TEXT);
+        // (on its own ground: the picture may be below it)
+        let galley = layout(&content, notice, font, full.width() * 0.5, 1);
+        let r = Align2::RIGHT_TOP.anchor_size(full.right_top() + vec2(-40.0, 32.0) * u, galley.size() + vec2(32.0, 16.0) * u);
+        content.painter().rect_filled(r, r.height() / 2.0, Color32::from_gray(28));
+        content.painter().galley(pos2(r.center().x, r.center().y - galley.size().y / 2.0), galley, TEXT);
     }
 
     // ---- controls (not dimmed: they are there for a moment) ----
@@ -559,7 +563,7 @@ fn clock(ui: &Ui, t: LocalTime, lang: Lang, rect: Rect, u: f32, wide: bool, lyri
         // Beside the time; a long one (English) gets smaller to fit.
         let (x, size) = (r.right() + 24.0 * u, 34.0 * u);
         let natural = text::galley(ui, date.clone(), size, false, MUTED, f32::INFINITY).size().x;
-        let size = size * ((rect.right() - x) / natural.max(1.0)).clamp(0.5, 1.0);
+        let size = size * ((rect.right() - x) / natural.max(1.0)).clamp(0.3, 1.0);
         ui.painter().text(pos2(x, r.bottom() - 25.0 * u), Align2::LEFT_BOTTOM, &date, text::font_id(&date, size, false), MUTED);
     }
 }

@@ -43,7 +43,10 @@ fn ambient_display() {
             with_app(&mut h, |a| a.config.ambient.show_backdrop = false);
             shoot(&mut h, &format!("ambient_black_{w}x{ht}_{tag}"));
             with_app(&mut h, |a| a.config.ambient.show_backdrop = true);
-            with_app(&mut h, |a| a.ui.ambient.view.hold_controls());
+            with_app(&mut h, |a| {
+                a.ui.ambient.view.hold_controls();
+                a.ui.show_volume_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+            });
             shoot(&mut h, &format!("ambient_controls_{w}x{ht}_{tag}"));
             with_app(&mut h, |a| a.config.ambient.show_lyrics = false);
             shoot(&mut h, &format!("ambient_track_{w}x{ht}_{tag}"));
