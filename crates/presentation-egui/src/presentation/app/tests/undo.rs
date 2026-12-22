@@ -3,11 +3,14 @@
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use lrc_player_application::infrastructure::lyrics::LyricDocument;
 use lrc_player_domain::model::PlaybackState;
 
 use super::shell_input::T;
 use super::{run_frame, test_app, write_wav};
 use crate::presentation::app::{GuiApp, RepeatMode};
+use crate::presentation::ui::actions::EqCompareSource;
+use crate::presentation::ui::views::lyric_editor::LyricEditorAction;
 use crate::presentation::ui::{Page, UiAction};
 
 fn names(n: std::ops::Range<usize>) -> Vec<String> {
@@ -169,7 +172,9 @@ fn a_later_queue_edit_withdraws_the_undo() {
 fn shuffle_switched_after_a_removal_does_not_get_in_the_way() {
     for start in [false, true] {
         let mut t = playing(start);
-        t.app.dispatch(&t.ctx, UiAction::QueueRemove(0));
+        // (not the playing one)
+        let index = usize::from(t.app.current_queue_index == Some(0));
+        t.app.dispatch(&t.ctx, UiAction::QueueRemove(index));
         t.app.set_shuffle(!start);
         if start {
             t.app.set_shuffle(true);
@@ -256,6 +261,23 @@ fn the_engine_follows_an_undone_queue_edit() {
     assert_eq!(app.pending_next, Some((1, c.clone())));
     let action = id(&mut app);
     app.dispatch(&ctx, action);
+    assert_eq!(app.pending_next, successor);
+
+    // An open timing editor keeps the queue from moving on, and an EQ comparison goes on.
+    let (track, doc) = (a.clone(), LyricDocument::parse("[00:01.00]one\n", 0));
+    app.start_lyric_editor(track, "a".into(), doc);
+    let mut eq = app.eq();
+    (eq.enabled, eq.bands_db[8]) = (true, 2.0);
+    app.set_eq(eq);
+    app.start_eq_compare(EqCompareSource::Current, EqCompareSource::Off, false);
+    assert!(app.pending_next.is_none() && app.eq_compare.is_some());
+    app.queue_clear();
+    let action = id(&mut app);
+    app.dispatch(&ctx, action);
+    assert_eq!((app.queue.len(), app.play_path.as_str()), (3, a.as_str()));
+    assert!(app.pending_next.is_none() && app.eq_compare.is_some() && app.ui.lyric_editor.is_some());
+    app.end_eq_compare();
+    app.dispatch(&ctx, UiAction::LyricEditor(LyricEditorAction::Close));
     assert_eq!(app.pending_next, successor);
 
     // Replaced while paused at 7 s: paused at 7 s again.
