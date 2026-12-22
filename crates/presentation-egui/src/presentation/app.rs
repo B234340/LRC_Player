@@ -58,6 +58,7 @@ pub mod scan_status;
 mod seek;
 mod shell;
 mod sleep_timer;
+mod sound_tools;
 mod spectrum;
 mod state;
 mod track_info;

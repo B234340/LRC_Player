@@ -350,8 +350,8 @@ const CROSSFADE_CHOICES_MS: [u32; 7] = [0, 2_000, 4_000, 6_000, 8_000, 10_000, 1
 const NORM_MODES: [NormalizationMode; 3] = [NormalizationMode::Off, NormalizationMode::Track, NormalizationMode::Album];
 const XFEED_LEVELS: [CrossfeedLevel; 3] = [CrossfeedLevel::Weak, CrossfeedLevel::Medium, CrossfeedLevel::Strong];
 
-/// Settings → 音質: normalization (+ library analysis), crossfeed, auto headroom, dither,
-/// exclusive mode (Windows), the device options (macOS) and the live signal path.
+/// Settings → 音質: normalization (+ library analysis), crossfeed, channel tools, low-volume
+/// compensation (`app/sound_tools.rs`), auto headroom, dither, exclusive mode (Windows), the device options (macOS) and the live signal path.
 fn sound_quality_rows(app: &mut GuiApp, ui: &mut Ui, tr: Tr) {
     let pal = theme::palette(ui);
     let norm = app.normalization();
@@ -442,6 +442,9 @@ fn sound_quality_rows(app: &mut GuiApp, ui: &mut Ui, tr: Tr) {
         let next = Crossfeed { enabled: on.unwrap_or(xf.enabled), level: level.unwrap_or(xf.level) };
         app.set_crossfeed(next);
     });
+
+    app.channel_tools_rows(ui, tr);
+    app.volume_compensation_rows(ui, tr);
 
     // ---- auto headroom ----
     settings_row(ui, false, tr.t("settings.auto_headroom"), Some(tr.t("settings.auto_headroom_hint")), |ui| {

@@ -1599,3 +1599,4 @@ fn eq_presets_and_compare() {
 }
 
 mod lyric_editor;
+mod sound_tools;

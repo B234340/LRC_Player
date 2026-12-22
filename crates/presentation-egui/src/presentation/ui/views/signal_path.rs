@@ -1,11 +1,14 @@
 //! Signal-path display: the audible track's chain from the file to the device
-//! (source → resampling → normalization → EQ → parametric EQ → crossfeed → headroom → volume
-//! → output) with a quality badge. Used in Settings → 音質 and in the transport popover.
+//! (source → resampling → normalization → EQ → parametric EQ → crossfeed → channel tools →
+//! headroom → low-volume compensation → volume → output) with a quality badge. The channel tools
+//! and the compensation are listed only while they are active. Used in Settings → 音質 and in the transport popover.
 
 use eframe::egui::{self, pos2, vec2, Align, Color32, FontId, Layout, RichText, Sense, Stroke, Ui};
 
 use crate::presentation::ui::{i18n::Tr, theme};
-use lrc_player_application::infrastructure::audio::engine::{CrossfeedLevel, GainSource, ResamplerKind, SignalPath};
+use lrc_player_application::infrastructure::audio::engine::{
+    ChannelSwap, ChannelTools, CrossfeedLevel, GainSource, LowVolumeBoost, ResamplerKind, SignalPath,
+};
 
 /// Overall verdict for a signal path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +88,40 @@ fn db_text(db: f32) -> String {
     if db.abs() < 0.05 { "0 dB".into() } else { format!("{db:+.1} dB") }
 }
 
+/// "Center", "Left 20", "Right 100" for a balance of -1 ..= 1.
+pub fn balance_text(balance: f32, tr: Tr) -> String {
+    let percent = (balance * 100.0).round();
+    if percent == 0.0 {
+        return tr.t("channel.center").to_owned();
+    }
+    let side = if percent < 0.0 { "channel.left" } else { "channel.right" };
+    format!("{} {}", tr.t(side), percent.abs())
+}
+
+/// The boost of the low-volume compensation.
+pub fn boost_text(boost: LowVolumeBoost, tr: Tr) -> String {
+    tr.f("signal.boost", &[&db_text(boost.low_db), &db_text(boost.high_db)])
+}
+
+fn channel_tools_text(tools: &ChannelTools, tr: Tr) -> String {
+    let mut parts = Vec::new();
+    match tools.swap {
+        ChannelSwap::Off => {}
+        ChannelSwap::AfterEq => parts.push(tr.t("signal.swap_after").to_owned()),
+        ChannelSwap::BeforeEq => parts.push(tr.t("signal.swap_before").to_owned()),
+    }
+    match (tools.invert_left, tools.invert_right) {
+        (false, false) => {}
+        (true, false) => parts.push(tr.t("signal.invert_left").to_owned()),
+        (false, true) => parts.push(tr.t("signal.invert_right").to_owned()),
+        (true, true) => parts.push(tr.t("signal.invert_both").to_owned()),
+    }
+    if tools.balance != 0.0 {
+        parts.push(tr.f("signal.balance", &[&balance_text(tools.balance, tr)]));
+    }
+    parts.join(" · ")
+}
+
 struct Stage {
     label: &'static str,
     detail: String,
@@ -151,8 +188,14 @@ fn stages(s: &SignalPath, tr: Tr) -> Vec<Stage> {
         CrossfeedLevel::Strong => tr.t("crossfeed.strong"),
     });
     v.push(Stage { label: tr.t("signal.crossfeed"), detail: xf.map(str::to_string).unwrap_or_else(|| off.clone()), active: xf.is_some(), warn: false, hint: None });
+    if let Some(tools) = &s.channel_tools {
+        v.push(Stage { label: tr.t("signal.channels"), detail: channel_tools_text(tools, tr), active: true, warn: false, hint: None });
+    }
     let hr = s.headroom_db.abs() >= 0.05;
     v.push(Stage { label: tr.t("signal.headroom"), detail: if hr { db_text(s.headroom_db) } else { "0 dB".into() }, active: hr, warn: false, hint: None });
+    if let Some(boost) = s.low_volume {
+        v.push(Stage { label: tr.t("signal.low_volume"), detail: boost_text(boost, tr), active: true, warn: false, hint: None });
+    }
     let vol_detail = if s.volume <= 0.0 {
         tr.t("signal.muted").to_string()
     } else if s.volume_active {
@@ -351,6 +394,22 @@ mod tests {
         let st = stages(&s, tr);
         assert_eq!(st[5].detail, tr.t("crossfeed.strong"));
         assert!(st[7].warn);
+    }
+
+    #[test]
+    fn channel_tools_and_compensation_are_listed_while_active() {
+        let mut s = sample(false, false);
+        s.channel_tools = Some(ChannelTools { swap: ChannelSwap::AfterEq, balance: -0.2, invert_left: true, invert_right: false });
+        s.low_volume = Some(LowVolumeBoost { low_db: 6.0, high_db: 3.0 });
+        let st = stages(&s, Tr::EN);
+        let row = |label: &str| st.iter().position(|st| st.label == label).unwrap();
+        assert_eq!(st[row("Channels")].detail, "Swapped (after EQ) · Left inverted · Balance: Left 20");
+        assert_eq!(st[row("Low-volume boost")].detail, "Bass +6.0 dB · Treble +3.0 dB");
+        assert!(row("Crossfeed") < row("Channels") && row("Channels") < row("Low-volume boost"));
+        assert!(row("Low-volume boost") < row("Volume"));
+        s.channel_tools = Some(ChannelTools { invert_left: true, invert_right: true, ..Default::default() });
+        assert_eq!(channel_tools_text(&s.channel_tools.unwrap(), Tr::JA), "左右とも極性を反転");
+        assert_eq!([-1.0, 0.0, 0.07].map(|b| balance_text(b, Tr::JA)), ["左 100", "中央", "右 7"]);
     }
 
     #[test]

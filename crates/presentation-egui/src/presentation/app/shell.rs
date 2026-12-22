@@ -496,7 +496,13 @@ impl GuiApp {
                     if blind {
                         ui.add(egui::Label::new(theme::muted(ui, tr.t("signal.hidden_blind"))).wrap());
                     } else {
-                        signal_path_view(ui, signal.as_ref(), tr);
+                        // Scrolls when it does not fit above the transport bar (small window, many stages).
+                        let chrome = shell::transport::HEIGHT + 8.0 + 16.0 + 32.0 + 84.0;
+                        let max_height = (ctx.content_rect().height() - chrome).max(120.0);
+                        egui::ScrollArea::vertical().id_salt("signal_popover_scroll").max_height(max_height).show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            signal_path_view(ui, signal.as_ref(), tr);
+                        });
                     }
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {

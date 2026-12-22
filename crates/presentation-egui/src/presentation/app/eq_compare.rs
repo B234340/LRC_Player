@@ -16,8 +16,10 @@
 //! outcome, nothing the UI gets tells which is which: [`EqCompareStatus::candidates`],
 //! [`GuiApp::signal_path`] and [`GuiApp::spectrum_tap`] are `None`.
 
-use lrc_player_application::dto::EqSetup;
-use lrc_player_application::infrastructure::audio::engine::{eq_loudness, match_eq_loudness, EqSettings, ParametricEq};
+use lrc_player_application::dto::{volume_to_linear, EqSetup};
+use lrc_player_application::infrastructure::audio::engine::{
+    eq_loudness_at_volume, match_eq_loudness, EqSettings, LowVolumeBoost, LowVolumeCompensation, ParametricEq,
+};
 use lrc_player_application::usecases::eq_presets::EqPresetError;
 
 use super::eq_presets::engine_eqs;
@@ -45,8 +47,18 @@ pub(crate) struct EqCompare {
     blind: bool,
     /// Answers so far, per candidate; shown once `blind` is over.
     results: EqCompareResults,
-    /// Sample rate and auto headroom the trims are for.
-    matched_for: (u32, bool),
+    /// What the trims are for.
+    matched_for: MatchedFor,
+}
+
+/// What the loudness of a candidate depends on besides its EQs.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct MatchedFor {
+    rate: u32,
+    auto_headroom: bool,
+    /// The low-volume compensation: the same for both sides, but it changes how much their
+    /// bass and treble count.
+    boost: Option<LowVolumeBoost>,
 }
 
 impl EqCompare {
@@ -59,11 +71,13 @@ impl EqCompare {
         &self.candidates[self.index(self.playing)]
     }
 
-    fn match_loudness(&mut self, rate: u32, auto_headroom: bool) {
+    /// `volume` (linear) is where `low_volume` has the boost of `matched_for`.
+    fn match_loudness(&mut self, matched_for: MatchedFor, low_volume: &LowVolumeCompensation, volume: f32) {
+        let MatchedFor { rate, auto_headroom, .. } = matched_for;
         let [a, b] = &mut self.candidates;
-        let loudness = |c: &Candidate| eq_loudness(&c.eq, &c.peq, auto_headroom, rate);
+        let loudness = |c: &Candidate| eq_loudness_at_volume(&c.eq, &c.peq, auto_headroom, rate, low_volume, volume);
         (a.trim_db, b.trim_db) = match_eq_loudness(loudness(a), loudness(b));
-        self.matched_for = (rate, auto_headroom);
+        self.matched_for = matched_for;
     }
 
     fn next_round(&mut self) {
@@ -154,7 +168,9 @@ impl GuiApp {
             results: Default::default(),
             matched_for: Default::default(),
         };
-        session.match_loudness(self.graph_sample_rate(), self.config.auto_headroom);
+        let (low_volume, volume) = self.low_volume_and_volume();
+        let matched_for = MatchedFor { rate: self.graph_sample_rate(), auto_headroom: self.config.auto_headroom, boost: low_volume.boost(volume) };
+        session.match_loudness(matched_for, &low_volume, volume);
         if blind {
             session.next_round();
             // Whatever the strip shows from before would stand still otherwise.
@@ -167,20 +183,27 @@ impl GuiApp {
     fn send_eq_candidate(&self) {
         if let (Some(engine), Some(session)) = (&self.engine, &self.eq_compare) {
             let c = session.audible();
-            engine.set_eq_chain_and_headroom(c.eq, c.peq.clone(), c.trim_db, session.matched_for.1);
+            engine.set_eq_chain_and_headroom(c.eq, c.peq.clone(), c.trim_db, session.matched_for.auto_headroom);
         }
     }
 
-    /// Follows a change of the device's sample rate or of the auto headroom setting: both
-    /// change how loud the candidates are.
+    /// The low-volume compensation and the (linear) volume it works at, muted or not.
+    fn low_volume_and_volume(&self) -> (LowVolumeCompensation, f32) {
+        (super::sound_tools::low_volume_from_config(&self.config), volume_to_linear(self.volume))
+    }
+
+    /// Follows a change of the device's sample rate, of the auto headroom setting or of the
+    /// low-volume compensation (in its 1 dB steps, not with every volume change): they change
+    /// how loud the candidates are.
     pub(crate) fn rematch_eq_compare(&mut self) {
+        let (low_volume, volume) = self.low_volume_and_volume();
         let Some(session) = &mut self.eq_compare else { return };
-        let auto = self.config.auto_headroom;
         // While no device is open the last rate stays.
         let device = self.engine_snapshot.as_ref().and_then(|s| s.device.as_ref());
-        let rate = device.map(|d| d.sample_rate).filter(|r| *r >= 8_000).unwrap_or(session.matched_for.0);
-        if session.matched_for != (rate, auto) {
-            session.match_loudness(rate, auto);
+        let rate = device.map(|d| d.sample_rate).filter(|r| *r >= 8_000).unwrap_or(session.matched_for.rate);
+        let matched_for = MatchedFor { rate, auto_headroom: self.config.auto_headroom, boost: low_volume.boost(volume) };
+        if session.matched_for != matched_for {
+            session.match_loudness(matched_for, &low_volume, volume);
             self.send_eq_candidate();
         }
     }
@@ -510,6 +533,41 @@ mod tests {
         assert_eq!(app.peq, peq(-9.0), "the EQ of the new device");
         app.handle_engine_event(changed(Some(device("DAC", 48_000))));
         assert_eq!(app.live_eq(), user, "the user's EQ was remembered, not the candidate");
+    }
+
+    /// The low-volume compensation makes bass count more, so the trims follow it; nothing else
+    /// about the volume matters, and none of these settings is restored at the end.
+    #[test]
+    fn the_loudness_match_follows_the_low_volume_compensation() {
+        use lrc_player_application::config::{ChannelToolsSetting, VolumeCompensationSetting};
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let (mut app, ..) = app_with_presets(&ctx, dir.path());
+        let mut bass = peq(9.0);
+        bass.filters[0].freq_hz = 60.0;
+        app.set_parametric_eq(bass);
+        app.set_volume(1.0);
+        app.start_eq_compare(Current, Off, false);
+        let flat = trims(&app);
+        app.set_volume(0.3);
+        app.rematch_eq_compare();
+        assert_eq!(trims(&app), flat, "off: the volume does not matter");
+
+        let on = VolumeCompensationSetting { enabled: true, strength: 1.0, ..Default::default() };
+        app.set_volume_compensation(on);
+        let low = trims(&app);
+        assert!((low[1] - low[0]) - (flat[1] - flat[0]) > 0.1, "the bass boost counts more, so EQ off is lowered less: {flat:?} {low:?}");
+        app.set_muted(true);
+        app.rematch_eq_compare();
+        assert_eq!(trims(&app), low, "mute is not a volume");
+        app.set_volume(1.0);
+        app.rematch_eq_compare();
+        assert_eq!(trims(&app), flat, "nothing is boosted at the reference");
+
+        let tools = ChannelToolsSetting { invert_left: true, ..Default::default() };
+        app.set_channel_tools(tools);
+        app.end_eq_compare();
+        assert_eq!((app.config.channel_tools, app.config.volume_compensation), (tools, on));
     }
 
     fn write_silence(path: &Path) {

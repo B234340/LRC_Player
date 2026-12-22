@@ -173,6 +173,8 @@ pub(crate) fn apply_to_engine(engine: &AudioEngine, cfg: &Config) {
     engine.set_crossfeed(crossfeed_from_config(cfg));
     engine.set_auto_headroom(cfg.auto_headroom);
     engine.set_dither(dither_from_config(cfg));
+    engine.set_channel_tools(super::sound_tools::channel_tools_from_config(cfg));
+    engine.set_low_volume_compensation(super::sound_tools::low_volume_from_config(cfg));
 }
 
 impl GuiApp {

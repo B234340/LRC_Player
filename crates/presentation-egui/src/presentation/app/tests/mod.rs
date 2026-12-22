@@ -37,7 +37,7 @@ use lrc_player_application::infrastructure::audio::engine::EngineEvent;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-fn write_wav(path: &Path, seconds: f32) {
+pub(crate) fn write_wav(path: &Path, seconds: f32) {
     let rate = 44_100u32;
     let frames = (rate as f32 * seconds) as u32;
     let mut data = Vec::with_capacity(frames as usize * 4);
