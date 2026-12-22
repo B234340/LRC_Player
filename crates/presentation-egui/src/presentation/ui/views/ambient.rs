@@ -142,9 +142,9 @@ const COLUMN_MAX: f32 = 760.0;
 const INFO_H: f32 = 142.0;
 const INFO_GAP: f32 = 20.0;
 /// Clock with the date above the lyrics.
-const CLOCK_H: f32 = 104.0;
+const CLOCK_H: f32 = 144.0;
 /// The same in the upright layout, date below.
-const CLOCK_STACK_H: f32 = 150.0;
+const CLOCK_STACK_H: f32 = 206.0;
 /// Left padding of the lines in the lyrics view, so the clock starts where they do.
 const LYRICS_PAD: f32 = 20.0;
 
@@ -275,7 +275,7 @@ pub fn ambient_view(ui: &mut Ui, props: &AmbientProps<'_>, state: &mut AmbientVi
             lyrics_view(&mut column, &LyricsProps::display_only(l.lines, l.revision, l.position, 34.0 * u * l.scale, align, props.tr), &mut state.lyrics);
         }
     } else if let Some(t) = props.clock {
-        big_clock(&content, t, props.tr.lang, area.center(), 136.0 * u);
+        big_clock(&content, t, props.tr.lang, area.center(), 170.0 * u);
     }
 
     if let Some(notice) = props.notice {
@@ -299,22 +299,25 @@ fn time_text(t: LocalTime) -> String {
 fn big_clock(ui: &Ui, t: LocalTime, lang: Lang, center: egui::Pos2, size: f32) {
     let r = ui.painter().text(center - vec2(0.0, size * 0.14), Align2::CENTER_CENTER, time_text(t), FontId::proportional(size), TEXT);
     let date = date_text(t, lang);
-    let font = text::font_id(&date, size * 0.17, false);
+    let font = text::font_id(&date, size * 0.24, false);
     ui.painter().text(pos2(center.x, r.bottom()), Align2::CENTER_TOP, date, font, MUTED);
 }
 
 fn clock(ui: &Ui, t: LocalTime, lang: Lang, rect: Rect, u: f32, wide: bool, lyrics: bool) {
     if !wide {
-        big_clock(ui, t, lang, rect.center() - vec2(0.0, 14.0 * u), 88.0 * u);
+        big_clock(ui, t, lang, rect.center() - vec2(0.0, 22.0 * u), 124.0 * u);
     } else if !lyrics {
-        big_clock(ui, t, lang, rect.center(), 136.0 * u);
+        big_clock(ui, t, lang, rect.center(), 170.0 * u);
     } else {
         // Starts where the lines start.
-        let left = pos2(rect.left() + LYRICS_PAD, rect.top() + 40.0 * u);
-        let r = ui.painter().text(left, Align2::LEFT_CENTER, time_text(t), FontId::proportional(68.0 * u), TEXT);
+        let left = pos2(rect.left() + LYRICS_PAD, rect.top() + 54.0 * u);
+        let r = ui.painter().text(left, Align2::LEFT_CENTER, time_text(t), FontId::proportional(108.0 * u), TEXT);
         let date = date_text(t, lang);
-        let font = text::font_id(&date, 20.0 * u, false);
-        ui.painter().text(pos2(r.right() + 20.0 * u, r.bottom() - 17.0 * u), Align2::LEFT_BOTTOM, date, font, MUTED);
+        // Beside the time; a long one (English) gets smaller to fit.
+        let (x, size) = (r.right() + 24.0 * u, 34.0 * u);
+        let natural = text::galley(ui, date.clone(), size, false, MUTED, f32::INFINITY).size().x;
+        let size = size * ((rect.right() - x) / natural.max(1.0)).clamp(0.5, 1.0);
+        ui.painter().text(pos2(x, r.bottom() - 25.0 * u), Align2::LEFT_BOTTOM, &date, text::font_id(&date, size, false), MUTED);
     }
 }
 
