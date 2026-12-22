@@ -371,6 +371,7 @@ impl GuiApp {
             | UiAction::LyricShiftReset
             | UiAction::GenerateLyricTiming
             | UiAction::FetchLyricsOnline
+            | UiAction::UnassignLyrics(_)
                 if self.refuse_during_lyric_edit() => {}
             UiAction::LyricEditor(action) => self.lyric_editor_action(ctx, action),
             UiAction::LyricOffsetDelta(delta) => self.set_lyrics_offset(self.lyrics_offset_ms + delta),
@@ -381,6 +382,8 @@ impl GuiApp {
             UiAction::LyricShiftReset => self.set_lyrics_shift(0, 0),
             UiAction::GenerateLyricTiming => self.start_lyric_alignment(ctx),
             UiAction::FetchLyricsOnline => self.start_lyrics_fetch(ctx, true),
+            UiAction::ChooseLyrics { track, path } => self.choose_lyrics(track, &path),
+            UiAction::UnassignLyrics(path) => self.unassign_lyrics(&path),
             UiAction::SetLyricFontSize(size) => {
                 self.config.lyric_font_size = size.clamp(14.0, 56.0);
                 self.save_config();

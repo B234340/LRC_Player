@@ -18,6 +18,7 @@ use crate::presentation::ui::{
     i18n::Tr,
     icons::{icon_button_ex, paint_icon, Icon, IconButtonStyle},
     text, theme,
+    views::lyric_files::{lyric_files, LyricFilesProps},
     widgets::slider::wheel_notches,
 };
 
@@ -64,6 +65,8 @@ pub struct LyricsProps<'a> {
     pub generating_timing: bool,
     /// The desktop lyrics window is shown (toggle in the ⋮ popover).
     pub desktop_lyrics: bool,
+    /// The lyrics this track has (choice in the ⋮ popover).
+    pub files: LyricFilesProps<'a>,
     pub tr: Tr,
 }
 
@@ -364,12 +367,14 @@ pub(crate) fn paint_karaoke(painter: &egui::Painter, pos: egui::Pos2, galley: &A
     }
 }
 
-/// Popover with the line / character text shift.
-fn shift_popover(ui: &mut Ui, props: &LyricsProps<'_>, actions: &mut Vec<UiAction>) {
+/// Popover with the choice of lyrics, the line / character text shift and the timing tools.
+fn more_popover(ui: &mut Ui, props: &LyricsProps<'_>, actions: &mut Vec<UiAction>) {
     let tr = props.tr;
     let pal = theme::palette(ui);
-    ui.set_min_width(250.0);
+    ui.set_width(300.0);
     ui.spacing_mut().item_spacing.y = 6.0;
+    lyric_files(ui, &props.files, tr, actions);
+    ui.separator();
     ui.add(egui::Label::new(theme::caption(ui, tr.t("lyrics.shift_hint_text"))).wrap());
     let row = |ui: &mut Ui, label: &str, value: i32, enabled: bool, earlier: Icon, later: Icon| -> i32 {
         let mut delta = 0;
@@ -501,7 +506,13 @@ fn controls(ui: &mut Ui, props: &LyricsProps<'_>, bar: Rect, actions: &mut Vec<U
     );
     egui::Popup::menu(&shift_btn)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| shift_popover(ui, props, actions));
+        .show(|ui| {
+            // (it may be higher than a small window)
+            let max = ui.ctx().content_rect().height() - 40.0;
+            ui.set_max_height(max);
+            let scroll = egui::ScrollArea::vertical().id_salt("lyrics_more").max_height(max).min_scrolled_height(max);
+            scroll.show(ui, |ui| more_popover(ui, props, actions));
+        });
     let can_save = props.can_save_offset && (enabled || shifted);
     if icon_button_ex(&mut cui, Icon::Save, 14.0, IconButtonStyle { enabled: can_save, ..style }, tr.t("lyrics.offset_save")).clicked() {
         actions.push(UiAction::SaveLyricOffset);

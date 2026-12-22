@@ -30,12 +30,14 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
     let artist = app.play_artist.clone().unwrap_or_default();
     let album = app.play_album.clone().unwrap_or_default();
     let seed = if album.is_empty() { title.clone() } else { album.clone() };
+    app.refresh_lyric_file_list();
     let lines = app
         .loaded_timeline
         .as_ref()
         .filter(|t| !t.is_empty())
         .map(|t| lyric_lines(t, app.config.karaoke));
     let pos = app.loaded_timeline.as_ref().and_then(|t| t.position_at(app.play_position_ms));
+    let generating_timing = app.lyric_alignment_running();
     let lyrics = lines.as_ref().map(|lines| LyricsProps {
         lines,
         revision: app.lyrics_revision,
@@ -52,8 +54,9 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
         can_char_shift: app.loaded_timeline.as_ref().is_some_and(|t| t.karaoke_char_count() > 1),
         can_edit_timing: app.selected_lyrics_index.is_some(),
         can_generate_timing: !app.config.align_command.trim().is_empty() && app.selected_lyrics_index.is_some(),
-        generating_timing: app.lyric_alignment_running(),
+        generating_timing,
         desktop_lyrics: app.config.desktop_lyrics.enabled,
+        files: app.lyric_files.props(&app.play_path, app.ui.fetch_job.is_some()),
         tr,
     });
     let show_spectrum = app.config.show_spectrum && has_track;
@@ -74,7 +77,7 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
         seed: &seed,
         lyrics,
         favorite: has_track.then(|| app.is_favorite_path(&app.play_path)),
-        lyrics_search: (has_track && app.lyrics_candidates.is_empty()).then(|| app.lyrics_fetch_running()),
+        lyrics_search: app.lyrics_missing().then(|| app.lyrics_fetch_running()),
         lyrics_edit: app.lyric_edit_offer(),
         tr,
     };

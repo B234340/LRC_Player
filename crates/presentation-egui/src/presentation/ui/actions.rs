@@ -324,6 +324,10 @@ pub enum UiAction {
     GenerateLyricTiming,
     /// Look the playing track's lyrics up online (LRCLIB).
     FetchLyricsOnline,
+    /// Use these lyrics for the track (`path` = the track itself: those in its tags).
+    ChooseLyrics { track: String, path: PathBuf },
+    /// Take an assigned `.lrc` off the playing track (the file stays).
+    UnassignLyrics(PathBuf),
     /// The lyric timing editor (`app/lyric_editor.rs`).
     LyricEditor(LyricEditorAction),
     /// New lyric font size (points of the *active* line).

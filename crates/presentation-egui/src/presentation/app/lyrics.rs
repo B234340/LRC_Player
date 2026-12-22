@@ -1,15 +1,12 @@
 //! 歌詞（LRC）ファイルの管理を担当
-//! - 歌詞候補（ワーカーで 1 回だけ解析・ランク付け済み）の選択
+//! - 選ばれた歌詞候補（ワーカーで 1 回だけ解析・ランク付け済み）の表示。どれを使うかは `lyric_choice.rs`
 //! - オフセット（ユーザー調整 + `[offset:]` タグ）は `LyricsTimeline` が 1 回だけ適用
 //! - オフセットの LRC への保存（アトミック置換 + `.bak`）
 //! - 歌詞テキストの行ずらし / 文字ずらし（タイムスタンプは固定、曲ごとに永続化）
-//! - ドロップされた `.lrc` を再生中の曲に割り当てる（永続化）
-
-use std::path::Path;
 
 use lrc_player_application::dto::LyricsShiftDto;
 use lrc_player_application::infrastructure::lyrics::{
-    replace_file_with_backup, save_lrc_offset, Lyrics, LyricsCandidate, LyricsTimeline,
+    replace_file_with_backup, save_lrc_offset, LyricsTimeline,
 };
 
 use crate::presentation::app::GuiApp;
@@ -52,30 +49,6 @@ impl GuiApp {
         self.lyrics_revision += 1;
     }
 
-    /// Installs ranked candidates from the worker and loads the best one. A `.lrc` attached
-    /// by drag & drop for this track takes precedence.
-    pub(crate) fn set_lyrics_candidates(&mut self, mut candidates: Vec<LyricsCandidate>) {
-        if let Some(over) = self.lyrics_overrides.get(&self.play_path) {
-            let over = Path::new(over);
-            if let Some(pos) = candidates.iter().position(|c| c.path == over) {
-                let c = candidates.remove(pos);
-                candidates.insert(0, c);
-            } else if over.is_file() {
-                let mut ranked = Lyrics::rank_candidates([over.to_path_buf()]);
-                if let Some(c) = ranked.pop() {
-                    candidates.insert(0, c);
-                }
-            }
-        }
-        self.lyrics_candidates = candidates;
-        self.selected_lyrics_index = None;
-        self.loaded_timeline = None;
-        self.lyrics_revision += 1;
-        if !self.lyrics_candidates.is_empty() {
-            self.load_lyrics_file(0);
-        }
-    }
-
     /// Selects candidate `index` (already parsed; no file I/O).
     pub(crate) fn load_lyrics_file(&mut self, index: usize) {
         let Some(candidate) = self.lyrics_candidates.get(index) else {
@@ -108,33 +81,6 @@ impl GuiApp {
                 self.toast_warning(tr.f("toast.lyrics_load_failed", &[&message]));
             }
         }
-    }
-
-    /// Attaches a dropped `.lrc` to the current track (remembered per track).
-    pub(crate) fn attach_lrc(&mut self, lrc: &Path) {
-        let tr = self.tr();
-        if self.play_path.is_empty() {
-            self.toast_warning(tr.t("toast.lrc_no_track").to_string());
-            return;
-        }
-        if self.refuse_during_lyric_edit() {
-            return;
-        }
-        let mut ranked = Lyrics::rank_candidates([lrc.to_path_buf()]);
-        let Some(candidate) = ranked.pop() else { return };
-        if candidate.timeline.as_ref().is_none_or(LyricsTimeline::is_empty) {
-            let err = candidate.error.unwrap_or_else(|| tr.t("toast.lrc_empty").to_string());
-            self.toast_error(tr.f("toast.lyrics_load_failed", &[&err]));
-            return;
-        }
-        self.lyrics_overrides
-            .insert(self.play_path.clone(), lrc.to_string_lossy().into_owned());
-        self.lyrics_candidates.retain(|c| c.path != lrc);
-        self.lyrics_candidates.insert(0, candidate);
-        self.load_lyrics_file(0);
-        self.save_state();
-        let name = lrc.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        self.toast_success(tr.f("toast.lrc_attached", &[&name]));
     }
 
     /// Sets the user lyrics offset for the current track (positive = lyrics earlier).

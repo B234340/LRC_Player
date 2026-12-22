@@ -44,6 +44,7 @@ mod library_watch;
 mod loudness;
 mod lyric_align;
 mod lyric_batch;
+mod lyric_choice;
 mod lyric_editor;
 mod lyric_editor_dialogs;
 mod lyric_fetch;
@@ -373,8 +374,12 @@ pub struct GuiApp {
     pub(crate) lyrics_shifts: HashMap<String, lrc_player_application::dto::LyricsShiftDto>,
     /// Per-track user lyrics offsets (persisted).
     pub(crate) lyrics_offsets: HashMap<String, i64>,
-    /// `.lrc` files attached by drag & drop (track -> lyrics file, persisted).
+    /// Lyrics chosen per track (see `app/lyric_choice.rs`; persisted).
     pub(crate) lyrics_overrides: HashMap<String, String>,
+    /// `.lrc` files assigned to tracks (persisted).
+    pub(crate) lyrics_attached: HashMap<String, Vec<String>>,
+    /// The playing track's lyrics as the ⋮ menu lists them.
+    pub(crate) lyric_files: lyric_choice::LyricFiles,
     pub(crate) spectrum: spectrum::FftAnalyzer,
 
     // ---- Library / scan ----

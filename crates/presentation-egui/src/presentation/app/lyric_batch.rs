@@ -6,7 +6,7 @@
 //!   the automatic lookup (`fetch_lyrics_online`) is off.
 //! - **Count:** which library tracks have no lyrics is decided off the UI thread with the same
 //!   discovery the player uses (`Lyrics::discover_for_track`: same-name `.lrc`, lyrics found
-//!   by the lyrics-folder scan) plus attached files (`lyrics_overrides`). It is recomputed when
+//!   by the lyrics-folder scan) plus chosen or assigned files. It is recomputed when
 //!   the library, the attachments or the lyrics folders change, or after a run.
 //! - **Worker:** ONE background thread asks LRCLIB for one track at a time, at most one lookup
 //!   per [`MIN_INTERVAL`] (a lookup is at most two HTTP requests, so about 2 requests/s). HTTP
@@ -565,7 +565,7 @@ impl GuiApp {
         }
         CountKey {
             library_paths: self.ui.lyric_batch.paths_hash.0,
-            overrides: self.lyrics_overrides.len(),
+            overrides: self.lyrics_overrides.len() + self.lyrics_attached.len(),
             lrc_targets: self.scan_lrc_targets.clone(),
             generation: self.ui.lyric_batch.generation,
         }
@@ -579,7 +579,7 @@ impl GuiApp {
         let stale = b.count.as_ref().is_none_or(|(k, _)| *k != key);
         if stale && b.counting.is_none() && b.job.is_none() && self.library.loaded {
             let rows: Arc<Vec<TrackRow>> = self.library.rows.clone();
-            let overrides = self.lyrics_overrides.clone();
+            let overrides = self.tracks_with_lyrics_files();
             let targets = self.scan_lrc_targets.clone();
             let misses = self.lyric_misses();
             let (tx, rx) = crossbeam_channel::bounded(1);
@@ -641,7 +641,7 @@ impl GuiApp {
         let mut io = LiveIo {
             cancel: cancel_rx,
             cancelled: false,
-            overrides: self.lyrics_overrides.clone(),
+            overrides: self.tracks_with_lyrics_files(),
             lrc_targets: self.scan_lrc_targets.clone(),
             fallback: self.lyrics_fallback_dir(),
             fetch,

@@ -8,6 +8,7 @@ pub mod eq_graph;
 pub mod eq_panel;
 pub mod eq_presets;
 pub mod lyric_editor;
+pub mod lyric_files;
 pub mod lyrics_view;
 pub mod now_playing;
 pub mod queue_panel;

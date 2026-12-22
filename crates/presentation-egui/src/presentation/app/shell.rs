@@ -369,6 +369,7 @@ impl GuiApp {
         let pal = theme::palette(ui);
         ui.label(theme::title(ui, tr.t("lyrics.title")).color(pal.text));
         ui.add_space(6.0);
+        self.refresh_lyric_file_list();
         let Some(timeline) = self.loaded_timeline.as_ref().filter(|t| !t.is_empty()) else {
             let offer = self.lyric_edit_offer();
             let (title, hint) = if self.play_path.is_empty() {
@@ -381,8 +382,7 @@ impl GuiApp {
             let mut choices = Vec::new();
             // Only once the lyrics lookup for this track is done: while it runs, the panel
             // must not offer an online search for a track that may have a local `.lrc`.
-            let looked_up = self.lyrics_discovered_for == self.play_path;
-            if !self.play_path.is_empty() && looked_up && self.lyrics_candidates.is_empty() {
+            if self.lyrics_missing() {
                 let label = if self.lyrics_fetch_running() { tr.t("lyrics.searching_online") } else { tr.t("lyrics.search_online") };
                 choices.push(((Icon::Search, label), UiAction::FetchLyricsOnline));
             }
@@ -418,6 +418,7 @@ impl GuiApp {
             can_generate_timing: !self.config.align_command.trim().is_empty() && self.selected_lyrics_index.is_some(),
             generating_timing: self.lyric_alignment_running(),
             desktop_lyrics: self.config.desktop_lyrics.enabled,
+            files: self.lyric_files.props(&self.play_path, self.ui.fetch_job.is_some()),
             tr,
         };
         lyrics_view(ui, &props, &mut self.ui.side_lyrics)

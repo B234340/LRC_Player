@@ -196,9 +196,13 @@ pub struct StateDto {
     /// Per-track lyric text shifts (track path -> shift).
     #[serde(default)]
     pub lyrics_shifts: std::collections::HashMap<String, LyricsShiftDto>,
-    /// `.lrc` files attached to tracks by drag & drop (track path -> lyrics path).
+    /// Lyrics chosen per track (track path -> `.lrc`, or the track itself for its tags).
     #[serde(default)]
     pub lyrics_overrides: std::collections::HashMap<String, String>,
+    /// `.lrc` files assigned to tracks (dropped, or downloaded to the data folder). `None` in
+    /// files written when `lyrics_overrides` held them; see [`StateDto::attached_lyrics`].
+    #[serde(default)]
+    pub lyrics_attached: Option<std::collections::HashMap<String, Vec<String>>>,
     /// Right-hand panel of the shell: `"queue"`, `"lyrics"` or `None` (hidden).
     #[serde(default)]
     pub right_panel: Option<String>,
@@ -247,6 +251,7 @@ impl Default for StateDto {
             lyrics_offsets: std::collections::HashMap::new(),
             lyrics_shifts: std::collections::HashMap::new(),
             lyrics_overrides: std::collections::HashMap::new(),
+            lyrics_attached: None,
             right_panel: None,
             sidebar_collapsed: false,
             window: None,
@@ -266,6 +271,14 @@ impl StateDto {
             self.shuffle.unwrap_or(legacy_shuffle),
             self.repeat.unwrap_or(legacy_repeat),
         )
+    }
+
+    /// The assigned lyrics files; those of an older file were all attached by hand.
+    pub fn attached_lyrics(&self) -> std::collections::HashMap<String, Vec<String>> {
+        self.lyrics_attached.clone().unwrap_or_else(|| {
+            let files = self.lyrics_overrides.iter().filter(|(track, lrc)| track != lrc);
+            files.map(|(track, lrc)| (track.clone(), vec![lrc.clone()])).collect()
+        })
     }
 }
 
@@ -330,6 +343,14 @@ mod tests {
         assert!(!state.sidebar_collapsed);
         assert_eq!(state.window, None);
         assert_eq!(state.desktop_lyrics_window, None);
+    }
+
+    #[test]
+    fn lyrics_attached_by_an_older_version_stay_assigned() {
+        let old: StateDto = serde_json::from_str(r#"{"last_tab": null, "lyrics_overrides": {"/a.flac": "/x.lrc"}}"#).unwrap();
+        assert_eq!(old.attached_lyrics()["/a.flac"], ["/x.lrc"]);
+        let new = StateDto { lyrics_attached: Some(Default::default()), ..old };
+        assert!(new.attached_lyrics().is_empty(), "a choice is not an assignment");
     }
 
     #[test]

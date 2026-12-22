@@ -358,6 +358,8 @@ impl GuiApp {
             lyrics_shifts: state.lyrics_shifts.clone(),
             lyrics_offsets: state.lyrics_offsets.clone(),
             lyrics_overrides: state.lyrics_overrides.clone(),
+            lyrics_attached: state.attached_lyrics(),
+            lyric_files: Default::default(),
             spectrum: FftAnalyzer::default(),
 
             scan_targets: state.scan_targets.clone(),
@@ -510,6 +512,7 @@ impl GuiApp {
             lyrics_offsets: self.lyrics_offsets.clone(),
             lyrics_shifts: self.lyrics_shifts.clone(),
             lyrics_overrides: self.lyrics_overrides.clone(),
+            lyrics_attached: Some(self.lyrics_attached.clone()),
             right_panel: right_panel_key(self.ui.right_panel),
             sidebar_collapsed: self.ui.sidebar.collapsed,
             window: self.ui.window,

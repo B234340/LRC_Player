@@ -1,10 +1,12 @@
 //! "Undo" in the toast of an edit: replacing, clearing and removing from the queue, removing and
-//! reordering tracks of a playlist, taking a folder out of the library.
+//! reordering tracks of a playlist, taking a folder out of the library, using other lyrics
+//! (`app/lyric_choice.rs`).
 //!
 //! One edit of each kind is remembered, for as long as its toast is shown. Undoing must not cost
 //! later work, so the button goes away ([`GuiApp::withdraw_undo`]) as soon as the same list was
 //! edited again: any later queue edit, a change of that playlist's tracks (not its name or other
-//! playlists), its deletion, or the folder being added again by hand. Other folders may come and
+//! playlists), its deletion, any change to what is remembered about that track's lyrics (or the
+//! timing editor opening on them), or the folder being added again by hand. Other folders may come and
 //! go: only the removed one is put back, behind the ones it followed.
 //!
 //! What undoing a queue edit does to playback:
@@ -24,7 +26,7 @@ use super::GuiApp;
 use crate::presentation::ui::{widgets::ToastKind, UiAction};
 
 /// Longer than other toasts: the edit may take a moment to notice.
-const UNDO_SECS: f32 = 8.0;
+pub(super) const UNDO_SECS: f32 = 8.0;
 
 #[derive(Default)]
 pub(crate) struct UndoState {
@@ -37,6 +39,7 @@ pub(crate) enum UndoStep {
     Queue(QueueUndo),
     Playlist(PlaylistUndo),
     Folder(FolderUndo),
+    Lyrics(super::lyric_choice::LyricsUndo),
 }
 
 /// The queue and what was playing, before an edit.
@@ -157,6 +160,7 @@ impl GuiApp {
                 let list = if undo.lyrics { &self.scan_lrc_targets } else { &self.scan_targets };
                 !list.contains(&undo.path)
             }
+            UndoStep::Lyrics(undo) => self.lyrics_undo_holds(undo),
         }
     }
 
@@ -182,6 +186,7 @@ impl GuiApp {
                 // Replaces the scan that removes the tracks, or reads them again.
                 self.sync_library();
             }
+            UndoStep::Lyrics(undo) => self.undo_lyrics_choice(undo),
         }
         let tr = self.tr();
         self.toast_info(tr.t("toast.undone").to_owned());

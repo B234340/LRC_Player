@@ -184,6 +184,7 @@ fn lyrics_shot(ppp: f32, name: &str) {
                 can_generate_timing: false,
                 generating_timing: false,
                 desktop_lyrics: false,
+                files: crate::presentation::ui::views::lyric_files::LyricFilesProps { track: "", files: &[], searching: false },
                 tr: Tr::JA,
             },
             &mut state,

@@ -21,6 +21,8 @@ pub(crate) struct TrackInfoResult {
     pub(crate) path: String,
     pub(crate) info: Option<TrackInfo>,
     pub(crate) candidates: Vec<LyricsCandidate>,
+    /// Assigned files that are not among `candidates`.
+    pub(crate) attached: Vec<LyricsCandidate>,
     /// Image file for the OS media overlay (cover file, or embedded art written to a temp file).
     pub(crate) cover: Option<PathBuf>,
 }
@@ -111,6 +113,7 @@ fn media_cover(track: &Path, has_embedded: bool) -> Option<PathBuf> {
 struct Request {
     path: String,
     lrc_targets: Vec<String>,
+    attached: Vec<String>,
 }
 
 #[derive(Default)]
@@ -138,10 +141,10 @@ impl TrackInfoLoader {
     }
 
     /// Replaces any not-yet-started request with this one.
-    pub(crate) fn request(&self, path: String, lrc_targets: Vec<String>) {
+    pub(crate) fn request(&self, path: String, lrc_targets: Vec<String>, attached: Vec<String>) {
         let (lock, cvar) = &*self.slot;
         if let Ok(mut slot) = lock.lock() {
-            slot.request = Some(Request { path, lrc_targets });
+            slot.request = Some(Request { path, lrc_targets, attached });
             cvar.notify_one();
         }
     }
@@ -192,12 +195,14 @@ fn worker_loop(slot: Arc<(Mutex<Slot>, Condvar)>, tx: Sender<TrackInfoResult>, c
         if let Some(embedded) = info.as_ref().and_then(|i| i.lyrics.as_deref()).and_then(|text| Lyrics::embedded_candidate(track, text)) {
             candidates.push(embedded);
         }
+        let attached = super::lyric_choice::read_attached(&request.attached, &candidates);
         let cover = media_cover(track, info.as_ref().is_some_and(|i| i.has_embedded_artwork));
         if tx
             .send(TrackInfoResult {
                 path: request.path,
                 info,
                 candidates,
+                attached,
                 cover,
             })
             .is_err()
@@ -218,8 +223,9 @@ impl GuiApp {
             self.lyrics_revision += 1;
             return;
         }
+        let attached = self.lyrics_attached.get(&self.play_path).cloned().unwrap_or_default();
         self.track_info
-            .request(self.play_path.clone(), self.scan_lrc_targets.clone());
+            .request(self.play_path.clone(), self.scan_lrc_targets.clone(), attached);
     }
 
     /// Applies finished probe/lyrics results for the current track.
@@ -250,7 +256,7 @@ impl GuiApp {
             }
             self.play_cover_path = result.cover;
             self.lyrics_discovered_for = self.play_path.clone();
-            self.set_lyrics_candidates(result.candidates);
+            self.set_lyrics_files(result.candidates, result.attached);
         }
     }
 }

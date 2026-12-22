@@ -13,6 +13,7 @@ pub use crate::infrastructure::lrc_edit::{
 pub use crate::infrastructure::lrc_file::{
     lrc_backup_path, replace_file_with_backup, save_lrc_offset, shift_lrc_timestamps, LrcOffsetSave,
 };
+pub use crate::infrastructure::lrc_text::read_lrc_text;
 pub use crate::infrastructure::lrclib::{fetch as lrclib_fetch, LrclibQuery, LrclibResult};
 pub use crate::infrastructure::lrc_timeline::{
     LrcMetadata, LyricPosition, LyricsTimeline, TimedLine, TimedSegment, DEFAULT_LAST_LINE_MS,
@@ -230,13 +231,23 @@ impl Lyrics {
                 },
             })
             .collect();
-        candidates.sort_by(|a, b| {
-            b.rank
-                .cmp(&a.rank)
-                .then_with(|| a.line_only_enhanced.cmp(&b.line_only_enhanced))
-                .then_with(|| a.path.file_name().cmp(&b.path.file_name()))
-        });
+        candidates.sort_by(Self::ranking);
         candidates
+    }
+
+    /// Best first; lyrics in the tags come after any file.
+    fn ranking(a: &LyricsCandidate, b: &LyricsCandidate) -> std::cmp::Ordering {
+        a.embedded
+            .cmp(&b.embedded)
+            .then_with(|| b.rank.cmp(&a.rank))
+            .then_with(|| a.line_only_enhanced.cmp(&b.line_only_enhanced))
+            .then_with(|| a.path.file_name().cmp(&b.path.file_name()))
+    }
+
+    /// Adds `candidate` to a ranked list, behind its equals.
+    pub fn insert_ranked(list: &mut Vec<LyricsCandidate>, candidate: LyricsCandidate) {
+        let at = list.partition_point(|c| Self::ranking(c, &candidate).is_le());
+        list.insert(at, candidate);
     }
 
     /// A candidate for lyrics stored in the tags of `track` (`text` as read by the probe).

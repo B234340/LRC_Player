@@ -3,17 +3,19 @@
 //! Automatic when "Fetch lyrics online" is on (once per track and session, after the local
 //! lyrics discovery found nothing), or on demand from the "Search online" button. The found
 //! LRC is saved next to the audio file (`song.lrc`), or in the app's data folder when that is
-//! not possible (then attached to the track), and loaded right away.
+//! not possible (then assigned to the track), and loaded right away. When the user searches again
+//! with lyrics in use, the result only joins the choices (`app/lyric_choice.rs`), unless the same
+//! text is there already.
 //!
 //! The query building ([`track_query`]), saving ([`outcome_of`] / [`save_lrc`]) and installing
-//! ([`GuiApp::install_fetched_lyrics`]) are shared with the bulk download (`lyric_batch.rs`).
+//! (`GuiApp::install_fetched_lyrics`) are shared with the bulk download (`lyric_batch.rs`).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, TryRecvError};
 use eframe::egui;
-use lrc_player_application::infrastructure::lyrics::{lrclib_fetch, Lyrics, LrclibQuery, LrclibResult};
+use lrc_player_application::infrastructure::lyrics::{lrclib_fetch, read_lrc_text, LrclibQuery, LrclibResult};
 
 use crate::presentation::app::GuiApp;
 
@@ -24,11 +26,15 @@ pub(crate) enum FetchOutcome {
     Instrumental,
     PlainOnly,
     NotFound,
+    /// The same text is among the track's lyrics already.
+    Known,
 }
 
 pub(crate) struct FetchJob {
     track: String,
     manual: bool,
+    /// Lyrics in use when the search began.
+    in_use: Option<String>,
     rx: Receiver<Result<FetchOutcome, String>>,
 }
 
@@ -105,6 +111,19 @@ pub(crate) fn outcome_of(result: LrclibResult, audio: &Path, fallback_dir: Optio
     }
 }
 
+/// Texts of the track's lyrics so far: files, and the text in the tags.
+struct KnownLyrics {
+    files: Vec<PathBuf>,
+    tags: Vec<std::sync::Arc<str>>,
+}
+
+impl KnownLyrics {
+    fn contains(&self, lrc: &str) -> bool {
+        let same = |text: &str| text.lines().map(str::trim_end).eq(lrc.lines().map(str::trim_end));
+        self.tags.iter().any(|t| same(t)) || self.files.iter().any(|f| read_lrc_text(f).is_ok_and(|t| same(&t)))
+    }
+}
+
 impl GuiApp {
     pub(crate) fn lyrics_fetch_running(&self) -> bool {
         self.ui.fetch_job.as_ref().is_some_and(|j| j.track == self.play_path)
@@ -127,18 +146,6 @@ impl GuiApp {
         if self.persist { data_lyrics_dir() } else { None }
     }
 
-    /// Records a downloaded LRC for `track`: attached when it lives outside the audio folder,
-    /// and loaded right away when `track` is playing.
-    pub(crate) fn install_fetched_lyrics(&mut self, track: &str, path: &Path, attached: bool) {
-        if attached {
-            self.lyrics_overrides.insert(track.to_string(), path.to_string_lossy().into_owned());
-            self.save_state();
-        }
-        if track == self.play_path {
-            self.set_lyrics_candidates(Lyrics::rank_candidates([path.to_path_buf()]));
-        }
-    }
-
     /// Looks the playing track up on LRCLIB.
     pub(crate) fn start_lyrics_fetch(&mut self, ctx: &egui::Context, manual: bool) {
         if self.play_path.is_empty() || self.ui.fetch_job.is_some() {
@@ -148,10 +155,15 @@ impl GuiApp {
         let query = self.lyrics_query();
         let audio = PathBuf::from(&self.play_path);
         let fallback = self.lyrics_fallback_dir();
+        let known = KnownLyrics {
+            files: self.lyrics_candidates.iter().filter(|c| !c.embedded).map(|c| c.path.clone()).collect(),
+            tags: self.lyrics_candidates.iter().filter_map(|c| c.embedded_text.clone()).collect(),
+        };
         let (tx, rx) = crossbeam_channel::bounded(1);
         let wake = ctx.clone();
         let spawned = std::thread::Builder::new().name("lyrics-fetch".into()).spawn(move || {
             let outcome = match lrclib_fetch(&query) {
+                Ok(LrclibResult::Synced { lrc, .. }) if known.contains(&lrc) => Ok(FetchOutcome::Known),
                 Ok(result) => outcome_of(result, &audio, fallback.as_deref()),
                 Err(e) => Err(format!("{e:#}")),
             };
@@ -159,7 +171,7 @@ impl GuiApp {
             wake.request_repaint();
         });
         if spawned.is_ok() {
-            self.ui.fetch_job = Some(FetchJob { track: self.play_path.clone(), manual, rx });
+            self.ui.fetch_job = Some(FetchJob { track: self.play_path.clone(), manual, in_use: self.lyrics_path_in_use(), rx });
         }
     }
 
@@ -187,7 +199,12 @@ impl GuiApp {
             Err(TryRecvError::Disconnected) => Err("worker stopped".to_string()),
         };
         let job = self.ui.fetch_job.take().expect("checked");
-        self.apply_lyrics_fetch(&job.track, job.manual, result);
+        // (or chosen while the search ran)
+        let in_use = job.in_use.or_else(|| if job.track == self.play_path { self.lyrics_path_in_use() } else { self.lyrics_overrides.get(&job.track).cloned() });
+        match (result, in_use) {
+            (Ok(FetchOutcome::Saved { path, attached, .. }), Some(in_use)) => self.offer_fetched_lyrics(&job.track, &path, attached, in_use),
+            (result, _) => self.apply_lyrics_fetch(&job.track, job.manual, result),
+        }
     }
 
     pub(crate) fn apply_lyrics_fetch(&mut self, track: &str, manual: bool, result: Result<FetchOutcome, String>) {
@@ -204,6 +221,7 @@ impl GuiApp {
                     let key = match other {
                         FetchOutcome::Instrumental => "toast.lyrics_fetch_instrumental",
                         FetchOutcome::PlainOnly => "toast.lyrics_fetch_plain_only",
+                        FetchOutcome::Known => "toast.lyrics_fetch_known",
                         _ => "toast.lyrics_fetch_not_found",
                     };
                     self.toast_info(tr.t(key).to_string());
@@ -250,6 +268,17 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path3).unwrap(), "[00:03.00]c\n");
         // No fallback: an error.
         assert!(save_lrc(&audio, "x", None).is_err());
+    }
+
+    #[test]
+    fn the_same_text_is_not_saved_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.lrc");
+        std::fs::write(&file, "\u{feff}[00:01.00]one\r\n[00:02.00]two\r\n").unwrap();
+        let known = KnownLyrics { files: vec![dir.path().join("gone.lrc"), file], tags: vec!["[00:05.00]tags".into()] };
+        assert!(known.contains("[00:01.00]one\n[00:02.00]two"));
+        assert!(known.contains("[00:05.00]tags\n"));
+        assert!(!known.contains("[00:01.00]one\n[00:02.50]two"));
     }
 
     #[test]
