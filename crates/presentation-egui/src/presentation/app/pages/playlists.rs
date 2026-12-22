@@ -121,8 +121,7 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
         });
     }
     if create {
-        let name = app.suggest_playlist_name(tr.t("playlist.default_name"));
-        app.ui.modal = Some(Modal::CreatePlaylist { name, tracks: Vec::new() });
+        actions.push(UiAction::NewPlaylist(Vec::new()));
     }
     ui.add_space(12.0);
     let pal = theme::palette(ui);

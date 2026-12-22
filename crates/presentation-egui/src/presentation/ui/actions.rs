@@ -260,6 +260,8 @@ pub enum UiAction {
     /// Append to the end of the queue.
     Enqueue(Vec<PathBuf>),
     AddToPlaylist { playlist_id: String, paths: Vec<PathBuf> },
+    /// Ask for the name of a new playlist with these tracks (may be none).
+    NewPlaylist(Vec<PathBuf>),
     /// Add the tracks to / remove them from the favorites list.
     SetFavorite { paths: Vec<PathBuf>, favorite: bool },
     /// Toggle the favorite state of the playing track.

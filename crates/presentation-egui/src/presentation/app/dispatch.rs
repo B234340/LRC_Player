@@ -287,6 +287,10 @@ impl GuiApp {
             UiAction::PlayNext(paths) => self.play_next_tracks(path_strings(paths)),
             UiAction::Enqueue(paths) => self.enqueue_with_toast(path_strings(paths)),
             UiAction::AddToPlaylist { playlist_id, paths } => self.add_to_playlist(&playlist_id, path_strings(paths)),
+            UiAction::NewPlaylist(paths) => {
+                let name = self.suggest_playlist_name(tr.t("playlist.default_name"));
+                self.ui.modal = Some(Modal::CreatePlaylist { name, tracks: path_strings(paths), from_queue: false });
+            }
             UiAction::SetFavorite { paths, favorite } => self.set_favorite(path_strings(paths), favorite),
             UiAction::ToggleFavoriteCurrent => self.toggle_favorite_current(),
             UiAction::ShowAlbumOfTrack(path) => {
@@ -347,7 +351,7 @@ impl GuiApp {
             UiAction::QueueSaveAsPlaylist => {
                 if !self.queue.is_empty() {
                     let name = self.suggest_playlist_name(tr.t("playlist.from_queue"));
-                    self.ui.modal = Some(Modal::CreatePlaylist { name, tracks: self.queue.clone() });
+                    self.ui.modal = Some(Modal::CreatePlaylist { name, tracks: self.queue.clone(), from_queue: true });
                 }
             }
 

@@ -433,7 +433,7 @@ fn real_app_polish() {
         shoot(&mut h, &format!("polish_dialog_delete_{suffix}"));
         with_app(&mut h, |a| {
             let name = a.suggest_playlist_name(a.tr().t("playlist.from_queue"));
-            a.ui.modal = Some(super::Modal::CreatePlaylist { name, tracks: a.queue.clone() });
+            a.ui.modal = Some(super::Modal::CreatePlaylist { name, tracks: a.queue.clone(), from_queue: true });
         });
         shoot(&mut h, &format!("polish_dialog_save_queue_{suffix}"));
         with_app(&mut h, |a| a.ui.modal = None);
@@ -1599,6 +1599,7 @@ fn eq_presets_and_compare() {
 }
 
 mod lyric_choice;
+mod new_playlist;
 mod lyric_editor;
 mod sound_tools;
 mod diagnostics;

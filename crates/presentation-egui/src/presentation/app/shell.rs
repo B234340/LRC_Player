@@ -617,8 +617,7 @@ impl GuiApp {
             let id = Id::new(("app_modal", std::mem::discriminant(&modal)));
             let mut next: Option<Option<Modal>> = None;
             match modal {
-                Modal::CreatePlaylist { mut name, tracks } => {
-                    let from_queue = !tracks.is_empty();
+                Modal::CreatePlaylist { mut name, tracks, from_queue } => {
                     let title = if from_queue { tr.t("queue.save_as_playlist") } else { tr.t("playlist.new") };
                     let spec = DialogSpec {
                         id,
@@ -631,8 +630,9 @@ impl GuiApp {
                     let playlists = &self.playlists;
                     let mut valid = false;
                     let result = dialog(ctx, &spec, |ui, opened| {
-                        if from_queue {
-                            dialog_text(ui, &tr.f("playlist.from_queue_body", &[&format_count(tracks.len())]));
+                        if !tracks.is_empty() {
+                            let body = if from_queue { "playlist.from_queue_body" } else { "playlist.from_tracks_body" };
+                            dialog_text(ui, &tr.f(body, &[&format_count(tracks.len())]));
                         }
                         dialog_text_field(ui, &mut name, opened, tr.t("playlist.name_hint"));
                         let err = playlists::validate_name(playlists, &name, None).err();
@@ -644,13 +644,16 @@ impl GuiApp {
                     });
                     match result {
                         DialogResult::Confirm if valid => {
-                            if let Ok(id) = self.create_playlist(&name, tracks.clone()) {
+                            if !from_queue && !tracks.is_empty() {
+                                // Added from a list: the user stays there.
+                                self.create_playlist_with_link(&name, tracks);
+                            } else if let Ok(id) = self.create_playlist(&name, tracks) {
                                 actions.push(UiAction::OpenPlaylist(id));
                             }
                             next = Some(None);
                         }
                         DialogResult::Cancel => next = Some(None),
-                        _ => next = Some(Some(Modal::CreatePlaylist { name, tracks })),
+                        _ => next = Some(Some(Modal::CreatePlaylist { name, tracks, from_queue })),
                     }
                 }
                 Modal::RenamePlaylist { id: pid, mut name } => {

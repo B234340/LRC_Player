@@ -9,7 +9,7 @@ use crate::presentation::ui::{
     actions::{Page, UiAction},
     i18n::Tr,
     text,
-    icons::{icon_button, paint_icon, Icon},
+    icons::{icon_button, icon_button_ex, paint_icon, Icon, IconButtonStyle},
     theme::{self, metrics, Palette},
     views::track_table::TrackDragPayload,
     widgets::stepped_spinner,
@@ -221,6 +221,12 @@ pub fn sidebar(ui: &mut Ui, props: &SidebarProps<'_>, state: &mut SidebarState) 
         } else {
             let g = ui.painter().layout_no_wrap(tr.t("nav.playlists_section").to_owned(), FontId::proportional(11.0), pal.text_faint);
             ui.painter().galley(pos2(header.left() + 12.0, header.top() + (header.height() - 2.0 - g.size().y) / 2.0), g, pal.text_faint);
+            let add = Rect::from_center_size(pos2(header.right() - 14.0, header.center().y - 1.0), Vec2::splat(22.0));
+            let mut add_ui = ui.new_child(UiBuilder::new().max_rect(add));
+            let style = IconButtonStyle { padding: Some(5.0), ..Default::default() };
+            if icon_button_ex(&mut add_ui, Icon::Plus, 12.0, style, tr.t("playlist.new")).clicked() {
+                action = Some(UiAction::NewPlaylist(Vec::new()));
+            }
         }
     }
     if layout.playlists.height() >= 1.0 && !props.playlists.is_empty() {

@@ -137,7 +137,7 @@ const POSITION_PERSIST_INTERVAL: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Modal {
     /// New playlist (optionally pre-filled with tracks, e.g. "save queue as playlist").
-    CreatePlaylist { name: String, tracks: Vec<String> },
+    CreatePlaylist { name: String, tracks: Vec<String>, from_queue: bool },
     RenamePlaylist { id: String, name: String },
     DeletePlaylist { id: String, name: String },
     /// What a playlist import left out (`app/playlist_files.rs`).

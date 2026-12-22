@@ -989,8 +989,12 @@ fn context_menu(
         }
     }
     ui.menu_button(tr.t("menu.add_to_playlist"), |ui| {
-        if props.playlists.is_empty() {
-            ui.label(theme::muted(ui, tr.t("menu.no_playlists")));
+        if menu_item(ui, Icon::Plus, tr.t("menu.new_playlist")).clicked() {
+            actions.push(UiAction::NewPlaylist(paths.clone()));
+            ui.close();
+        }
+        if !props.playlists.is_empty() {
+            ui.separator();
         }
         for pl in props.playlists {
             if menu_item_ex(ui, Icon::Playlist, pl.name, true).clicked() {

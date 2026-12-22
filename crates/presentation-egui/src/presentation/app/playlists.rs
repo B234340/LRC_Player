@@ -11,7 +11,7 @@ use lrc_player_application::dto::PlaylistDto;
 use lrc_player_application::infrastructure::persistence::PlaylistsFile;
 
 use crate::presentation::app::{undo::{PlaylistUndo, UndoStep}, GuiApp};
-use crate::presentation::ui::{views::apply_block_reorder, Page, Tr};
+use crate::presentation::ui::{views::apply_block_reorder, widgets::ToastKind, Page, Tr, UiAction};
 
 pub(crate) const FAVORITE_NAME: &str = "favorite";
 
@@ -168,6 +168,16 @@ impl GuiApp {
         };
         self.toast_success(msg);
         Ok(id)
+    }
+
+    /// The same for tracks picked in a list; the toast offers to open the playlist.
+    pub(crate) fn create_playlist_with_link(&mut self, name: &str, tracks: Vec<String>) {
+        let (name, count) = (name.trim(), tracks.len());
+        if let Ok(id) = self.add_playlist(name, tracks) {
+            let tr = self.tr();
+            let text = tr.f("toast.playlist_created_n", &[&name, &count]);
+            self.toast_with_action(ToastKind::Success, text, tr.t("playlist.open"), UiAction::OpenPlaylist(id));
+        }
     }
 
     pub(crate) fn rename_playlist(&mut self, id: &str, name: &str) -> Result<(), NameError> {

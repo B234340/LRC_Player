@@ -1,5 +1,6 @@
 //! Unit tests for GUI-side logic that does not need a window.
 
+mod new_playlist;
 mod queue_order;
 mod shell_input;
 mod undo;
@@ -215,7 +216,7 @@ fn actions_edit_queue_playlists_and_lyrics() {
 
     // Save queue as playlist -> modal -> create.
     app.dispatch(&ctx, UiAction::QueueSaveAsPlaylist);
-    let Some(super::Modal::CreatePlaylist { name, tracks }) = app.ui.modal.clone() else { panic!("modal") };
+    let Some(super::Modal::CreatePlaylist { name, tracks, from_queue: true }) = app.ui.modal.clone() else { panic!("modal") };
     assert_eq!(tracks.len(), 2);
     let id = app.create_playlist(&name, tracks).unwrap();
     app.add_to_playlist(&id, vec![c.clone()]);
