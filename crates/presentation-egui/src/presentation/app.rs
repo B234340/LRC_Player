@@ -176,6 +176,8 @@ pub(crate) struct UiShell {
     pub(crate) right_panel: Option<RightPanel>,
     pub(crate) sidebar: SidebarState,
     pub(crate) eq_open: bool,
+    /// The volume is shown in numbers until then (after a key or wheel step).
+    pub(crate) show_volume_until: Option<std::time::Instant>,
     /// Tab shown in the EQ popover.
     pub(crate) eq_tab: EqTab,
     /// Choosing what to compare, in the EQ popover.

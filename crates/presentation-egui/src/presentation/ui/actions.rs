@@ -220,6 +220,9 @@ pub enum UiAction {
     SeekRelative(i64),
     /// New volume as a *linear gain* `0.0..=1.0` (already mapped with `ui_to_gain`).
     SetVolume(f32),
+    /// Louder / quieter by this many steps of `VOLUME_STEP` (↑/↓, mouse wheel), from the stored
+    /// volume also while muted. Louder unmutes.
+    StepVolume(f32),
     ToggleMute,
     ToggleShuffle,
     CycleRepeat,

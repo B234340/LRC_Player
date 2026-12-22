@@ -5,7 +5,6 @@ use eframe::egui::{Context, Event, Key, KeyboardShortcut, Modifiers, PointerButt
 
 use super::{
     actions::{LyricEditorAction, Page, RightPanel, UiAction},
-    widgets::{gain_to_ui, ui_to_gain, VOLUME_STEP},
 };
 
 /// Seek step for ←/→.
@@ -58,8 +57,7 @@ fn platform_keys_for(keys: &str, mac: bool) -> String {
 /// Call at the *start* of `update`, before drawing widgets. While a text field has keyboard
 /// focus only the mouse's back button counts; plain arrows/Space are left alone while any
 /// widget has focus (e.g. the track table uses ↑/↓ and Enter, a focused button uses Space).
-/// `volume_gain` is the current linear gain (for ↑/↓).
-pub fn global_shortcuts(ctx: &Context, volume_gain: f32) -> Vec<UiAction> {
+pub fn global_shortcuts(ctx: &Context) -> Vec<UiAction> {
     let mut out = Vec::new();
     if ctx.input(|i| i.pointer.button_pressed(PointerButton::Extra1)) {
         out.push(UiAction::Back);
@@ -110,8 +108,7 @@ pub fn global_shortcuts(ctx: &Context, volume_gain: f32) -> Vec<UiAction> {
         let up = i.count_and_consume_key(Modifiers::NONE, Key::ArrowUp) as f32;
         let down = i.count_and_consume_key(Modifiers::NONE, Key::ArrowDown) as f32;
         if up != down {
-            let pos = (gain_to_ui(volume_gain) + (up - down) * VOLUME_STEP).clamp(0.0, 1.0);
-            out.push(UiAction::SetVolume(ui_to_gain(pos)));
+            out.push(UiAction::StepVolume(up - down));
         }
     });
     out
@@ -195,12 +192,11 @@ mod tests {
             ..Default::default()
         };
         let mut got = Vec::new();
-        let _ = ctx.run_ui(input, |ui| got = global_shortcuts(ui.ctx(), 0.125));
+        let _ = ctx.run_ui(input, |ui| got = global_shortcuts(ui.ctx()));
         assert!(got.contains(&UiAction::PlayPause));
         assert!(got.contains(&UiAction::SeekRelative(SEEK_STEP_MS)));
         assert!(got.contains(&UiAction::Next));
         assert!(got.contains(&UiAction::FocusSearch));
-        let vol = got.iter().find_map(|a| if let UiAction::SetVolume(v) = a { Some(*v) } else { None }).unwrap();
-        assert!((gain_to_ui(vol) - 0.55).abs() < 1e-4);
+        assert!(got.contains(&UiAction::StepVolume(1.0)));
     }
 }

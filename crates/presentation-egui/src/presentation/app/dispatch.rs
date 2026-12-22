@@ -10,7 +10,7 @@ use lrc_player_domain::model::PlaybackState;
 use crate::presentation::app::eq_dialogs::EqModal;
 use crate::presentation::app::{ArtistViewMode, DetailsDialog, GuiApp, Modal, NavLocation};
 use crate::presentation::ui::{
-    widgets::{gain_to_ui, ToastKind},
+    widgets::{gain_to_ui, ToastKind, VOLUME_STEP},
     Page, RightPanel, UiAction,
 };
 
@@ -19,6 +19,9 @@ const HISTORY_LIMIT: usize = 50;
 
 /// Identical toasts within this window are dropped (e.g. repeated engine errors).
 const TOAST_DEDUP: Duration = Duration::from_secs(2);
+
+/// How long the volume is shown in numbers after a key or wheel step.
+const SHOW_VOLUME: Duration = Duration::from_secs(1);
 
 fn path_strings(paths: Vec<PathBuf>) -> Vec<String> {
     paths.into_iter().map(|p| p.to_string_lossy().into_owned()).collect()
@@ -196,6 +199,14 @@ impl GuiApp {
                 if self.muted && gain > 0.0 {
                     self.set_muted(false);
                 }
+            }
+            UiAction::StepVolume(steps) => {
+                self.set_volume(self.volume + steps * VOLUME_STEP);
+                if self.muted && steps > 0.0 {
+                    self.set_muted(false);
+                }
+                self.ui.show_volume_until = Some(Instant::now() + SHOW_VOLUME);
+                ctx.request_repaint_after(SHOW_VOLUME);
             }
             UiAction::ToggleMute => self.toggle_mute(),
             UiAction::ToggleShuffle => {

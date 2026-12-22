@@ -393,6 +393,7 @@ impl GuiApp {
                 playlist_detail: None,
                 right_panel: right_panel_from_key(state.right_panel.as_deref()),
                 sidebar: SidebarState { collapsed: state.sidebar_collapsed },
+                show_volume_until: None,
                 eq_open: false,
                 eq_tab: Default::default(),
                 eq_compare_setup: None,

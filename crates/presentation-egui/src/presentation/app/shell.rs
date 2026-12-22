@@ -129,7 +129,7 @@ impl GuiApp {
             if self.ui.lyric_editor.is_some() {
                 actions.extend(shortcuts::lyric_editor_shortcuts(&ctx));
             }
-            actions.extend(shortcuts::global_shortcuts(&ctx, volume_to_linear(self.volume)));
+            actions.extend(shortcuts::global_shortcuts(&ctx));
             // (an open list or menu takes Esc for itself)
             let free = !ctx.egui_wants_keyboard_input() && !egui::Popup::is_any_open(&ctx);
             let esc = free && ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -164,6 +164,7 @@ impl GuiApp {
                         repeat: ui_repeat(self.repeat()),
                         volume: volume_to_linear(self.volume),
                         muted: self.muted,
+                        show_volume: self.ui.show_volume_until.is_some_and(|t| std::time::Instant::now() < t),
                         right_panel: self.ui.right_panel,
                         eq_open: self.ui.eq_open,
                         eq_enabled: self.eq.enabled,

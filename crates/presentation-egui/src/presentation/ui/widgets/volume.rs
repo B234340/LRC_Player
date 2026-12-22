@@ -1,7 +1,7 @@
 //! Volume control: mute toggle icon + slim slider with perceptual (cubic) mapping and
 //! mouse-wheel adjustment.
 
-use eframe::egui::{Id, Ui};
+use eframe::egui::{Id, Rect, Ui};
 
 use super::slider::{floating_label, slim_slider, wheel_notches, SlimSliderStyle};
 use crate::presentation::ui::{
@@ -30,15 +30,20 @@ pub const VOLUME_STEP: f32 = 0.05;
 pub struct VolumeOutput {
     /// New linear gain.
     pub set_gain: Option<f32>,
+    /// Wheel movement in steps of [`VOLUME_STEP`] (positive = louder); see
+    /// `UiAction::StepVolume`.
+    pub steps: f32,
     pub toggle_mute: bool,
 }
 
-/// Mute button + slider. `gain` is linear; the slider shows `gain_to_ui(gain)`.
+/// Mute button + slider. `gain` is linear; the slider shows `gain_to_ui(gain)`. `show_value`
+/// shows the percentage as while dragging (after a wheel or key step).
 pub fn volume_control(
     ui: &mut Ui,
     id: Id,
     gain: f32,
     muted: bool,
+    show_value: bool,
     slider_width: f32,
     tr: &Tr,
 ) -> VolumeOutput {
@@ -52,32 +57,39 @@ pub fn volume_control(
         if icon_button(ui, Icon::for_volume(gain, muted), 18.0, false, tip).clicked() {
             out.toggle_mute = true;
         }
+        let mut value_shown = false;
+        let bubble = |ui: &Ui, x: f32, top: f32, text: &str| floating_label(ui, id.with("bubble"), eframe::egui::pos2(x, top), text);
+        let percent = |v: f32| format!("{}%", (v * 100.0).round());
+        let mut value_at = ui.min_rect().center_top();
         if slider_width > 0.0 {
             let s = slim_slider(ui, id, shown, slider_width, SlimSliderStyle::themed(&pal));
             if let Some(v) = s.dragging.or(s.committed) {
                 out.set_gain = Some(ui_to_gain(v));
             }
             if let Some(v) = s.dragging.or(s.hover_value.filter(|_| s.response.dragged())) {
-                let r = s.response.rect;
-                let x = r.left() + 6.0 + (r.width() - 12.0) * v;
-                floating_label(ui, id.with("bubble"), eframe::egui::pos2(x, r.top()), &format!("{}%", (v * 100.0).round()));
+                bubble(ui, thumb_x(s.response.rect, v), s.response.rect.top(), &percent(v));
+                value_shown = true;
             }
-            s.response.on_hover_text(tr.t("transport.volume"));
+            value_at = eframe::egui::pos2(thumb_x(s.response.rect, shown), s.response.rect.top());
+            if !show_value {
+                s.response.on_hover_text(tr.t("transport.volume"));
+            }
+        }
+        if show_value && !value_shown {
+            let text = if muted { tr.f("transport.muted_at", &[&percent(pos)]) } else { percent(pos) };
+            bubble(ui, value_at.x, value_at.y, &text);
         }
     });
     // Wheel anywhere over the control adjusts the volume.
     if ui.rect_contains_pointer(inner.response.rect) {
-        let dy = wheel_notches(ui);
-        if dy != 0.0 {
-            let base = if muted { 0.0 } else { pos };
-            let next = (base + dy * VOLUME_STEP).clamp(0.0, 1.0);
-            out.set_gain = Some(ui_to_gain(next));
-            if muted && dy > 0.0 {
-                out.toggle_mute = true;
-            }
-        }
+        out.steps = wheel_notches(ui);
     }
     out
+}
+
+/// Center of the slider's knob at `v` (0..=1).
+fn thumb_x(slider: Rect, v: f32) -> f32 {
+    slider.left() + 6.0 + (slider.width() - 12.0) * v
 }
 
 #[cfg(test)]

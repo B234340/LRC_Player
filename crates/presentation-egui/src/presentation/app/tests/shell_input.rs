@@ -128,3 +128,39 @@ fn typing_in_the_search_field_triggers_no_shortcut() {
     t.mouse(egui::pos2(640.0, 60.0), PointerButton::Extra1);
     assert_eq!(t.app.ui.page, Page::Albums);
 }
+
+/// Wheel and arrow keys start from the stored volume, muted or not: up unmutes, down stays
+/// muted. The new value is shown for a moment.
+#[test]
+fn volume_steps_keep_the_volume_from_before_mute() {
+    let mut t = T::new();
+    t.frame(vec![]);
+    let over_slider = egui::pos2(t.size.x - 60.0, t.size.y - 38.0);
+    let wheel = |t: &mut T, notches: f32| {
+        t.frame(vec![Event::PointerMoved(over_slider)]);
+        t.frame(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: egui::vec2(0.0, notches), phase: egui::TouchPhase::Move, modifiers: Modifiers::NONE }]);
+    };
+    let step = |t: &mut T, by_wheel: bool, up: bool| match (by_wheel, up) {
+        (true, _) => wheel(t, if up { 1.0 } else { -1.0 }),
+        (false, true) => t.key(Key::ArrowUp, Modifiers::NONE),
+        (false, false) => t.key(Key::ArrowDown, Modifiers::NONE),
+    };
+    let near = |t: &T, volume: f32| assert!((t.app.volume - volume).abs() < 1e-4, "{} != {volume}", t.app.volume);
+    for by_wheel in [true, false] {
+        t.app.set_volume(0.6);
+        t.app.set_muted(true);
+        step(&mut t, by_wheel, false);
+        near(&t, 0.55);
+        assert!(t.app.muted, "quieter: stays muted");
+        step(&mut t, by_wheel, true);
+        near(&t, 0.6);
+        assert!(!t.app.muted, "louder: unmuted");
+        step(&mut t, by_wheel, true);
+        near(&t, 0.65);
+        step(&mut t, by_wheel, false);
+        near(&t, 0.6);
+        assert!(!t.app.muted);
+        assert!(t.app.ui.show_volume_until.is_some_and(|t| t > std::time::Instant::now()));
+        t.app.ui.show_volume_until = None;
+    }
+}

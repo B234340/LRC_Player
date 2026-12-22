@@ -1308,7 +1308,7 @@ mod tests {
         let mut panel = false;
         let _ = ctx.run_ui(input, |ui| {
             got = ui.ctx().input_mut(consume_shortcuts);
-            panel = !crate::presentation::ui::shortcuts::global_shortcuts(ui.ctx(), 0.5).is_empty();
+            panel = !crate::presentation::ui::shortcuts::global_shortcuts(ui.ctx()).is_empty();
         });
         assert_eq!(got, (true, false));
         assert!(!panel, "Ctrl+Shift+L must not also toggle the lyrics panel");

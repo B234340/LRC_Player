@@ -35,6 +35,8 @@ pub struct TransportProps<'a> {
     /// Linear gain `0..=1`.
     pub volume: f32,
     pub muted: bool,
+    /// Show the volume in numbers (after a key or wheel step).
+    pub show_volume: bool,
     pub right_panel: Option<RightPanel>,
     pub eq_open: bool,
     pub eq_enabled: bool,
@@ -353,11 +355,14 @@ pub fn transport_bar(ui: &mut Ui, props: &TransportProps<'_>) -> Vec<UiAction> {
         } else {
             let vol = rui
                 .allocate_ui_with_layout(vec2(vol_w, 40.0), Layout::left_to_right(Align::Center), |ui| {
-                    volume_control(ui, Id::new("transport_volume"), props.volume, props.muted, slider_w, &tr)
+                    volume_control(ui, Id::new("transport_volume"), props.volume, props.muted, props.show_volume, slider_w, &tr)
                 })
                 .inner;
             if let Some(g) = vol.set_gain {
                 actions.push(UiAction::SetVolume(g));
+            }
+            if vol.steps != 0.0 {
+                actions.push(UiAction::StepVolume(vol.steps));
             }
             if vol.toggle_mute {
                 actions.push(UiAction::ToggleMute);

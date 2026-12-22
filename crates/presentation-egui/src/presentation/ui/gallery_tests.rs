@@ -299,6 +299,7 @@ fn mock_shell(ui: &mut Ui, s: &mut ShellState, page: MockPage, right: Option<Rig
                     repeat: RepeatMode::All,
                     volume: 0.35,
                     muted: false,
+                    show_volume: false,
                     right_panel: right,
                     eq_open: false,
                     eq_enabled: true,
@@ -624,6 +625,7 @@ fn transport_widths() {
                         repeat: RepeatMode::One,
                         volume: 0.0,
                         muted: true,
+                        show_volume: false,
                         right_panel: Some(RightPanel::Lyrics),
                         eq_open: true,
                         eq_enabled: false,
@@ -722,7 +724,7 @@ fn components_page(ui: &mut Ui, query: &mut String, tr: Tr) {
             seek_bar(ui, egui::Id::new("seek_demo"), 62_000, 240_000, 320.0, false);
             ui.label(theme::caption(ui, "4:00"));
             ui.add_space(24.0);
-            volume_control(ui, egui::Id::new("vol_demo"), widgets::ui_to_gain(0.7), false, 110.0, &tr);
+            volume_control(ui, egui::Id::new("vol_demo"), widgets::ui_to_gain(0.7), false, false, 110.0, &tr);
         });
         ui.add_space(8.0);
         ui.horizontal(|ui| {
