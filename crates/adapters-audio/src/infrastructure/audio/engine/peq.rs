@@ -565,14 +565,21 @@ fn parse_channels(list: &str) -> ([bool; 2], bool) {
 }
 
 /// Writes `eq` in the format [`parse_apo`] reads (and Equalizer APO applies): plain lines when
-/// linked, a `Channel: L` and a `Channel: R` section when separate. Values are written in full
+/// linked (after `Channel: all` if there is only a preamp), a `Channel: L` and a `Channel: R`
+/// section when separate. Values are written in full
 /// precision, as applied (clamped to the engine's ranges, at most [`PEQ_MAX_FILTERS`] filters
 /// per side). The format has no counterpart for [`ParametricEq::enabled`], which is ignored,
 /// nor for the (unused) gain of a pass filter.
 pub fn write_apo(eq: &ParametricEq) -> String {
     let mut out = String::new();
     match eq.channel_mode {
-        PeqChannelMode::Linked => write_apo_side(&mut out, eq, PeqSide::Left),
+        PeqChannelMode::Linked => {
+            // Marks a preamp-only file as complete (an import may take one for a broken file).
+            if eq.used_filters(PeqSide::Left).is_empty() {
+                out += "Channel: all\n";
+            }
+            write_apo_side(&mut out, eq, PeqSide::Left)
+        }
         PeqChannelMode::Separate => {
             for (side, name) in [(PeqSide::Left, "L"), (PeqSide::Right, "R")] {
                 out += &format!("Channel: {name}\n");

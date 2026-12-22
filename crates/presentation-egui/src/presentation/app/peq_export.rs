@@ -156,6 +156,22 @@ mod tests {
         assert!(last_toast(&app).contains("書き出せませんでした"));
     }
 
+    /// Only a preamp, shared or the same on both separate sides: still a complete file.
+    #[test]
+    fn an_exported_preamp_without_filters_imports_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx, dir.path(), false);
+        for channel_mode in [PeqChannelMode::Linked, PeqChannelMode::Separate] {
+            let right = PeqChannel { preamp_db: -4.5, filters: Vec::new() };
+            app.set_parametric_eq(ParametricEq { enabled: true, preamp_db: -4.5, channel_mode, right, ..Default::default() });
+            let text = app.peq_export_text().unwrap();
+            app.set_parametric_eq(ParametricEq::default());
+            assert!(app.import_autoeq_text(&text), "{text}");
+            assert_eq!((app.peq.preamp_db, app.peq.filters.len()), (-4.5, 0), "{text}");
+        }
+    }
+
     #[test]
     fn preset_names_become_file_names() {
         assert_eq!(file_name("HD 600"), "HD 600.txt");

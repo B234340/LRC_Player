@@ -274,9 +274,12 @@ impl GuiApp {
             return false;
         }
         let tr = self.tr();
-        // Without L / R sections, a text without any filter is taken for a broken file.
+        // Without a Channel line (our export writes one), a text without any filter is taken for
+        // a broken file.
+        let has_channel_line =
+            || text.lines().any(|l| l.split_once(':').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("channel")));
         let parsed = parse_apo(text).and_then(|p| {
-            if p.eq.channel_mode == PeqChannelMode::Linked && p.eq.filters.is_empty() {
+            if p.eq.channel_mode == PeqChannelMode::Linked && p.eq.filters.is_empty() && !has_channel_line() {
                 parse_autoeq(text)?;
             }
             Ok(p)
