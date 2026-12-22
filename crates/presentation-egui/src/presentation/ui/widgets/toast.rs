@@ -85,6 +85,9 @@ impl Default for Toasts {
 }
 
 impl Toasts {
+    /// Widest toast with its margin.
+    pub const WIDTH: f32 = 426.0;
+
     pub fn new() -> Self {
         Self::default()
     }

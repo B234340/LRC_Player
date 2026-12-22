@@ -239,6 +239,7 @@ fn the_page_under_the_panel_gets_no_clicks() {
     // Ctrl+F: the field it goes to would be covered.
     let page = t.app.ui.playlist_detail.clone().unwrap();
     t.key(Key::F, Modifiers::COMMAND);
+    t.layout_at(MIN_WINDOW_SIZE[0]);
     assert_eq!((t.app.ui.page, t.app.ui.right_panel), (Page::Library, None));
     t.act(UiAction::OpenPlaylist(page));
     t.layout_at(MIN_WINDOW_SIZE[0]);
@@ -279,4 +280,52 @@ fn the_timing_editor_gets_its_room() {
     assert_eq!((t.layout_at(min_w).0, t.app.shown_right_panel()), (false, None));
     t.act(UiAction::LyricEditor(LyricEditorAction::Close));
     assert_eq!((t.layout_at(min_w), t.app.shown_right_panel()), ((true, true), Some(RightPanel::Queue)));
+}
+
+/// Ctrl+F in the timing editor leads to a page that needs less room: the panel stays where it
+/// fits beside that page.
+#[test]
+fn search_from_the_timing_editor_keeps_a_panel_that_fits() {
+    let mut t = T::new();
+    let track = t._dir.path().join("song.flac");
+    std::fs::write(track.with_extension("lrc"), "[00:01.00]one\n").unwrap();
+    t.act(UiAction::PlayTracks { paths: vec![track.clone()], start: 0 });
+    t.app.lyrics_discovered_for = t.app.play_path.clone();
+    t.app.set_lyrics_candidates(lrc_player_application::infrastructure::lyrics::Lyrics::rank_candidates([track.with_extension("lrc")]));
+    t.act(UiAction::ToggleRightPanel(RightPanel::Queue));
+    for (width, kept) in [(860.0, Some(RightPanel::Queue)), (MIN_WINDOW_SIZE[0], None)] {
+        t.act(UiAction::LyricEditor(LyricEditorAction::Open));
+        t.layout_at(width);
+        assert_eq!(t.app.shown_right_panel(), None, "it waits");
+        t.act(UiAction::FocusSearch);
+        t.layout_at(width);
+        assert_eq!((t.app.ui.page, t.app.ui.lyric_editor.is_none()), (Page::Library, true));
+        assert_eq!((t.app.shown_right_panel(), t.app.build_state_dto().right_panel.is_some()), (kept, kept.is_some()), "{width}");
+    }
+}
+
+/// The toast of a switch leaves the controls free that are needed next.
+#[test]
+fn a_toast_does_not_cover_the_lyrics_controls() {
+    let mut t = T::new();
+    let track = t._dir.path().join("song.flac");
+    std::fs::write(track.with_extension("lrc"), "[00:01.00]one\n").unwrap();
+    t.act(UiAction::PlayTracks { paths: vec![track.clone()], start: 0 });
+    t.app.lyrics_discovered_for = t.app.play_path.clone();
+    t.app.set_lyrics_candidates(lrc_player_application::infrastructure::lyrics::Lyrics::rank_candidates([track.with_extension("lrc")]));
+    t.app.ui.toasts = Default::default();
+    t.app.toast_info("x".into());
+    // Bottom of the toast, from the bottom of the window.
+    let below = |t: &mut T, width: f32| {
+        t.layout_at(width);
+        t.layout_at(width);
+        700.0 - t.ctx.memory(|m| m.area_rect(egui::Id::new("lrc_ui_toasts"))).unwrap().bottom()
+    };
+    let plain = below(&mut t, 1280.0);
+    t.act(UiAction::ToggleRightPanel(RightPanel::Lyrics));
+    for width in [1280.0, MIN_WINDOW_SIZE[0]] {
+        assert!(below(&mut t, width) > plain + 25.0, "above the bar");
+    }
+    t.act(UiAction::ToggleRightPanel(RightPanel::Lyrics));
+    assert_eq!(below(&mut t, 1280.0), plain);
 }

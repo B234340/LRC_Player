@@ -27,7 +27,7 @@ fn lyric_files_menu() {
             h.run_steps(3);
             // (the ⋮ button follows the offset group)
             let bar = if panel {
-                egui::pos2(size.0 - 344.0, size.1 - 92.0)
+                egui::pos2((size.0 - 344.0).max(82.0), size.1 - 92.0)
             } else {
                 h.state().as_ref().unwrap().ui.now.layout.unwrap().lyrics.left_bottom()
             };

@@ -24,7 +24,7 @@ use crate::presentation::ui::{
         QueueProps, TrackRow,
     },
     format::format_count,
-    widgets::{button, dialog, dialog_error, dialog_text, dialog_text_field, empty_state_with, ButtonKind, DialogButton, DialogResult, DialogSpec, Tex},
+    widgets::{button, dialog, dialog_error, dialog_text, dialog_text_field, empty_state_with, ButtonKind, DialogButton, DialogResult, DialogSpec, Tex, Toasts},
     Icon, Page, RepeatMode, RightPanel, UiAction,
 };
 
@@ -269,7 +269,8 @@ impl GuiApp {
         }
         actions.extend(self.dialogs_ui(&ctx, tr));
         self.withdraw_undo();
-        actions.extend(self.ui.toasts.show(&ctx, shell::transport::HEIGHT + 8.0, &tr));
+        let inset = self.toast_inset(ctx.content_rect());
+        actions.extend(self.ui.toasts.show(&ctx, inset, &tr));
         if let Some(a) = shell::file_drop(&ctx, &tr) {
             actions.push(a);
         }
@@ -278,8 +279,27 @@ impl GuiApp {
         self.dispatch_all(&ctx, actions);
     }
 
+    /// Room below the toasts: for the transport bar, and for the lyrics controls in their corner
+    /// (after a switch the next step is often to adjust or switch again).
+    fn toast_inset(&mut self, window: egui::Rect) -> f32 {
+        let base = shell::transport::HEIGHT + 8.0;
+        let bars = [self.ui.side_lyrics.take_controls(), self.ui.now.lyrics.take_controls()];
+        let below = bars.into_iter().flatten().filter(|b| b.right() > window.right() - Toasts::WIDTH);
+        below.map(|b| window.bottom() - b.top() - 8.0).fold(base, f32::max)
+    }
+
     /// Decides how sidebar, page and right panel share `width` this frame.
     fn arrange_window(&mut self, width: f32) {
+        self.share_width(width);
+        // A panel over the page would cover the search field. (Decided here: the page the search
+        // led to may need less room than the one before.)
+        if self.ui.focus_search && self.ui.arrangement.panel == PanelPlace::Over && self.ui.right_panel.take().is_some() {
+            self.save_state();
+            self.share_width(width);
+        }
+    }
+
+    fn share_width(&mut self, width: f32) {
         let page_min = if self.ui.lyric_editor.is_some() { shell::EDITOR_PAGE_MIN_WIDTH } else { shell::PAGE_MIN_WIDTH };
         let arrange = |panel_open, keep| shell::arrange(width, self.ui.sidebar.collapsed, keep, panel_open, page_min);
         // A panel that would cover the editor waits, so it takes no room either.

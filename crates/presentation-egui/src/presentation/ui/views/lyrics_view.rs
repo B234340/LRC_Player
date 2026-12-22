@@ -91,6 +91,8 @@ pub struct LyricsViewState {
     cache: Vec<LineGalleys>,
     /// Re-requested every frame to detect font-atlas rebuilds (see `lyrics_view`).
     probe: Option<Arc<Galley>>,
+    /// The control bar as just drawn.
+    controls: Option<Rect>,
 }
 
 impl std::fmt::Debug for LyricsViewState {
@@ -106,6 +108,11 @@ impl LyricsViewState {
     /// Whether the view is following playback.
     pub fn is_following(&self) -> bool {
         self.follow || !self.initialized
+    }
+
+    /// The control bar if it was drawn since the last call.
+    pub fn take_controls(&mut self) -> Option<Rect> {
+        self.controls.take()
     }
 
     /// Re-attach to the current line.
@@ -317,6 +324,7 @@ pub fn lyrics_view(ui: &mut Ui, props: &LyricsProps<'_>, state: &mut LyricsViewS
     if props.show_controls {
         let bar = Rect::from_min_max(pos2(full.left() + 8.0, full.bottom() - controls_h), full.max - vec2(8.0, 0.0));
         controls(ui, props, bar, &mut actions);
+        state.controls = Some(bar);
     }
     actions
 }
