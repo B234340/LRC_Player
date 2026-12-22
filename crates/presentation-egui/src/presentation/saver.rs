@@ -75,6 +75,8 @@ pub struct SaverApp {
     view: AmbientViewState,
     awake: KeepAwake,
     started: Instant,
+    /// Last seen playing (or started).
+    last_playing: Instant,
     pointer: Option<egui::Pos2>,
     had_focus: bool,
     /// The part of the window to draw in (points), when it covers several displays.
@@ -114,6 +116,7 @@ impl SaverApp {
             view: AmbientViewState::default(),
             awake: KeepAwake::new(false),
             started: Instant::now(),
+            last_playing: Instant::now(),
             pointer: None,
             had_focus: false,
             area: None,
@@ -194,7 +197,13 @@ impl SaverApp {
             return false;
         }
         let settings = self.config.ambient.sanitized();
-        self.awake.set(settings.saver_keeps_display_on);
+        if self.now.as_ref().is_some_and(|n| n.playing) {
+            self.last_playing = Instant::now();
+        }
+        // Black, and the display may turn off. It goes on running: ending would show the desktop.
+        let after = Duration::from_secs(u64::from(settings.saver_black_after_min) * 60);
+        let black = !after.is_zero() && self.last_playing.elapsed() >= after;
+        self.awake.set(settings.saver_keeps_display_on && !black);
         let blank = NowPlaying::default();
         let now = self.now.as_ref().unwrap_or(&blank);
         let has_track = self.now.is_some();
@@ -236,6 +245,10 @@ impl SaverApp {
         if self.fonts_rx.is_some() {
             // Black instead of boxes for the missing characters.
             ctx.request_repaint_after(Duration::from_millis(50));
+            return true;
+        }
+        if black {
+            ctx.request_repaint_after(POLL);
             return true;
         }
         let mut part = ui.new_child(egui::UiBuilder::new().max_rect(self.area.unwrap_or(full)));

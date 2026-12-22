@@ -200,7 +200,8 @@ pub fn lyrics_view(ui: &mut Ui, props: &LyricsProps<'_>, state: &mut LyricsViewS
     let small_size = (big_size * SMALL_RATIO).round();
 
     let (bright, dim, hover_c) = if props.on_backdrop {
-        (Color32::WHITE, Color32::from_white_alpha(92), Color32::from_white_alpha(170))
+        let white = if props.interactive { Color32::WHITE } else { theme::WARM_WHITE };
+        (white, theme::with_alpha(white, 92.0 / 255.0), theme::with_alpha(white, 170.0 / 255.0))
     } else {
         (pal.text, theme::with_alpha(pal.text_muted, 0.62), pal.text)
     };

@@ -537,6 +537,10 @@ pub fn darken(c: Color32, t: f32) -> Color32 {
     blend(c, Color32::BLACK, t)
 }
 
+/// White for a picture that stays on for hours (always-on display): less light, and least of all
+/// blue, whose subpixels wear out first on OLED screens.
+pub const WARM_WHITE: Color32 = Color32::from_rgb(230, 214, 190);
+
 /// Same color with a new alpha (`0.0..=1.0`), unmultiplied semantics.
 pub fn with_alpha(c: Color32, alpha: f32) -> Color32 {
     let [r, g, b, a] = c.to_srgba_unmultiplied();

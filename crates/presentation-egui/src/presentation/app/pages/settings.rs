@@ -587,6 +587,17 @@ fn ambient_rows(app: &mut GuiApp, ui: &mut Ui, tr: Tr, actions: &mut Vec<UiActio
         settings_row(ui, false, tr.t("settings.saver_keep_on"), Some(tr.t("settings.saver_keep_on_hint")), |ui| {
             save |= toggle_switch(ui, &mut a.saver_keeps_display_on).changed();
         });
+        settings_row(ui, false, tr.t("settings.saver_black"), Some(tr.t("settings.saver_black_hint")), |ui| {
+            let label = |m: u32| if m == 0 { tr.t("settings.saver_black_never").to_owned() } else { tr.f("settings.saver_black_min", &[&m]) };
+            let w = combo_width(ui, 140.0);
+            with_max_width(ui, w, |ui| {
+                egui::ComboBox::from_id_salt("settings_saver_black").selected_text(label(a.saver_black_after_min)).width(w).truncate().show_ui(ui, |ui| {
+                    for m in [0, 1, 5, 10, 30, 60] {
+                        save |= ui.selectable_value(&mut a.saver_black_after_min, m, label(m)).changed();
+                    }
+                })
+            });
+        });
     }
     if set_up {
         app.set_up_saver();

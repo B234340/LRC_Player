@@ -2,7 +2,7 @@
 //! Playing page (cover, title and progress on the left, the lyrics beside it, the blurred cover
 //! behind) with a clock. Drawn by the app itself (`app/ambient.rs`) and by the screen saver.
 //!
-//! Against burn-in everything is dimmed (`brightness`) and moves a little every minute
+//! Against burn-in the text is a warm, softened white, everything is dimmed (`brightness`) and moves a little every minute
 //! ([`burn_in_shift`]), cover and lyrics change sides with every track, and the background can
 //! be black. The pointer and the controls show only for
 //! a moment after the mouse moved.
@@ -16,7 +16,7 @@ use crate::presentation::ui::{
     format::format_duration_opt,
     i18n::{Lang, Tr},
     icons::{icon_button_ex, Icon, IconButtonStyle},
-    text,
+    text, theme,
     views::{
         desktop_lyrics::layout,
         lyrics_view::{lyrics_view, LyricLine, LyricPosition, LyricsProps, LyricsViewState},
@@ -100,10 +100,10 @@ const CONTROLS_S: f64 = 3.0;
 /// Farthest the picture moves from its place, in units of the layout.
 const SHIFT_MAX: Vec2 = Vec2::new(26.0, 18.0);
 
-const TEXT: Color32 = Color32::WHITE;
+const TEXT: Color32 = theme::WARM_WHITE;
 // (translucent: they sit on the blurred cover)
-const MUTED: Color32 = Color32::from_rgba_premultiplied(170, 170, 170, 170);
-const FAINT: Color32 = Color32::from_rgba_premultiplied(50, 50, 50, 50);
+const MUTED: Color32 = Color32::from_rgba_premultiplied(153, 143, 127, 170);
+const FAINT: Color32 = Color32::from_rgba_premultiplied(45, 42, 37, 50);
 
 /// Offset of the whole picture at a minute, each axis within `-1..=1`. The two periods have no
 /// common multiple, so the picture does not keep returning to the same places.

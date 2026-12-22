@@ -61,6 +61,42 @@ fn ends_when_the_user_is_back() {
     assert!(s.frame(None, vec![key, at(500.0, 500.0)]), "just started");
 }
 
+/// Without playback it turns black and lets the display go; playback brings it back.
+#[test]
+fn black_after_a_while_without_playback() {
+    let mut s = S::new();
+    s.app.awake = KeepAwake::new(false);
+    s.app.config.ambient.saver_keeps_display_on = true;
+    let minutes = |n: u64| Instant::now().checked_sub(Duration::from_secs(n * 60)).expect("computer just started");
+    let drawn = |s: &mut S| {
+        let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))), ..Default::default() };
+        let app = &mut s.app;
+        let out = s.ctx.run_ui(raw, |ui| assert!(app.frame(ui), "it goes on running"));
+        let text = out.shapes.iter().any(|c| matches!(c.shape, egui::Shape::Text(_)));
+        assert_eq!(text, app.awake.is_on());
+        text
+    };
+    assert!(drawn(&mut s));
+    s.app.last_playing = minutes(9);
+    assert!(drawn(&mut s));
+    s.app.last_playing = minutes(10);
+    assert!(!drawn(&mut s));
+
+    let now = NowPlaying { title: "a".into(), speed: 1.0, written_ms: file::unix_ms(), ..Default::default() };
+    file::write(s.dir.path(), Some(&now)).unwrap();
+    s.app.read_at = None;
+    assert!(!drawn(&mut s), "paused");
+    file::write(s.dir.path(), Some(&NowPlaying { playing: true, ..now })).unwrap();
+    s.app.read_at = None;
+    assert!(drawn(&mut s), "plays again");
+
+    std::fs::remove_dir_all(s.dir.path()).unwrap();
+    s.app.read_at = None;
+    s.app.last_playing = minutes(20);
+    s.app.config.ambient.saver_black_after_min = 0;
+    assert!(drawn(&mut s), "switched off");
+}
+
 #[test]
 fn follows_the_player() {
     let mut s = S::new();

@@ -46,7 +46,7 @@ fn ambient_display() {
             // (the rows for the screen saver, which exist on Windows only)
             a.saver_feed.saver = Some("LRCPlayer.scr".into());
         });
-        for (w, ht) in [(1280.0, 1500.0), (741.0, 1500.0)] {
+        for (w, ht) in [(1280.0, 1800.0), (741.0, 1800.0)] {
             h.set_size(Vec2::new(w, ht));
             shoot(&mut h, &format!("ambient_settings_{w}_{tag}"));
         }
