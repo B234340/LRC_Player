@@ -176,9 +176,9 @@ const FADE_OUT_S: f64 = 0.5;
 const FADE_IN_S: f64 = 1.0;
 /// How long the controls stay after the pointer moved.
 const CONTROLS_S: f64 = 3.0;
-/// Speed of the drift to the side and up or down, in units of the layout per minute: 300 along
-/// the way.
-const DRIFT_SPEED: (f64, f64) = (250.0, 165.8);
+/// Speed of the drift to the side and up or down, in units of the layout per minute: 444.4 along
+/// the way, which is 10 pixels per second at 1920×1080 (unit 1.35).
+const DRIFT_SPEED: (f64, f64) = (370.4, 245.6);
 /// Nearest the picture comes to the edges of the screen.
 const EDGE: f32 = 4.0;
 /// Time between two frames of the drift: each is a fraction of a pixel on, so no step is seen.
@@ -644,13 +644,13 @@ mod tests {
             seen.extend_with(a.to_pos2());
             // From frame to frame it is a fraction of a pixel, on a 4K screen too (unit 2.7).
             let step = (drift(m + frame, free) - a) * 2.7;
-            assert!(step.x.abs() < 0.4 && step.y.abs() < 0.4, "a jump at minute {m}");
+            assert!(step.x.abs() < 0.6 && step.y.abs() < 0.6, "a jump at minute {m}");
         }
         assert!(Rect::from_min_size(egui::Pos2::ZERO, free).expand(0.01).contains_rect(seen));
         assert!(seen.width() > free.x - 6.0 && seen.height() > free.y - 6.0, "{seen:?}");
-        // Between two turns: 300 in a minute.
+        // Between two turns: 10 pixels in a second at 1920×1080.
         let way = (0..20).map(|n| (drift(start + f64::from(n + 1) * 0.05, vec2(1e6, 1e6)) - drift(start + f64::from(n) * 0.05, vec2(1e6, 1e6))).length()).sum::<f32>();
-        assert!((way - 300.0).abs() < 1.0, "{way}");
+        assert!((way * 1.35 / 60.0 - 10.0).abs() < 0.03, "{way}");
         // No room: it stays in the middle.
         assert_eq!(drift(start, vec2(-10.0, 0.0)), Vec2::ZERO);
     }
