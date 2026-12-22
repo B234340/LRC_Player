@@ -20,6 +20,7 @@
 
 use anyhow::{Context, Result};
 use std::fs::File;
+use std::io::{BufReader, Seek};
 use std::path::Path;
 use symphonia::core::codecs::CODEC_TYPE_NULL;
 use symphonia::core::errors::Error as SymphoniaError;
@@ -29,6 +30,8 @@ use symphonia::core::meta::{MetadataOptions, MetadataRevision, StandardTagKey, V
 use symphonia::core::probe::Hint;
 use symphonia::core::units::TimeBase;
 use symphonia::default::get_probe;
+
+use super::id3_sylt::read_synced_lyrics;
 
 /// How [`TrackInfo::duration_ms`] was obtained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -67,8 +70,8 @@ pub struct TrackInfo {
     pub date: Option<String>,
     pub genre: Option<String>,
     pub has_embedded_artwork: bool,
-    /// Lyrics stored in the tags (Vorbis `LYRICS` / `UNSYNCEDLYRICS`, ID3 `USLT`, MP4 `©lyr`,
-    /// or a custom `LYRICS` / `SYNCEDLYRICS` field); a time-tagged (LRC) text is preferred
+    /// Lyrics stored in the tags (Vorbis `LYRICS` / `UNSYNCEDLYRICS`, ID3 `USLT` / `SYLT`, MP4
+    /// `©lyr`, or a custom `LYRICS` / `SYNCEDLYRICS` field); a time-tagged (LRC) text is preferred
     /// when there are several. Texts over [`MAX_EMBEDDED_LYRICS_BYTES`] are ignored.
     pub lyrics: Option<String>,
 }
@@ -112,7 +115,9 @@ pub fn probe_track_info<P: AsRef<Path>>(path: P) -> Result<TrackInfo> {
 }
 
 fn probe_track_info_unguarded(path: &Path) -> Result<TrackInfo> {
-    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let synced_lyrics = read_synced_lyrics(BufReader::new(&file));
+    file.rewind().with_context(|| format!("reading {}", path.display()))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
     let mut hint = Hint::new();
@@ -141,6 +146,9 @@ fn probe_track_info_unguarded(path: &Path) -> Result<TrackInfo> {
     let mut format = probed.format;
     if let Some(revision) = format.metadata().skip_to_latest() {
         apply_revision(&mut info, revision);
+    }
+    if let Some(text) = &synced_lyrics {
+        set_lyrics(&mut info.lyrics, text);
     }
 
     let track = format
@@ -518,6 +526,61 @@ mod tests {
         assert_eq!(probe_track_info(&path).unwrap().lyrics.as_deref(), Some("[00:01.00]timed"), "in any order");
         let (_d, path) = flac_with_comments(&["TITLE=No lyrics"]);
         assert_eq!(probe_track_info(&path).unwrap().lyrics, None);
+    }
+
+    /// An MP3 file with an ID3v2 tag of `version` made of `frames` and some silent MPEG frames.
+    fn mp3_with_frames(version: u8, frames: &[Vec<u8>]) -> (tempfile::TempDir, PathBuf) {
+        use crate::infrastructure::decode::id3_sylt::tests::tag;
+        let mut out = tag(version, 0, &frames.concat());
+        // MPEG 1 layer III, 128 kbit/s, 44.1 kHz, stereo: 417 bytes, no data = silence.
+        let mut silent = vec![0xFF, 0xFB, 0x90, 0x00];
+        silent.resize(417, 0);
+        out.extend(silent.repeat(20));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("song.mp3");
+        std::fs::write(&path, out).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn synchronised_id3_lyrics_win_over_untimed_ones() {
+        use crate::infrastructure::decode::id3_sylt::tests::{frame, sylt};
+        let title = |v| frame(v, if v == 2 { "TT2" } else { "TIT2" }, 0, b"\x00Song");
+        let plain = |v| frame(v, if v == 2 { "ULT" } else { "USLT" }, 0, b"\x00eng\x00plain words");
+        let synced = |v| frame(v, if v == 2 { "SLT" } else { "SYLT" }, 0, &sylt(&[("One", 1_000), ("Two", 2_500)]));
+        for v in 2..=4 {
+            for frames in [[title(v), plain(v), synced(v)], [title(v), synced(v), plain(v)]] {
+                let (_d, path) = mp3_with_frames(v, &frames);
+                let info = probe_track_info(&path).unwrap();
+                assert_eq!(info.title.as_deref(), Some("Song"), "ID3v2.{v}");
+                assert_eq!(info.codec.as_deref(), Some("mp3"));
+                assert_eq!(info.lyrics.as_deref(), Some("[00:01.00]One\n[00:02.50]Two\n"), "ID3v2.{v}");
+            }
+        }
+        // Without usable synchronised lyrics nothing changes.
+        let (_d, path) = mp3_with_frames(3, &[frame(3, "SYLT", 0, &sylt(&[])), plain(3)]);
+        assert_eq!(probe_track_info(&path).unwrap().lyrics.as_deref(), Some("plain words"));
+        let timed = frame(3, "USLT", 0, b"\x00eng\x00[00:09.00]timed");
+        let (_d, path) = mp3_with_frames(3, &[timed, synced(3)]);
+        assert_eq!(probe_track_info(&path).unwrap().lyrics.as_deref(), Some("[00:09.00]timed"), "the first timed ones stay");
+    }
+
+    #[test]
+    fn an_empty_first_lyrics_frame_does_not_hide_a_real_one() {
+        use crate::infrastructure::decode::id3_sylt::tests::frame;
+        let real = b"\x03eng\x00[00:01.00]real";
+        for v in 3..=4 {
+            // Empty text; nothing after the language; UTF-16 with byte order marks only; blank.
+            for empty in [&b"\x03eng\x00"[..], b"\x03eng", b"\x01eng\xFF\xFE\x00\x00\xFF\xFE", b"\x01eng\xFF\xFE\x00\x00\xFF\xFE\x00\x00", b"\x00eng\x00 \r\n"] {
+                let (_d, path) = mp3_with_frames(v, &[frame(v, "USLT", 0, empty), frame(v, "USLT", 0, real)]);
+                assert_eq!(probe_track_info(&path).unwrap().lyrics.as_deref(), Some("[00:01.00]real"), "USLT {empty:?} in ID3v2.{v}");
+            }
+            for empty in [&b"\x03LYRICS\x00"[..], b"\x03LYRICS", b"\x03LYRICS\x00\x00", b"\x03LYRICS\x00 "] {
+                let frames = [frame(v, "TXXX", 0, empty), frame(v, "TXXX", 0, b"\x03LYRICS\x00[00:01.00]real")];
+                let (_d, path) = mp3_with_frames(v, &frames);
+                assert_eq!(probe_track_info(&path).unwrap().lyrics.as_deref(), Some("[00:01.00]real"), "TXXX {empty:?} in ID3v2.{v}");
+            }
+        }
     }
 
     #[test]

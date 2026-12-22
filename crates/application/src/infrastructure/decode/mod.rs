@@ -1,4 +1,5 @@
 pub mod decoded_source;
+mod id3_sylt;
 pub mod probe;
 pub mod symphonia_decoder;
 
