@@ -10,6 +10,7 @@ use lrc_player::presentation::app::scan_status;
 use lrc_player::infrastructure::scan::{ScanCoordinator, ScanOptions};
 use lrc_player::infrastructure::scan::ScanHandle;
 use lrc_player::shared::ipc as ipc_mod;
+use std::path::PathBuf;
 use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -31,8 +32,8 @@ fn update_scan_status(
 
 mod logging;
 
-/// Log level: `RUST_LOG` (a plain level such as `debug`) wins, otherwise the configured one.
-fn init_logging() {
+/// Starts logging and returns its folder. Log level: `RUST_LOG` (a plain level such as `debug`) wins, otherwise the configured one.
+fn init_logging() -> Option<PathBuf> {
     let configured = Config::load().log_level.as_filter_str().to_string();
     let requested = std::env::var("RUST_LOG").ok().unwrap_or(configured);
     let level = match requested.trim().to_ascii_lowercase().as_str() {
@@ -43,7 +44,7 @@ fn init_logging() {
         "off" => LevelFilter::OFF,
         _ => LevelFilter::INFO,
     };
-    logging::init(level);
+    logging::init(level)
 }
 
 /// Takes the "one instance per data folder" lock, or exits when another instance owns it.
@@ -65,7 +66,7 @@ fn single_instance_lock() -> Option<lrc_player::shared::instance::InstanceLock> 
 }
 
 fn main() -> Result<()> {
-    init_logging();
+    let log_dir = init_logging();
     // Held until the process ends.
     let _instance = single_instance_lock();
 
@@ -220,10 +221,11 @@ fn main() -> Result<()> {
     if cfg!(windows) {
         options.glow_options.vsync = false;
     }
+    let log_files = log_dir.map(|dir| logging::files(&dir)).unwrap_or_default();
     if let Err(err) = eframe::run_native(
         "LRC Player",
         options,
-        Box::new(|cc| Ok(Box::new(lrc_player::presentation::app::GuiApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(lrc_player::presentation::app::GuiApp::new(cc).with_log_files(log_files)))),
     ) {
         tracing::error!("failed to start the GUI: {err}");
         eprintln!("failed to start the GUI: {err}");

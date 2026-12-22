@@ -10,6 +10,7 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use lrc_player::presentation::app::LogFiles;
 use tracing::level_filters::LevelFilter;
 
 /// Size at which the log file is rotated (kept: the current file and one older one).
@@ -23,6 +24,18 @@ pub const CRASH_FILE: &str = "crash.log";
 /// `data/logs` next to the executable.
 pub fn log_dir() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.parent()?.join("data").join("logs"))
+}
+
+/// The files logging writes in `dir`, for a diagnostic report.
+pub fn files(dir: &Path) -> LogFiles {
+    LogFiles { logs: vec![rotated(&dir.join(LOG_FILE)), dir.join(LOG_FILE)], crash: dir.join(CRASH_FILE) }
+}
+
+/// The name an oversized log gets.
+fn rotated(path: &Path) -> PathBuf {
+    let mut old = path.as_os_str().to_owned();
+    old.push(".1");
+    old.into()
 }
 
 /// An append-only log file that rotates itself.
@@ -48,8 +61,7 @@ impl RotatingFile {
     }
 
     fn rotate_files(path: &Path) -> io::Result<()> {
-        let mut old = path.as_os_str().to_owned();
-        old.push(".1");
+        let old = rotated(path);
         let _ = fs::remove_file(&old); // `rename` over an existing file fails on Windows
         fs::rename(path, old)
     }
@@ -212,6 +224,7 @@ mod tests {
         let total: u64 = [&path, &old].iter().map(|p| fs::metadata(p).unwrap().len()).sum();
         assert!(total < 100 + 2 * 120, "bounded: {total}");
         assert!(fs::read_to_string(&path).unwrap().contains("line number 0049"), "newest lines are in the current file");
+        assert_eq!(files(&dir).logs, [old, path], "both go into a diagnostic report, oldest first");
         let _ = fs::remove_dir_all(&dir);
     }
 

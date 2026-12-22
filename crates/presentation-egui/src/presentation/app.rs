@@ -29,6 +29,7 @@ mod audio_quality;
 mod auto_eq;
 mod artwork_loader;
 pub(crate) mod desktop_lyrics;
+pub mod diagnostics;
 mod dispatch;
 mod drop;
 mod eq_compare;
@@ -48,6 +49,7 @@ mod lyric_editor_dialogs;
 mod lyric_fetch;
 mod lyrics;
 mod media_controls;
+mod native_dialog;
 mod pages;
 mod play_history;
 mod playback;
@@ -61,6 +63,7 @@ mod sleep_timer;
 mod sound_tools;
 mod spectrum;
 mod state;
+mod system_info;
 mod track_info;
 mod frame_pacer;
 mod startup_cloak;
@@ -87,6 +90,7 @@ use lrc_player_domain::model::PlaybackState;
 
 pub use lrc_player_application::config::ArtistViewMode;
 pub use lrc_player_application::dto::RepeatMode;
+pub use diagnostics::LogFiles;
 pub use playback::PlaybackView;
 pub use state::{initial_window, AppOptions};
 
@@ -137,6 +141,8 @@ pub(crate) enum Modal {
     ClearLibrary,
     /// Forget the play counts / recently played list.
     ClearPlayHistory,
+    /// Save a diagnostic report (`app/diagnostics.rs`).
+    Report { include_private: bool },
     /// EQ presets (`app/eq_dialogs.rs`).
     Eq(eq_dialogs::EqModal),
     /// Lyric timing editor (`app/lyric_editor_dialogs.rs`).
@@ -295,6 +301,10 @@ pub struct GuiApp {
     pub(crate) eq_compare: Option<eq_compare::EqCompare>,
     /// Running "save as" dialog of the PEQ export (`app/peq_export.rs`).
     pub(crate) peq_export: Option<Receiver<peq_export::PeqExportResult>>,
+    /// Diagnostic report being saved (`app/diagnostics.rs`).
+    pub(crate) report_job: Option<Receiver<Option<diagnostics::SavedReport>>>,
+    /// Log files a diagnostic report quotes.
+    pub(crate) log_files: LogFiles,
     /// Last `ExclusiveUnavailable` reason while exclusive mode is requested (shown in
     /// Settings; one toast per distinct reason).
     pub(crate) exclusive_unavailable: Option<String>,
@@ -463,6 +473,7 @@ impl GuiApp {
             || self.auto_eq.picker.is_some()
             || self.auto_eq.job.is_some()
             || self.peq_export.is_some()
+            || self.report_job.is_some()
         {
             // Results also wake the UI; this is only a safety net.
             ctx.request_repaint_after(Duration::from_millis(500));
@@ -561,6 +572,7 @@ impl App for GuiApp {
         self.poll_folder_picker();
         self.poll_autoeq_picker();
         self.poll_peq_export();
+        self.poll_report();
         self.poll_auto_eq_curve_picker();
         self.poll_auto_eq();
         self.poll_lyric_alignment(ctx);

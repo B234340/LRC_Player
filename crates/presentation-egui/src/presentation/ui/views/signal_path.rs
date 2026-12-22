@@ -132,6 +132,11 @@ struct Stage {
     hint: Option<&'static str>,
 }
 
+/// The stages as (label, detail), for a report.
+pub fn signal_items(s: &SignalPath, tr: Tr) -> Vec<(String, String)> {
+    stages(s, tr).into_iter().map(|st| (st.label.to_owned(), st.detail)).collect()
+}
+
 fn stages(s: &SignalPath, tr: Tr) -> Vec<Stage> {
     let off = tr.t("signal.off").to_string();
     let mut v = Vec::new();

@@ -4,7 +4,7 @@ use eframe::egui::{self, vec2, Align, Layout, Sense, Ui, Vec2};
 use lrc_player_application::config::{Language, LogLevel, ResamplerSetting};
 use lrc_player_application::infrastructure::audio::engine::{Crossfeed, CrossfeedLevel, DitherMode, Normalization, NormalizationMode};
 
-use crate::presentation::app::GuiApp;
+use crate::presentation::app::{GuiApp, Modal};
 use crate::presentation::ui::{speed_label, SPEED_CHOICES};
 use crate::presentation::ui::{
     format::format_count,
@@ -314,6 +314,12 @@ pub(super) fn show(app: &mut GuiApp, ui: &mut Ui, tr: Tr) -> Vec<UiAction> {
         settings_section(ui, tr.t("settings.about"), None, |ui| {
             settings_row(ui, true, tr.t("app.name"), Some(tr.t("settings.about_hint")), |ui| {
                 ui.label(theme::muted(ui, format!("v{}", env!("CARGO_PKG_VERSION"))));
+            });
+            settings_row(ui, false, tr.t("report.title"), Some(tr.t("report.hint")), |ui| {
+                let idle = !app.report_running();
+                if ui.add_enabled_ui(idle, |ui| button(ui, ButtonKind::Secondary, Some(Icon::Save), tr.t("report.make"))).inner.clicked() {
+                    app.ui.modal = Some(Modal::Report { include_private: false });
+                }
             });
             if let Some(dir) = data_dir() {
                 settings_row(ui, false, tr.t("settings.data_dir"), Some(&dir.to_string_lossy()), |ui| {

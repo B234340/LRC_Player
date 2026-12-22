@@ -598,6 +598,7 @@ impl GuiApp {
                         _ => next = Some(Some(Modal::RenamePlaylist { id: pid, name })),
                     }
                 }
+                Modal::Report { include_private } => next = Some(self.report_modal_ui(ctx, include_private, tr)),
                 Modal::Eq(modal) => next = Some(self.eq_modal_ui(ctx, modal, tr, &mut actions).map(Modal::Eq)),
                 Modal::LyricEditor(modal) => self.lyric_editor_modal_ui(ctx, modal, tr),
                 Modal::ClearLibrary => {

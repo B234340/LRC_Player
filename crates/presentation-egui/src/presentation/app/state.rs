@@ -324,6 +324,8 @@ impl GuiApp {
             eq_presets: super::eq_presets::EqPresetState::load(opts.persist),
             eq_compare: None,
             peq_export: None,
+            report_job: None,
+            log_files: Default::default(),
             exclusive_unavailable: None,
             config_save_due: None,
 
