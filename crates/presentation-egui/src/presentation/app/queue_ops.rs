@@ -4,11 +4,12 @@
 //! (move, insert) happens in that order.
 //!
 //! Every edit keeps `current_queue_index` pointing at the playing entry and tells the
-//! engine the (possibly changed) gapless successor.
+//! engine the (possibly changed) gapless successor. Those that lose something offer to undo it
+//! (`app/undo.rs`).
 
 use lrc_player_domain::model::PlaybackState;
 
-use crate::presentation::app::GuiApp;
+use crate::presentation::app::{undo::QueueEdit, GuiApp};
 use crate::presentation::ui::{widgets::ToastKind, Page, UiAction};
 
 /// Index of `current` after moving `from` to insertion index `to` (`apply_reorder` semantics).
@@ -35,13 +36,15 @@ impl GuiApp {
         self.save_state();
     }
 
-    /// Replaces the queue with `paths` and plays `start`.
-    pub(crate) fn play_tracks(&mut self, paths: Vec<String>, start: usize) {
+    /// Replaces the queue with `paths` and plays `start`. Says so and offers to undo it when
+    /// another queue is lost (returns whether it did).
+    pub(crate) fn play_tracks(&mut self, paths: Vec<String>, start: usize) -> bool {
         let paths: Vec<String> = paths.into_iter().filter(|p| !p.trim().is_empty()).collect();
         if paths.is_empty() {
-            return;
+            return false;
         }
         let start = start.min(paths.len() - 1);
+        let before = (!self.queue.is_empty() && self.queue != paths).then(|| self.queue_snapshot());
         self.queue = paths;
         self.queue_changed();
         self.current_queue_index = None;
@@ -52,6 +55,10 @@ impl GuiApp {
         }
         self.start_queue_index(start, true);
         self.update_gapless_next();
+        let Some(before) = before else { return false };
+        let text = self.tr().f("toast.queue_replaced", &[&self.queue.len()]);
+        self.offer_queue_undo(text, QueueEdit::Replaced, before);
+        true
     }
 
     /// Inserts `paths` right after the current track (or at the front when idle).
@@ -146,7 +153,8 @@ impl GuiApp {
             return;
         }
         let was_current = self.current_queue_index == Some(index);
-        self.build_play_order();
+        let before = self.queue_snapshot();
+        let title = self.library.display_row(&self.queue[index]).title;
         // The row that moves up; at the end the one before.
         let order = self.navigator.order();
         let row = order.iter().position(|&i| i == index);
@@ -182,14 +190,22 @@ impl GuiApp {
             }
         }
         self.on_queue_changed();
+        let text = self.tr().f("toast.queue_removed", &[&title]);
+        self.offer_queue_undo(text, QueueEdit::Removed { index }, before);
     }
 
     /// Empties the queue; the current track keeps playing (it is just no longer queued).
     pub(crate) fn queue_clear(&mut self) {
+        if self.queue.is_empty() {
+            return;
+        }
+        let before = self.queue_snapshot();
+        let text = self.tr().f("toast.queue_cleared", &[&self.queue.len()]);
         self.queue.clear();
         self.current_queue_index = None;
         self.navigator.invalidate();
         self.on_queue_changed();
+        self.offer_queue_undo(text, QueueEdit::Cleared, before);
     }
 }
 

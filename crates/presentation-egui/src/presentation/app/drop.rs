@@ -97,8 +97,9 @@ impl GuiApp {
         self.library.ensure_probed(files.iter());
         if play_now {
             let n = files.len();
-            self.play_tracks(files, 0);
-            self.toast_success(tr.f("toast.drop_playing", &[&n]));
+            if !self.play_tracks(files, 0) {
+                self.toast_success(tr.f("toast.drop_playing", &[&n]));
+            }
         } else {
             self.enqueue_with_toast(files);
         }

@@ -410,6 +410,9 @@ pub enum UiAction {
     /// Toggle the signal-path popover (transport quality indicator).
     ToggleSignalPath,
 
+    /// Take back the edit a toast offers to undo (`app/undo.rs`).
+    Undo(u64),
+
     // ----- folders / scan -----
     AddFolder,
     /// Remove a folder from the music (`lyrics: false`) or the lyrics list.

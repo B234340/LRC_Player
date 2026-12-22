@@ -278,13 +278,7 @@ impl GuiApp {
 
             // ----- library / tracks -----
             UiAction::PlayTracks { paths, start } => {
-                let paths = path_strings(paths);
-                let replaced = !self.queue.is_empty() && self.queue != paths;
-                let count = paths.len();
-                self.play_tracks(paths, start);
-                if replaced && count > 0 {
-                    self.toast_with_action(ToastKind::Info, tr.f("toast.queue_replaced", &[&count]), tr.t("toast.show_queue"), UiAction::Navigate(Page::Queue));
-                }
+                self.play_tracks(path_strings(paths), start);
             }
             UiAction::PlayAlbum(key) => {
                 let paths = self.library.paths_of(self.library.album_rows(&key));
@@ -467,6 +461,8 @@ impl GuiApp {
                     self.ui.eq_open = false;
                 }
             }
+
+            UiAction::Undo(id) => self.undo(id),
 
             // ----- folders / scan -----
             UiAction::AddFolder => self.pick_folder(ctx, false),

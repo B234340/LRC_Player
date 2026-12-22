@@ -66,6 +66,7 @@ mod spectrum;
 mod state;
 mod system_info;
 mod track_info;
+mod undo;
 mod frame_pacer;
 mod startup_cloak;
 mod window_scale;
@@ -406,6 +407,8 @@ pub struct GuiApp {
     /// Bumped by every playlist edit ([`GuiApp::save_playlists`]).
     pub(crate) playlists_revision: u64,
     pub(crate) queue_rows: shell::QueueRowsCache,
+    /// Edits a toast offers to undo (`app/undo.rs`).
+    pub(crate) undo: undo::UndoState,
 
     // ---- Data layer ----
     /// One long-lived SQLite connection for UI reads/writes.

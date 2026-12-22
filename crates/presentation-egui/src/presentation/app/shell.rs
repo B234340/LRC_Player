@@ -268,6 +268,7 @@ impl GuiApp {
             actions.extend(self.signal_popover(&ctx, tr));
         }
         actions.extend(self.dialogs_ui(&ctx, tr));
+        self.withdraw_undo();
         actions.extend(self.ui.toasts.show(&ctx, shell::transport::HEIGHT + 8.0, &tr));
         if let Some(a) = shell::file_drop(&ctx, &tr) {
             actions.push(a);

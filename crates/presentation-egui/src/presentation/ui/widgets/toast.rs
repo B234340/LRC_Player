@@ -54,6 +54,12 @@ pub struct Toast {
     pub action: Option<(String, UiAction)>,
 }
 
+impl Toast {
+    fn offers(&self, action: &UiAction) -> bool {
+        self.action.as_ref().is_some_and(|(_, a)| a == action)
+    }
+}
+
 /// Toast queue. Push from anywhere; call [`Toasts::show`] once per frame.
 #[derive(Clone, Debug)]
 pub struct Toasts {
@@ -115,6 +121,23 @@ impl Toasts {
 
     pub fn dismiss(&mut self, id: u64) {
         self.items.retain(|t| t.id != id);
+    }
+
+    /// Whether a toast with this action is shown or waiting.
+    pub fn offers(&self, action: &UiAction) -> bool {
+        self.items.iter().any(|t| t.offers(action))
+    }
+
+    /// Takes the button with this action away; the message stays.
+    pub fn withdraw_action(&mut self, action: &UiAction) {
+        for toast in self.items.iter_mut().filter(|t| t.offers(action)) {
+            toast.action = None;
+        }
+    }
+
+    /// Closes the toast with this action.
+    pub fn dismiss_action(&mut self, action: &UiAction) {
+        self.items.retain(|t| !t.offers(action));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -249,5 +272,12 @@ mod tests {
         assert_eq!(t.items[0].kind, ToastKind::Error);
         t.push_with_action(ToastKind::Success, "c", 3.0, "Show", UiAction::QueueClear);
         assert_eq!(t.items[1].action.as_ref().map(|a| a.0.as_str()), Some("Show"));
+        assert!(t.offers(&UiAction::QueueClear) && !t.offers(&UiAction::PlayPause));
+        t.withdraw_action(&UiAction::QueueClear);
+        assert!(!t.offers(&UiAction::QueueClear));
+        assert_eq!(t.len(), 2, "the message stays");
+        t.push_with_action(ToastKind::Info, "d", 3.0, "Show", UiAction::QueueClear);
+        t.dismiss_action(&UiAction::QueueClear);
+        assert_eq!(t.len(), 2);
     }
 }

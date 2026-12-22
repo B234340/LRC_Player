@@ -2,6 +2,7 @@
 
 mod queue_order;
 mod shell_input;
+mod undo;
 
 use crate::presentation::app::playback::{eq_from_dto, eq_to_dto, map_engine_state};
 use lrc_player_application::dto::EqDto;

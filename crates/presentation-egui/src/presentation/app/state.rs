@@ -378,6 +378,7 @@ impl GuiApp {
             playlists,
             queue,
             queue_rows: Default::default(),
+            undo: Default::default(),
             queue_revision: 1,
             ui_ran_since_logic: false,
             playlists_revision: 1,
