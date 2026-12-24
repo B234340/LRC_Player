@@ -13,6 +13,7 @@ members = [
     "crates/presentation-egui",
     "apps/gui",
     "apps/saver",
+    "apps/saver-macos",
     "apps/cli",
 ]
 

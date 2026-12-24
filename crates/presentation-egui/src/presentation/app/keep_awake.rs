@@ -2,7 +2,8 @@
 //!
 //! - Windows: `SetThreadExecutionState`, bound to the calling (UI) thread; it ends with the
 //!   process.
-//! - macOS: `caffeinate -d`, told to end with this process (`-w`) even after a crash.
+//! - macOS: an IOKit power assertion, which the system drops when the process ends. (Not
+//!   `caffeinate`: the screen saver runs in a sandbox.)
 //! - Linux: `org.freedesktop.ScreenSaver.Inhibit` on the session bus. The desktop drops it when
 //!   the connection closes, so it cannot outlive the process either.
 
@@ -70,28 +71,39 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use std::process::{Child, Command, Stdio};
+    use objc2_core_foundation::CFString;
 
-    pub(super) struct Guard(Child);
+    #[link(name = "IOKit", kind = "framework")]
+    extern "C" {
+        fn IOPMAssertionCreateWithName(kind: &CFString, level: u32, name: &CFString, id: *mut u32) -> i32;
+        fn IOPMAssertionRelease(id: u32) -> i32;
+    }
+
+    /// `kIOPMAssertionLevelOn`
+    const LEVEL_ON: u32 = 255;
+
+    pub(super) struct Guard(u32);
 
     impl Guard {
         pub(super) fn new() -> Option<Self> {
-            Command::new("/usr/bin/caffeinate")
-                .args(["-d", "-w", &std::process::id().to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map(Self)
-                .map_err(|err| tracing::warn!("cannot keep the display on: {err}"))
-                .ok()
+            // (`kIOPMAssertPreventUserIdleDisplaySleep`)
+            let kind = CFString::from_static_str("PreventUserIdleDisplaySleep");
+            let name = CFString::from_static_str("LRC Player: always-on display");
+            let mut id = 0;
+            // SAFETY: both strings live during the call, `id` is written on success.
+            let result = unsafe { IOPMAssertionCreateWithName(&kind, LEVEL_ON, &name, &mut id) };
+            if result != 0 {
+                tracing::warn!("cannot keep the display on: {result:#x}");
+                return None;
+            }
+            Some(Self(id))
         }
     }
 
     impl Drop for Guard {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            // SAFETY: an assertion of ours, released once.
+            unsafe { IOPMAssertionRelease(self.0) };
         }
     }
 }

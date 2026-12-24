@@ -554,7 +554,7 @@ fn ambient_rows(app: &mut GuiApp, ui: &mut Ui, tr: Tr, actions: &mut Vec<UiActio
     ui.add_space(2.0);
     ui.add(egui::Label::new(theme::caption(ui, tr.t("settings.ambient_hint"))).wrap());
     ui.add_space(4.0);
-    settings_row(ui, true, tr.t("settings.ambient_start_title"), Some(tr.t("settings.ambient_start_hint")), |ui| {
+    settings_row(ui, true, tr.t("settings.ambient_start_title"), Some(&crate::presentation::ui::shortcuts::platform_keys(tr.t("settings.ambient_start_hint"))), |ui| {
         if button(ui, ButtonKind::Secondary, Some(Icon::OpenWindow), tr.t("settings.ambient_start")).clicked() {
             actions.push(UiAction::ToggleAmbient);
         }
@@ -592,10 +592,15 @@ fn ambient_rows(app: &mut GuiApp, ui: &mut Ui, tr: Tr, actions: &mut Vec<UiActio
     });
     let mut set_up = false;
     if app.saver_feed.saver.is_some() {
-        settings_row(ui, false, tr.t("settings.saver"), Some(tr.t("settings.saver_hint")), |ui| {
-            set_up = button(ui, ButtonKind::Secondary, Some(Icon::OpenWindow), tr.t("settings.saver_open")).clicked();
+        let (hint, open, keep_on) = if cfg!(target_os = "macos") {
+            ("settings.saver_hint_mac", "settings.saver_open_mac", "settings.saver_keep_on_hint_mac")
+        } else {
+            ("settings.saver_hint", "settings.saver_open", "settings.saver_keep_on_hint")
+        };
+        settings_row(ui, false, tr.t("settings.saver"), Some(tr.t(hint)), |ui| {
+            set_up = button(ui, ButtonKind::Secondary, Some(Icon::OpenWindow), tr.t(open)).clicked();
         });
-        settings_row(ui, false, tr.t("settings.saver_keep_on"), Some(tr.t("settings.saver_keep_on_hint")), |ui| {
+        settings_row(ui, false, tr.t("settings.saver_keep_on"), Some(tr.t(keep_on)), |ui| {
             save |= toggle_switch(ui, &mut a.saver_keeps_display_on).changed();
         });
         settings_row(ui, false, tr.t("settings.saver_black"), Some(tr.t("settings.saver_black_hint")), |ui| {

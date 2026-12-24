@@ -60,7 +60,26 @@ cargo build --release -p lrc_player_gui -p lrc_player_saver --target x86_64-pc-w
 - 本体のアプリは、`LRCPlayer.scr` が隣にあるときだけ、再生中の曲と位置を `data/now_playing.json` に、
   歌詞を `data/now_playing_lyrics.json` に書きます（`app/saver_feed.rs`）。終了時に消します。
 - Linux で見た目を確かめるには `cargo run -p lrc_player_saver -- /s`。
-- macOS 用（`.saver`）はありません。別の形式のプログラムで、Mac でのビルドが必要です。
+
+### スクリーンセーバー（macOS）
+
+`apps/saver-macos` が `LRCPlayer.saver` の中身（`cdylib`）です。バンドルはポータブル版のスクリプトが組み立て、
+アドホック署名をします（Mac が必要）。
+
+- macOS は `.saver` を、サンドボックス内のシステムのプロセス（`legacyScreenSaver`）に読み込みます。
+  `view.rs` がその入口の `ScreenSaverView`、`layer.rs` が egui を OpenGL で描く `CAOpenGLLayer` です。
+  表示は Windows と同じ `presentation/saver.rs` で、戻る操作の検知とパスワードの確認は macOS が行います。
+- 本体の「追加して設定を開く」が、隣の `LRCPlayer.saver` を `~/Library/Screen Savers` にコピーします
+  （`app/saver_install.rs`）。起動時に中身が違えば置き換えます。
+- 本体の `data` フォルダーの場所はスクリーンセーバーからは分からず、読めないこともあるので、必要なものだけを
+  `~/Library/Application Support/LRC Player/Screen Saver` に書きます（`app/saver_feed.rs`）：
+  `now_playing.json`、`now_playing_lyrics.json`、表示の設定だけの `config.json`、ジャケットのコピー。
+- macOS 14 以降は、終了後も `stopAnimation` を呼ばずにプロセスとビューを残すことがあります。
+  `com.apple.screensaver.willstop` の通知でも描画を止めます。
+- システム設定を開いている間も、`WallpaperAgent` が全画面の大きさでスクリーンセーバーを動かします（`isPreview` も偽）。
+  そこで「画面を消さない」を要求すると、macOS は本物のスクリーンセーバーを始めません。`running.rs` が見分けます。
+- 新しいバンドルを試すときは `killall legacyScreenSaver` で古いものを終わらせます。
+- 一覧に出る画像は `assets/saver/` にあります。
 
 ## テスト
 
@@ -100,7 +119,7 @@ python3 tools/package/package_portable.py --platform macos   # macOS（Apple Sil
 
 - `dist` プロファイル（release ＋ シンボル削除 ＋ thin LTO）でビルドし、
   1 つのフォルダー `LRC_Player-<バージョン>-<プラットフォーム>-portable/` を zip にします。
-- 中身：`LRCPlayer.exe`（macOS は `LRCPlayer`）、`LRCPlayer.scr`（Windows のみ）、`README.txt`（利用者向けの説明）、`tools/lrc_align/`。
+- 中身：`LRCPlayer.exe`（macOS は `LRCPlayer`）、`LRCPlayer.scr`（macOS は `LRCPlayer.saver`）、`README.txt`（利用者向けの説明）、`tools/lrc_align/`。
   macOS 版の zip は実行権限を保ったまま格納します。
 - `README.txt` の文面はスクリプト内にあります（インターネット接続の説明は両方で共通）。
 - ビルド済みのものをまとめ直すだけなら `--no-build`。
@@ -124,6 +143,8 @@ Cargo workspace で、層ごとにクレートを分けています（[ADR 0001]
 ```text
 apps/
 ├── gui/                  # GUI の実行ファイル（lrc_player_gui）。起動処理とウィンドウ設定
+├── saver/                # Windows のスクリーンセーバー（lrc_player_saver）
+├── saver-macos/          # macOS のスクリーンセーバー（LRCPlayer.saver の中身）
 └── cli/                  # CLI の実行ファイル（lrc_player_cli）
 crates/
 ├── domain/               # ドメインモデル（I/O なし）

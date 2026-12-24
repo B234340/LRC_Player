@@ -7,9 +7,10 @@
 
 Output: dist/LRC_Player-<version>-<platform>-portable.zip containing a single top-level folder
 LRC_Player-<version>-<platform>-portable/ with the player (LRCPlayer.exe / LRCPlayer), a
-README.txt for users and the lrc-align tool; on Windows also the screen saver LRCPlayer.scr. Settings, library data and logs go to the `data`
-folder next to the executable (created on first start), so the folder can live anywhere (USB
-stick, Desktop) and is removed by deleting it.
+README.txt for users, the lrc-align tool and the screen saver (LRCPlayer.scr / the bundle
+LRCPlayer.saver). Settings, library data and logs go to the `data` folder next to the executable
+(created on first start), so the folder can live anywhere (USB stick, Desktop) and is removed by
+deleting it (on macOS a screen saver that was set up is apart from it, see README.txt).
 
 Platforms:
   win64        x86_64-pc-windows-gnu (cross build with MinGW-w64 from any host)
@@ -19,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import plistlib
 import re
 import shutil
 import stat
@@ -108,12 +110,22 @@ README_MAC = """LRC Player {version}（macOS Apple Silicon ポータブル版）
   設定 →「音質」で、出力デバイスのサンプルレートを曲に合わせる（リサンプリングなし）、
   デバイスのビット深度を上げる、のオプションを選べます（どちらも既定はオフ、終了時に元へ戻します）。
 
+■ 全画面の常時表示とスクリーンセーバー
+  control + command + F（または 設定 → 外観 → 常時表示）で、時計・歌詞・再生中の曲を全画面に表示します。
+  スクリーンセーバーにするには、設定 → 外観 →「スクリーンセーバーとして使う」の「追加して設定を開く」を押し、
+  開いたシステム設定で「スクリーンセーバ…」を押し、一覧の下のほうにある LRC Player を選びます
+  （見当たらないときは「すべて表示」を押すか、システム設定を終了して開き直してください）。
+  LRCPlayer.saver は LRCPlayer と同じフォルダーに置いたままにしてください。
+
 ■ アップデート
-  新しい版の LRCPlayer（と tools フォルダー）で上書きしてください。
-  data フォルダーはそのまま使えます。
+  新しい版の LRCPlayer と LRCPlayer.saver（と tools フォルダー）で置き換えてください。
+  data フォルダーはそのまま使えます。追加済みのスクリーンセーバーは、LRCPlayer の次の起動時に新しくなります。
 
 ■ アンインストール
-  フォルダーごと削除してください。
+  フォルダーごと削除してください。スクリーンセーバーを追加した場合は、システム設定で別のものを選んでから、
+  ホームフォルダーの次の 2 つも削除してください。
+  ・ライブラリ/Screen Savers/LRCPlayer.saver
+  ・ライブラリ/Application Support/LRC Player（スクリーンセーバー用の設定と再生中の曲の情報）
 
 ■ 文字タイミングの自動生成（任意）
   tools/lrc_align は、曲の音声から文字ごとのタイミングを作る Python ツールです。
@@ -139,7 +151,8 @@ class Platform:
 PLATFORMS = {
     "win64": Platform("win64", "x86_64-pc-windows-gnu", "lrc_player_gui.exe", "LRCPlayer.exe", README_WIN, True,
                       (("lrc_player_saver", "lrc_player_saver.exe", "LRCPlayer.scr"),)),
-    "macos-arm64": Platform("macos-arm64", "aarch64-apple-darwin", "lrc_player_gui", "LRCPlayer", README_MAC, False),
+    "macos-arm64": Platform("macos-arm64", "aarch64-apple-darwin", "lrc_player_gui", "LRCPlayer", README_MAC, False,
+                            (("lrc_player_saver_macos", "liblrc_player_saver_macos.dylib", "LRCPlayer.saver"),)),
 }
 ALIASES = {"windows": "win64", "macos": "macos-arm64", "mac": "macos-arm64"}
 
@@ -158,6 +171,36 @@ def build(platform: Platform) -> None:
         cmd += ["-p", package]
     print("+", " ".join(cmd), flush=True)
     subprocess.run(cmd, cwd=ROOT, check=True)
+
+
+def bundle_saver(program: Path, bundle: Path, ver: str) -> None:
+    """The macOS screen saver: a bundle around the library cargo built (Mac only: codesign)."""
+    contents = bundle / "Contents"
+    (contents / "MacOS").mkdir(parents=True)
+    shutil.copy2(program, contents / "MacOS/LRCPlayerSaver")
+    (contents / "MacOS/LRCPlayerSaver").chmod(0o755)
+    # (cargo's is the path of the build folder)
+    subprocess.run(["install_name_tool", "-id", "@rpath/LRCPlayerSaver", str(contents / "MacOS/LRCPlayerSaver")], check=True)
+    # (picture in the list of System Settings: thumbnail.png, thumbnail@2x.png)
+    shutil.copytree(ROOT / "assets/saver", contents / "Resources", ignore=shutil.ignore_patterns(".DS_Store"))
+    info = {
+        "CFBundleDevelopmentRegion": "ja",
+        "CFBundleExecutable": "LRCPlayerSaver",
+        "CFBundleIdentifier": "org.lrcplayer.saver",
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": "LRC Player",
+        "CFBundleDisplayName": "LRC Player",
+        "CFBundlePackageType": "BNDL",
+        "CFBundleShortVersionString": ver,
+        "CFBundleVersion": ver,
+        "CFBundleSupportedPlatforms": ["MacOSX"],
+        "LSMinimumSystemVersion": "11.0",
+        # The class in apps/saver-macos/src/view.rs.
+        "NSPrincipalClass": "LRCPlayerSaverView",
+    }
+    with open(contents / "Info.plist", "wb") as f:
+        plistlib.dump(info, f)
+    subprocess.run(["codesign", "--force", "--sign", "-", str(bundle)], check=True)
 
 
 def copy_tool(dst: Path) -> None:
@@ -215,6 +258,9 @@ def main() -> None:
         shutil.rmtree(stage)
     stage.mkdir(parents=True)
     for exe, dst in programs:
+        if dst.endswith(".saver"):
+            bundle_saver(exe, stage / dst, ver)
+            continue
         shutil.copy2(exe, stage / dst)
         (stage / dst).chmod(0o755)
     write_readme(stage / "README.txt", platform, ver)

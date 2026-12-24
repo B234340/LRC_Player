@@ -61,6 +61,8 @@ mod playlist_files;
 mod playlists;
 mod queue_ops;
 mod saver_feed;
+#[cfg(target_os = "macos")]
+mod saver_install;
 mod scan;
 pub mod scan_status;
 mod seek;

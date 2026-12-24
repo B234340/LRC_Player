@@ -63,7 +63,7 @@ fn ambient_display() {
         with_app(&mut h, |a| {
             a.ui.right_panel = None;
             a.navigate(Page::Settings);
-            // (the rows for the screen saver, which exist on Windows only)
+            // (the rows for the screen saver, which exist only where there is one)
             a.saver_feed.saver = Some("LRCPlayer.scr".into());
         });
         for (w, ht) in [(1280.0, 1800.0), (741.0, 1800.0)] {

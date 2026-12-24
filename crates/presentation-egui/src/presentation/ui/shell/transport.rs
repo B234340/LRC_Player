@@ -498,7 +498,7 @@ fn desktop_lyrics_button(ui: &mut Ui, props: &TransportProps<'_>, pal: &theme::P
             ui.close();
         }
         ui.separator();
-        if ui.button(tr.t("ambient.start_menu")).clicked() {
+        if ui.button(crate::presentation::ui::shortcuts::platform_keys(tr.t("ambient.start_menu"))).clicked() {
             actions.push(UiAction::ToggleAmbient);
             ui.close();
         }

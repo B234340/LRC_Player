@@ -175,3 +175,16 @@ fn reads_the_settings_without_touching_them() {
     assert!(SaverApp::with_context(&egui::Context::default(), dir.path().to_owned()).config.ambient.show_clock);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ half");
 }
+
+/// macOS starts no screen saver while something keeps the display on.
+#[test]
+fn a_picture_in_the_settings_does_not_keep_the_display_on() {
+    let mut s = S::new();
+    s.app.config.ambient.saver_keeps_display_on = true;
+    s.app.set_running(false);
+    assert!(s.frame(None, vec![]) && !s.app.awake.is_on());
+    s.app.set_running(true);
+    assert!(s.frame(None, vec![]) && s.app.awake.is_on());
+    s.app.set_running(false);
+    assert!(!s.app.awake.is_on(), "at once, without another frame");
+}

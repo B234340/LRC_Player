@@ -44,13 +44,14 @@ pub const LYRIC_EDITOR_SHORTCUTS: &[(&str, &str)] = &[
 ];
 
 /// A key combination as shown to the user: Ctrl / Alt are the ⌘ / ⌥ keys on macOS (the
-/// shortcuts are registered with `Modifiers::COMMAND`).
+/// shortcuts are registered with `Modifiers::COMMAND`), and full screen has the usual keys there
+/// (macOS itself takes F11; the fonts have no sign for Control).
 pub fn platform_keys(keys: &str) -> String {
     platform_keys_for(keys, cfg!(target_os = "macos"))
 }
 
 fn platform_keys_for(keys: &str, mac: bool) -> String {
-    if mac { keys.replace("Ctrl", "⌘").replace("Alt", "⌥") } else { keys.to_string() }
+    if mac { keys.replace("Ctrl", "⌘").replace("Alt", "⌥").replace("F11", "control + ⌘ + F") } else { keys.to_string() }
 }
 
 /// Consume global shortcuts for this frame and return the resulting actions.
@@ -70,6 +71,10 @@ pub fn global_shortcuts(ctx: &Context) -> Vec<UiAction> {
     let widget_focused = ctx.memory(|m| m.focused().is_some());
     let cmd = |k| KeyboardShortcut::new(Modifiers::COMMAND, k);
     ctx.input_mut(|i| {
+        // Full screen on macOS; before ⌘F, which matches with Control too.
+        if i.consume_key(Modifiers { ctrl: true, mac_cmd: true, command: true, ..Modifiers::NONE }, Key::F) {
+            out.push(UiAction::ToggleAmbient);
+        }
         if i.consume_shortcut(&cmd(Key::F)) {
             out.push(UiAction::FocusSearch);
         }
@@ -175,6 +180,24 @@ mod tests {
         assert_eq!(platform_keys_for("Ctrl + Alt + L", true), "⌘ + ⌥ + L");
         assert_eq!(platform_keys_for("Enter / Delete / Ctrl + A", true), "Enter / Delete / ⌘ + A");
         assert_eq!(platform_keys_for("Ctrl + Alt + L", false), "Ctrl + Alt + L");
+        assert_eq!(platform_keys_for("F11", true), "control + ⌘ + F");
+        assert_eq!(platform_keys_for("F11", false), "F11");
+    }
+
+    #[test]
+    fn control_command_f_is_full_screen_and_not_search() {
+        let got = |modifiers| {
+            let ctx = Context::default();
+            let mut got = Vec::new();
+            let input = RawInput { events: vec![press(Key::F, modifiers)], ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| got = global_shortcuts(ui.ctx()));
+            got
+        };
+        let mac_command = Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE };
+        assert_eq!(got(Modifiers { ctrl: true, ..mac_command }), [UiAction::ToggleAmbient]);
+        assert_eq!(got(mac_command), [UiAction::FocusSearch]);
+        // Ctrl + F elsewhere.
+        assert_eq!(got(Modifiers { ctrl: true, command: true, ..Modifiers::NONE }), [UiAction::FocusSearch]);
     }
     use eframe::egui::RawInput;
 

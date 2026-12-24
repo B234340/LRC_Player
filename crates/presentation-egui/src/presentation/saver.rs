@@ -26,6 +26,32 @@ use crate::presentation::ui::{
     Accent, Lang, ThemeMode, Tr,
 };
 
+/// Where the player leaves its files for the screen saver on macOS. Not its data folder: the
+/// screen saver runs in a process of the system, which does not know where the player is and may
+/// not read every folder (Documents, other volumes, …).
+#[cfg(target_os = "macos")]
+pub fn mac_feed_dir() -> Option<PathBuf> {
+    Some(mac_home()?.join("Library/Application Support/LRC Player/Screen Saver"))
+}
+
+/// The user's home folder. `$HOME` is another one in the sandbox of the screen saver.
+#[cfg(target_os = "macos")]
+pub(crate) fn mac_home() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buf = vec![0; 16 * 1024];
+    let mut found = std::ptr::null_mut();
+    // SAFETY: the buffers live during the call and `buf.len()` is the size of `buf`; `found` is
+    // null unless `entry` was filled, whose strings lie in `buf`.
+    unsafe {
+        if libc::getpwuid_r(libc::getuid(), entry.as_mut_ptr(), buf.as_mut_ptr(), buf.len(), &mut found) != 0 || found.is_null() {
+            return None;
+        }
+        let dir = std::ffi::CStr::from_ptr((*found).pw_dir);
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())))
+    }
+}
+
 /// How the system starts a screen saver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaverMode {
@@ -73,6 +99,8 @@ pub struct SaverApp {
     fonts_rx: Option<Receiver<egui::FontDefinitions>>,
     view: AmbientViewState,
     awake: KeepAwake,
+    /// See [`Self::set_running`].
+    running: bool,
     started: Instant,
     /// Last seen playing (or started).
     last_playing: Instant,
@@ -86,10 +114,16 @@ impl SaverApp {
     /// `data`: the player's data folder.
     pub fn new(cc: &eframe::CreationContext<'_>, data: PathBuf) -> Self {
         startup_cloak::cloak(cc);
-        let mut app = Self::with_context(&cc.egui_ctx, data);
-        app.awake = KeepAwake::new(true);
+        Self::for_context(&cc.egui_ctx, data, true)
+    }
+
+    /// Without a window of eframe (macOS, `apps/saver-macos`). `system`: may keep the display on
+    /// (not in the small preview).
+    pub fn for_context(ctx: &egui::Context, data: PathBuf, system: bool) -> Self {
+        let mut app = Self::with_context(ctx, data);
+        app.awake = KeepAwake::new(system);
         let (tx, rx) = channel();
-        let ctx = cc.egui_ctx.clone();
+        let ctx = ctx.clone();
         let _ = std::thread::Builder::new().name("font-loader".into()).spawn(move || {
             let _ = tx.send(fonts::build_for_app().0);
             ctx.request_repaint();
@@ -115,11 +149,22 @@ impl SaverApp {
             fonts_rx: None,
             view: AmbientViewState::default(),
             awake: KeepAwake::new(false),
+            running: true,
             started: Instant::now(),
             last_playing: Instant::now(),
             pointer: None,
             had_focus: false,
             area: None,
+        }
+    }
+
+    /// Whether this is the screen saver at work and not only its picture in the system's settings
+    /// (macOS, where both look the same). Only then the display may be kept on: while something
+    /// does that, macOS starts no screen saver.
+    pub fn set_running(&mut self, on: bool) {
+        self.running = on;
+        if !on {
+            self.awake.set(false);
         }
     }
 
@@ -203,7 +248,7 @@ impl SaverApp {
         // Black, and the display may turn off. It goes on running: ending would show the desktop.
         let after = Duration::from_secs(u64::from(settings.saver_black_after_min) * 60);
         let black = !after.is_zero() && self.last_playing.elapsed() >= after;
-        self.awake.set(settings.saver_keeps_display_on && !black);
+        self.awake.set(self.running && settings.saver_keeps_display_on && !black);
         let blank = NowPlaying::default();
         let now = self.now.as_ref().unwrap_or(&blank);
         let has_track = self.now.is_some();
