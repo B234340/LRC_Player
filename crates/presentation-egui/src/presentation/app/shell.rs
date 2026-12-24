@@ -355,9 +355,9 @@ impl GuiApp {
         match self.repeat() {
             DtoRepeat::Off => None,
             DtoRepeat::One => Some(tr.t("queue.repeats_track").to_owned()),
+            DtoRepeat::All if self.shuffle() && self.queue.len() > 1 => Some(tr.t("queue.repeats_shuffled").to_owned()),
             DtoRepeat::All => {
-                let first = self.navigator.order().first().copied().unwrap_or(0);
-                self.queue_rows.rows.get(first).map(|r| tr.f("queue.repeats_all", &[&r.title]))
+                self.queue_rows.rows.first().map(|r| tr.f("queue.repeats_all", &[&r.title]))
             }
         }
     }

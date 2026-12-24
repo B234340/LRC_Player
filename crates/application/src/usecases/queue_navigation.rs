@@ -15,8 +15,12 @@
 //!   dragging a row there changes only the order ([`QueueNavigator::move_in_order`]).
 //! * `RepeatMode::One` only affects automatic advance (track end); Next/Previous still move
 //!   (wrapping like `RepeatMode::All`).
-//! * At the end of a shuffled cycle with `RepeatMode::All` the same order is replayed, which
-//!   keeps the gapless preload (computed before the boundary) and the real advance identical.
+//! * At the end of a shuffled cycle the queue is shuffled again when it repeats. The new order is
+//!   drawn once, when the track after the last one is first asked for, and becomes the play
+//!   order when that track starts ([`QueueNavigator::advanced`]): the gapless preload (computed
+//!   before the boundary) and the real advance are identical. The cycle before is kept, so
+//!   "Previous" goes back across the boundary ([`QueueNavigator::went_back`]). An edit of the
+//!   queue drops both neighbours; the next cycle is then drawn anew.
 
 use crate::dto::RepeatMode;
 use rand::rngs::StdRng;
@@ -42,6 +46,10 @@ pub struct QueueNavigator {
     repeat: RepeatMode,
     /// Shuffled play order (queue indices); empty when not shuffling.
     order: Vec<usize>,
+    /// Order of the cycle after this one; empty until it is needed.
+    next_order: Vec<usize>,
+    /// Order of the cycle before this one; empty when there was none.
+    earlier_order: Vec<usize>,
     rng: StdRng,
 }
 
@@ -57,6 +65,8 @@ impl QueueNavigator {
             shuffle,
             repeat,
             order: Vec::new(),
+            next_order: Vec::new(),
+            earlier_order: Vec::new(),
             rng: StdRng::from_entropy(),
         }
     }
@@ -67,6 +77,8 @@ impl QueueNavigator {
             shuffle,
             repeat,
             order: Vec::new(),
+            next_order: Vec::new(),
+            earlier_order: Vec::new(),
             rng: StdRng::seed_from_u64(seed),
         }
     }
@@ -90,13 +102,20 @@ impl QueueNavigator {
             self.regenerate(current, len);
         } else if !on {
             self.shuffle = false;
-            self.order.clear();
+            self.invalidate();
         }
     }
 
     /// Call after the queue was edited (insert / remove / reorder / replace).
     pub fn invalidate(&mut self) {
         self.order.clear();
+        self.forget_neighbours();
+    }
+
+    /// The cycles before and after this one do not fit an edited queue.
+    fn forget_neighbours(&mut self) {
+        self.next_order.clear();
+        self.earlier_order.clear();
     }
 
     /// `count` entries were inserted at queue index `at` (`current` is the playing entry's index
@@ -127,6 +146,7 @@ impl QueueNavigator {
     /// Shifts the indices behind `count` new queue entries at `at`. False while the order is not
     /// built yet (it is built on demand, with the new entries).
     fn make_room(&mut self, at: usize, count: usize) -> bool {
+        self.forget_neighbours();
         for i in &mut self.order {
             if *i >= at {
                 *i += count;
@@ -139,6 +159,7 @@ impl QueueNavigator {
     /// before the removal). The queue itself stays as it is.
     pub fn move_in_order(&mut self, from: usize, to: usize) {
         if from < self.order.len() {
+            self.forget_neighbours();
             let entry = self.order.remove(from);
             let to = if to > from { to - 1 } else { to };
             self.order.insert(to.min(self.order.len()), entry);
@@ -147,6 +168,7 @@ impl QueueNavigator {
 
     /// The queue entry at `index` was removed.
     pub fn removed(&mut self, index: usize) {
+        self.forget_neighbours();
         self.order.retain(|&i| i != index);
         for i in &mut self.order {
             if *i > index {
@@ -157,6 +179,7 @@ impl QueueNavigator {
 
     /// Queue entries moved: every index `i` in the order becomes `map(i)`.
     pub fn remap(&mut self, map: impl Fn(usize) -> usize) {
+        self.forget_neighbours();
         for i in &mut self.order {
             *i = map(*i);
         }
@@ -175,6 +198,7 @@ impl QueueNavigator {
     /// not belong to such a queue is dropped (a new one is built on demand), and so is any order
     /// while not shuffling.
     pub fn restore_order(&mut self, order: Vec<usize>, len: usize) {
+        self.forget_neighbours();
         let mut seen = vec![false; len];
         let whole = order.len() == len && order.iter().all(|&i| i < len && !std::mem::replace(&mut seen[i], true));
         self.order = if self.shuffle && whole { order } else { Vec::new() };
@@ -186,6 +210,7 @@ impl QueueNavigator {
     }
 
     fn regenerate(&mut self, current: Option<usize>, len: usize) {
+        self.forget_neighbours();
         let mut order: Vec<usize> = (0..len).collect();
         order.shuffle(&mut self.rng);
         if let Some(cur) = current.filter(|&c| c < len) {
@@ -195,6 +220,58 @@ impl QueueNavigator {
             }
         }
         self.order = order;
+    }
+
+    /// First track of the next cycle, which is drawn now unless it was before. It does not start
+    /// with `last`, the track that ends this one.
+    fn first_of_next_cycle(&mut self, last: usize, len: usize) -> Option<usize> {
+        if self.next_order.len() != len {
+            self.next_order = (0..len).collect();
+            self.next_order.shuffle(&mut self.rng);
+            if len > 1 && self.next_order[0] == last {
+                let other = self.rng.gen_range(1..len);
+                self.next_order.swap(0, other);
+            }
+        }
+        self.next_order.first().copied()
+    }
+
+    /// Whether going on from `from` to `to` leaves the shuffled cycle: `to` comes earlier in it.
+    fn starts_next_cycle(&self, from: usize, to: usize) -> bool {
+        let pos = |index| self.order.iter().position(|&i| i == index);
+        matches!((pos(from), pos(to)), (Some(from), Some(to)) if to < from)
+    }
+
+    /// Playback went on from `from` to `to` ([`Self::next_auto`] or [`Self::next_manual`]). Behind
+    /// the last track of a shuffled cycle this makes the next cycle the play order.
+    pub fn advanced(&mut self, from: Option<usize>, to: usize) {
+        let Some(from) = from.filter(|&from| self.starts_next_cycle(from, to)) else {
+            return;
+        };
+        let _ = self.first_of_next_cycle(from, self.order.len());
+        let mut order = std::mem::take(&mut self.next_order);
+        // Usually it is first already; not when the first one could not be opened.
+        order.retain(|&i| i != to);
+        order.insert(0, to);
+        self.earlier_order = std::mem::replace(&mut self.order, order);
+    }
+
+    /// Playback went back from `from` to `to` ([`Self::previous`]). Before the first track of a
+    /// shuffled cycle this returns to the cycle before.
+    pub fn went_back(&mut self, from: Option<usize>, to: usize) {
+        if from.is_some() && self.order.first().copied() == from && self.earlier_order.last() == Some(&to) {
+            let earlier = std::mem::take(&mut self.earlier_order);
+            self.next_order = std::mem::replace(&mut self.order, earlier);
+        }
+    }
+
+    /// Track to preload when `failed`, which was to follow `current`, cannot be opened.
+    pub fn next_after_failed(&mut self, current: Option<usize>, failed: usize, len: usize) -> Option<usize> {
+        if self.next_order.len() == len && current.is_some_and(|c| self.starts_next_cycle(c, failed)) {
+            let pos = self.next_order.iter().position(|&i| i == failed)?;
+            return self.next_order.get(pos + 1).copied();
+        }
+        self.next_auto(Some(failed), len)
     }
 
     /// Position of `current` in the shuffle order, (re)building the order when needed.
@@ -254,6 +331,8 @@ impl QueueNavigator {
             let pos = self.shuffle_pos(cur, len);
             if pos > 0 {
                 Some(self.order[pos - 1])
+            } else if let Some(&heard) = self.earlier_order.last() {
+                Some(heard)
             } else if wrap {
                 self.order.last().copied()
             } else {
@@ -286,7 +365,7 @@ impl QueueNavigator {
             if pos + 1 < len {
                 Some(self.order[pos + 1])
             } else if wrap {
-                self.order.first().copied()
+                self.first_of_next_cycle(cur, len)
             } else {
                 None
             }
@@ -361,15 +440,97 @@ mod tests {
     }
 
     #[test]
-    fn shuffle_repeat_all_replays_same_order_and_preload_matches_advance() {
+    fn a_repeating_queue_is_shuffled_again_after_its_last_track() {
+        for seed in 0..50 {
+            let mut nav = QueueNavigator::with_seed(true, RepeatMode::All, seed);
+            nav.set_shuffle(true, Some(0), 8);
+            let mut cur = 0;
+            let mut cycles = vec![nav.order().to_vec()];
+            for _ in 0..3 {
+                let mut heard = vec![cur];
+                for _ in 1..8 {
+                    let next = nav.next_auto(Some(cur), 8).unwrap();
+                    nav.advanced(Some(cur), next);
+                    heard.push(next);
+                    cur = next;
+                }
+                assert_eq!(heard, *cycles.last().unwrap(), "each track once, in the shown order");
+                let preload = nav.next_auto(Some(cur), 8).unwrap();
+                assert_ne!(preload, cur, "never the same track twice in a row");
+                assert_eq!(nav.next_manual(Some(cur), 8), Some(preload), "asking again changes nothing");
+                assert_eq!(nav.order(), heard, "the old order until the next cycle starts");
+                nav.advanced(Some(cur), preload);
+                assert!(is_permutation(nav.order(), 8));
+                assert_eq!(nav.order()[0], preload);
+                cycles.push(nav.order().to_vec());
+                cur = preload;
+            }
+            assert!(cycles.windows(2).any(|w| w[0] != w[1]));
+        }
+    }
+
+    #[test]
+    fn previous_goes_back_into_the_cycle_before() {
         let mut nav = QueueNavigator::with_seed(true, RepeatMode::All, 7);
         nav.set_shuffle(true, Some(0), 5);
+        let old = nav.order().to_vec();
+        let first = nav.next_manual(Some(old[4]), 5).unwrap();
+        nav.advanced(Some(old[4]), first);
+        let new = nav.order().to_vec();
+
+        assert_eq!(nav.previous_index(Some(first), 5), Some(old[4]));
+        nav.went_back(Some(first), old[4]);
+        assert_eq!(nav.order(), old);
+        assert_eq!(nav.previous_index(Some(old[4]), 5), Some(old[3]));
+        // And forward again as before.
+        assert_eq!(nav.next_manual(Some(old[4]), 5), Some(first));
+        nav.advanced(Some(old[4]), first);
+        assert_eq!(nav.order(), new);
+    }
+
+    #[test]
+    fn the_next_cycle_goes_on_behind_a_track_that_cannot_be_opened() {
+        let mut nav = QueueNavigator::with_seed(true, RepeatMode::All, 3);
+        nav.set_shuffle(true, Some(0), 5);
+        let last = nav.order()[4];
+        let failed = nav.next_auto(Some(last), 5).unwrap();
+        let after = nav.next_after_failed(Some(last), failed, 5).unwrap();
+        assert_ne!(after, failed);
+        nav.advanced(Some(last), after);
+        assert!(is_permutation(nav.order(), 5));
+        assert_eq!(nav.order()[..2], [after, failed]);
+
+        // Within a cycle: simply the one behind it.
         let order = nav.order().to_vec();
-        let last = *order.last().unwrap();
-        let preload = nav.next_auto(Some(last), 5);
-        assert_eq!(preload, Some(order[0]));
-        // Asking again gives the same answer (gapless preload == actual advance).
-        assert_eq!(nav.next_auto(Some(last), 5), preload);
+        assert_eq!(nav.next_after_failed(Some(order[0]), order[1], 5), Some(order[2]));
+    }
+
+    #[test]
+    fn only_the_end_of_a_repeating_cycle_shuffles_again() {
+        let mut nav = QueueNavigator::with_seed(true, RepeatMode::Off, 6);
+        nav.set_shuffle(true, Some(0), 5);
+        let order = nav.order().to_vec();
+        assert_eq!(nav.next_auto(Some(order[4]), 5), None, "no repeat: the queue ends");
+        nav.set_repeat(RepeatMode::One);
+        assert_eq!(nav.next_auto(Some(order[4]), 5), Some(order[4]));
+        nav.advanced(Some(order[4]), order[4]);
+        nav.advanced(Some(order[1]), order[2]);
+        assert_eq!(nav.order(), order);
+
+        // An edit at the last track: the new entry comes first, then a cycle with all of them.
+        nav.set_repeat(RepeatMode::All);
+        let _ = nav.next_auto(Some(order[4]), 5);
+        nav.inserted(5, 1, Some(order[4]), false);
+        assert_eq!(nav.next_auto(Some(order[4]), 6), Some(5));
+        let first = nav.next_auto(Some(5), 6).unwrap();
+        nav.advanced(Some(5), first);
+        assert!(is_permutation(nav.order(), 6));
+
+        // A single track just repeats.
+        let mut one = QueueNavigator::with_seed(true, RepeatMode::All, 6);
+        assert_eq!(one.next_auto(Some(0), 1), Some(0));
+        one.advanced(Some(0), 0);
+        assert_eq!(one.next_auto(Some(0), 1), Some(0));
     }
 
     #[test]

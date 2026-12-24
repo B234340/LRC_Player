@@ -86,7 +86,7 @@ impl GuiApp {
         self.playback_state = PlaybackState::Stopped;
         self.play_position_ms = 0;
         if let Some(index) = next {
-            self.start_queue_index(index, false);
+            self.advance_to(index, false);
         }
         self.ui.ambient.fall_asleep();
         self.save_state();

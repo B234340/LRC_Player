@@ -4,6 +4,7 @@
 use eframe::egui::{self, pos2, Event, Id, Modifiers, PointerButton, Pos2};
 
 use super::shell_input::T;
+use lrc_player_application::infrastructure::audio::engine::EngineEvent;
 use crate::presentation::app::{GuiApp, RepeatMode};
 use crate::presentation::ui::{Page, RightPanel, UiAction};
 
@@ -94,12 +95,45 @@ fn the_note_says_what_repeat_does() {
     let tr = app.tr();
     assert_eq!(app.repeat_note(&tr), None);
     app.set_repeat(RepeatMode::All);
-    let first = app.navigator.order()[0];
-    let last = *app.navigator.order().last().unwrap();
-    assert_eq!(app.navigator.next_auto(Some(last), 8), Some(first));
-    assert!(app.repeat_note(&tr).unwrap().contains(&app.queue_rows.rows[first].title));
+    assert_eq!(app.repeat_note(&tr).unwrap(), tr.t("queue.repeats_shuffled"));
+    app.set_shuffle(false);
+    assert!(app.repeat_note(&tr).unwrap().contains(&app.queue_rows.rows[0].title));
     app.set_repeat(RepeatMode::One);
     assert_eq!(app.repeat_note(&tr).unwrap(), tr.t("queue.repeats_track"));
+}
+
+#[test]
+fn a_repeating_queue_is_shuffled_again_and_previous_returns() {
+    let mut t = shuffled();
+    let app = &mut t.app;
+    app.set_repeat(RepeatMode::All);
+    let old = app.navigator.order().to_vec();
+    app.play_queue_index(old[7]);
+    app.next();
+    let new = app.navigator.order().to_vec();
+    assert_ne!(new, old);
+    assert_eq!((app.current_queue_index, app.current_queue_row()), (Some(new[0]), Some(0)));
+    assert_ne!(new[0], old[7]);
+    assert_eq!(shown_paths(app), played(app));
+
+    app.previous();
+    assert_eq!(app.current_queue_index, Some(old[7]));
+    assert_eq!(app.navigator.order(), old);
+
+    // The engine went on by itself (gapless).
+    let index = app.navigator.next_auto(Some(old[7]), 8).unwrap();
+    let path = app.queue[index].clone();
+    app.pending_next = Some((index, path.clone()));
+    app.handle_engine_event(EngineEvent::AdvancedToNext { path: path.into(), duration_ms: None });
+    assert_eq!(app.navigator.order(), new);
+    assert_eq!(app.current_queue_row(), Some(0));
+
+    // Without repeat the queue ends.
+    app.set_repeat(RepeatMode::Off);
+    app.play_queue_index(new[7]);
+    app.next();
+    assert_eq!(app.current_queue_index, Some(new[7]));
+    assert_eq!(app.navigator.order(), new);
 }
 
 /// The real widgets: page and panel, by mouse.

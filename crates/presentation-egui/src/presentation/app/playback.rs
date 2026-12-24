@@ -238,7 +238,7 @@ impl GuiApp {
                 if Some(index) != self.current_queue_index {
                     let tr = self.tr();
                     self.toast_warning(tr.t("toast.playback_skip").to_string());
-                    self.start_queue_index(index, true);
+                    self.advance_to(index, true);
                 }
             }
         }
@@ -262,6 +262,9 @@ impl GuiApp {
                     Some((index, next)) if next == path_str => Some(index),
                     _ => self.queue.iter().position(|t| Path::new(t) == path),
                 };
+                if let Some(index) = index {
+                    self.navigator.advanced(self.current_queue_index, index);
+                }
                 self.on_track_changed(index, path_str);
                 self.play_position_ms = 0;
                 self.play_duration_ms = duration_ms;
@@ -281,7 +284,7 @@ impl GuiApp {
                 }
                 match next {
                     Some(index) if self.current_queue_index.is_some() => {
-                        self.start_queue_index(index, true);
+                        self.advance_to(index, true);
                     }
                     _ => {
                         self.playback_state = PlaybackState::Stopped;
@@ -319,7 +322,7 @@ impl GuiApp {
                     // The gapless successor cannot be opened: preload the one after it.
                     let (failed_index, _) = self.pending_next.take().expect("checked above");
                     self.consecutive_errors += 1;
-                    if let Some(index) = self.navigator.next_auto(Some(failed_index), len) {
+                    if let Some(index) = self.navigator.next_after_failed(self.current_queue_index, failed_index, len) {
                         if Some(index) != self.current_queue_index {
                             if let (Some(engine), Some(next)) =
                                 (&self.engine, self.queue.get(index).cloned())
@@ -460,6 +463,13 @@ impl GuiApp {
         self.start_track(Some(index), path, 0, autoplay);
     }
 
+    /// [`Self::start_queue_index`] for the entry that follows the current one: behind the last
+    /// track of a shuffled cycle the next cycle begins.
+    pub(crate) fn advance_to(&mut self, index: usize, autoplay: bool) {
+        self.navigator.advanced(self.current_queue_index, index);
+        self.start_queue_index(index, autoplay);
+    }
+
     /// Loads `path` into the engine at `start_ms`.
     pub(crate) fn start_track(&mut self, index: Option<usize>, path: String, start_ms: u64, autoplay: bool) {
         if path.trim().is_empty() {
@@ -582,7 +592,7 @@ impl GuiApp {
         let len = self.queue.len();
         if let Some(index) = self.navigator.next_manual(self.current_queue_index, len) {
             let autoplay = self.playback_state != PlaybackState::Paused;
-            self.start_queue_index(index, autoplay);
+            self.advance_to(index, autoplay);
         }
     }
 
@@ -596,6 +606,7 @@ impl GuiApp {
             PreviousAction::RestartCurrent => self.seek_to(0),
             PreviousAction::PlayIndex(index) => {
                 let autoplay = self.playback_state != PlaybackState::Paused;
+                self.navigator.went_back(self.current_queue_index, index);
                 self.start_queue_index(index, autoplay);
             }
         }
