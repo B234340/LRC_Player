@@ -672,7 +672,7 @@ mod tests {
 
     #[test]
     fn text_quoted_by_a_panic_goes() {
-        // The real messages of the installed standard library.
+        // The real messages of the installed standard library. Newer ones no longer quote the text.
         fn panic_text(f: impl FnOnce() + std::panic::UnwindSafe) -> String {
             let payload = std::panic::catch_unwind(f).unwrap_err();
             payload.downcast_ref::<String>().cloned().unwrap_or_else(|| payload.downcast_ref::<&str>().unwrap().to_string())
@@ -682,17 +682,24 @@ mod tests {
         let ascii = "Never gonna give you up".to_string();
         let quoted = "Never `gonna` give \"you\" up".to_string();
         let lines = "Never gonna\ngive you up".to_string();
-        let messages = [
+        let real = [
             panic_text(move || _ = std::hint::black_box(&ascii[40..]).len()),
             panic_text(move || _ = std::hint::black_box(&long[inside..]).len()),
             panic_text(move || _ = std::hint::black_box(&quoted[40..]).len()),
             panic_text(move || _ = std::hint::black_box(&lines[40..]).len()),
+        ];
+        // Those of older ones, which do.
+        let quoting = [
+            "start byte index 40 is out of bounds of `Never gonna give you up`".to_string(),
+            format!("start byte index 481 is not a char boundary; it is inside 'é' (bytes 480..482) of `{}`[...]", "Never gonna give you up ".repeat(10)),
+            "start byte index 40 is out of bounds of `Never `gonna` give \"you\" up`".to_string(),
+            "start byte index 40 is out of bounds of `Never gonna\ngive you up`".to_string(),
             "byte index 40 is out of bounds of `Never gonna".to_string(),
         ];
-        for m in messages {
-            assert!(m.contains("Never"), "{m}");
+        for m in real.into_iter().chain(quoting) {
             let out = redactor().log(&format!("panic in thread 'main' at b.rs:1: {m}"));
-            assert!(out.starts_with("panic in thread 'main' at b.rs:1: ") && out.contains("<text>"), "{out}");
+            assert!(out.starts_with("panic in thread 'main' at b.rs:1: "), "{out}");
+            assert!(out.contains("<text>") || !m.contains("Never"), "{m} -> {out}");
             assert!(!["Never", "gonna", "give", "you", "up"].iter().any(|w| out.contains(w)), "{m} -> {out}");
         }
         for m in ["called `Option::unwrap()` on a `None` value", "assertion `left == right` failed"] {

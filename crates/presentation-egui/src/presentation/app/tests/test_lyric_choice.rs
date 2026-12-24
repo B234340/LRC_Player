@@ -135,7 +135,9 @@ fn the_choice_is_listed_and_remembered() {
     assert_eq!(t.shown(), "tags");
     // After a restart the worker finds only the file beside the track (and no tags).
     t.choose("song.lrc");
-    assert_eq!(t.restarted().lyrics_path_in_use(), Some(t.path("song.lrc").to_string_lossy().into_owned()));
+    // (the same file: the temporary folder of macOS is behind a link, which the worker resolves)
+    let used = t.restarted().lyrics_path_in_use().expect("lyrics in use");
+    assert_eq!(std::fs::canonicalize(used).unwrap(), std::fs::canonicalize(t.path("song.lrc")).unwrap());
 }
 
 #[test]
